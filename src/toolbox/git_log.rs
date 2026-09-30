@@ -363,7 +363,7 @@ mod tests {
             worktree_path: path.to_path_buf(),
             active_patch_files: RwLock::new(Vec::new()),
             virtual_head: RwLock::new(None),
-            reference: None,
+            references: Vec::new(),
             cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }

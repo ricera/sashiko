@@ -65,6 +65,7 @@ pub mod prom_api;
 pub mod prompt_bundle;
 pub mod prompt_namespaces;
 pub mod promql;
+pub mod references;
 pub mod related_preexisting;
 pub mod repo_sync;
 #[cfg(feature = "server")]
