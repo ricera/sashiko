@@ -184,7 +184,7 @@ async fn execute_git_log(
     let range_raw = args["range"]
         .as_str()
         .ok_or_else(|| anyhow!("Missing range"))?;
-    let range_virt = context.virtualize_ref(range_raw);
+    let range_virt = context.resolve_ref(&args, range_raw)?;
     let range = range_virt.as_str();
     if range.is_empty() || range.starts_with('-') {
         return Err(anyhow!("Invalid range"));
@@ -192,8 +192,12 @@ async fn execute_git_log(
 
     let limit = args["limit"].as_u64().unwrap_or(10).min(100) as usize;
     let oneline = args["oneline"].as_bool().unwrap_or(false);
-    let mut paths = parse_paths(&args, &context.worktree_path)?;
-    let line_range = parse_line_range(&args, &context.worktree_path)?;
+    // Paths, line ranges, the pickaxe bound and the log itself all belong to
+    // the repository `repo` names, so a kernel question is never answered
+    // from the review tree.
+    let root = context.repo_root(&args)?;
+    let mut paths = parse_paths(&args, root)?;
+    let line_range = parse_line_range(&args, root)?;
     let pickaxe_flag = parse_pickaxe_flag(&args)?;
 
     if let Some(ref lr) = line_range {
@@ -210,13 +214,13 @@ async fn execute_git_log(
 
     let (effective_range, bounded_pickaxe) =
         if pickaxe_flag.is_some() && paths.is_empty() && line_range.is_none() {
-            bound_unscoped_pickaxe_range(&context.worktree_path, range, pickaxe_window).await
+            bound_unscoped_pickaxe_range(root, range, pickaxe_window).await
         } else {
             (range.to_string(), false)
         };
 
     let limit_str = limit.to_string();
-    let mut cmd = crate::git_cmd::in_dir_async(&context.worktree_path);
+    let mut cmd = crate::git_cmd::in_dir_async(root);
     cmd.args(["-c", "core.commitGraph=true", "log", "-n", &limit_str]);
     if oneline {
         cmd.arg("--oneline");
@@ -278,6 +282,7 @@ impl LlmTool<SashikoToolContext> for GitLogTool {
         json!({
             "type": "object",
             "properties": {
+                "repo": crate::toolbox::repo_arg_schema(),
                 "range": { "type": "string", "description": "The commit range or reference to view logs for (e.g., '<Baseline SHA>..HEAD' with the Baseline SHA given in the prompt, or 'HEAD')." },
                 "limit": { "type": "integer", "description": "Limit the number of commits returned (defaults to 10, max 100)." },
                 "paths": {
@@ -358,6 +363,7 @@ mod tests {
             worktree_path: path.to_path_buf(),
             active_patch_files: RwLock::new(Vec::new()),
             virtual_head: RwLock::new(None),
+            reference: None,
             cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }

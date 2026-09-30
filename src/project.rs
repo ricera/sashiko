@@ -196,6 +196,26 @@ impl ProjectId {
         }
     }
 
+    /// Whether a review of this project may be grounded against a separate,
+    /// read-only kernel tree (`git.reference_repository_path`).
+    ///
+    /// Only the Linux prompt explains that tree to the model, and the tool
+    /// schema and errors describe it as a kernel. Offering it to a review of
+    /// any other project would hand the model a Linux checkout with no framing
+    /// for why it is there.
+    pub fn supports_reference_repository(self) -> bool {
+        match self {
+            ProjectId::Linux => true,
+            ProjectId::Sashiko
+            | ProjectId::Gcc
+            | ProjectId::Qemu
+            | ProjectId::Zephyr
+            | ProjectId::E2fsprogs
+            | ProjectId::Llvm
+            | ProjectId::BinutilsGdb => false,
+        }
+    }
+
     /// The path to this project's bug and embargo access grants
     /// ([`crate::bugs_access`]). A missing file means no grants.
     pub fn bugs_access_path(self) -> &'static str {
