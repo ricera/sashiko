@@ -364,6 +364,7 @@ mod tests {
             active_patch_files: RwLock::new(Vec::new()),
             virtual_head: RwLock::new(None),
             references: Vec::new(),
+            dormant: Vec::new(),
             cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
