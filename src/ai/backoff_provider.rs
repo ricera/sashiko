@@ -175,29 +175,122 @@ impl ActiveTracker {
     }
 }
 
-/// A [`RetryBudget`] backed by a wall-clock deadline shared with the caller.
+/// The review's deadline passed before it finished.
+///
+/// Typed so the daemon tells a timeout from any other failure by downcasting
+/// rather than by matching text. The message is the one failed review rows
+/// have always stored, so rows written before and after read the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("Review tool timed out (active time exceeded)")]
+pub struct ReviewTimedOut {
+    /// The active time the review was given, in seconds. Time parked at the
+    /// quota gate is credited back and is not part of it.
+    pub active_seconds: u64,
+    /// The further time it was given after that to salvage its findings, in
+    /// seconds; 0 when salvage is disabled.
+    pub salvage_seconds: u64,
+}
+
+/// The wall-clock limits of one review run, shared by whoever enforces them.
+///
+/// The review is asked to wind down at the soft limit and is stopped at the
+/// hard limit, `salvage` later. Both move together when time spent waiting
+/// at the quota gate is credited back, because that wait is not active time
+/// in either phase.
+#[derive(Debug)]
+pub struct ReviewDeadline {
+    /// The active time granted, kept to say how long the review ran when it
+    /// times out.
+    timeout: Duration,
+    /// The extra time granted after the soft limit. It never changes, so it
+    /// is kept outside the lock.
+    salvage: Duration,
+    /// When the review is asked to wind down. Moved later by credited waits.
+    soft: std::sync::Mutex<tokio::time::Instant>,
+}
+
+impl ReviewDeadline {
+    /// Starts the clock now: the soft limit is `timeout` away and the hard
+    /// limit a further `salvage`.
+    pub fn new(timeout: Duration, salvage: Duration) -> Self {
+        Self::starting_at(tokio::time::Instant::now(), timeout, salvage)
+    }
+
+    /// As [`ReviewDeadline::new`], with the clock started at `start`.
+    pub fn starting_at(start: tokio::time::Instant, timeout: Duration, salvage: Duration) -> Self {
+        Self {
+            timeout,
+            salvage,
+            soft: std::sync::Mutex::new(start + timeout),
+        }
+    }
+
+    /// When the review is asked to wind down.
+    pub fn soft(&self) -> tokio::time::Instant {
+        *self.lock_soft()
+    }
+
+    /// When the review is stopped: `salvage` after the soft limit, and equal
+    /// to it when salvage is disabled.
+    pub fn hard(&self) -> tokio::time::Instant {
+        self.soft() + self.salvage
+    }
+
+    /// Runs `f` on the soft limit under its lock. A credit for a wait at the
+    /// quota gate, added to the soft limit, moves the hard limit with it.
+    fn with_soft<R>(&self, f: impl FnOnce(&mut tokio::time::Instant) -> R) -> R {
+        f(&mut self.lock_soft())
+    }
+
+    /// The error that reports this deadline passing.
+    pub fn timed_out(&self) -> ReviewTimedOut {
+        ReviewTimedOut {
+            active_seconds: self.timeout.as_secs(),
+            salvage_seconds: self.salvage.as_secs(),
+        }
+    }
+
+    /// The guard holds a plain instant that every writer leaves valid, so a
+    /// lock poisoned by a panic elsewhere still guards a usable value and is
+    /// taken as it is rather than spreading the panic.
+    fn lock_soft(&self) -> std::sync::MutexGuard<'_, tokio::time::Instant> {
+        self.soft
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A [`RetryBudget`] backed by a [`ReviewDeadline`] shared with the caller.
 ///
 /// Time spent parked on the quota gate is credited back only when no sibling
-/// request of the review is actively in flight, so waiting out a rate limit while
-/// completely idle does not consume the caller's budget.
+/// request of the review is actively in flight, so waiting out a rate limit
+/// while completely idle does not consume the caller's budget. A credit moves
+/// both limits. Retries stop only at the hard limit, so a request made while
+/// the review winds down is not abandoned when the soft limit passes.
 pub struct DeadlineBudget {
-    deadline: Arc<std::sync::Mutex<tokio::time::Instant>>,
+    deadline: Arc<ReviewDeadline>,
     tracker: std::sync::Mutex<ActiveTracker>,
 }
 
 impl DeadlineBudget {
-    pub fn new(deadline: Arc<std::sync::Mutex<tokio::time::Instant>>) -> Self {
+    pub fn new(deadline: Arc<ReviewDeadline>) -> Self {
         Self {
             deadline,
             tracker: std::sync::Mutex::new(ActiveTracker::default()),
         }
     }
 
+    /// The soft limit at `now`, after crediting any idle wait still running.
     pub fn current_deadline_at(&self, now: tokio::time::Instant) -> tokio::time::Instant {
-        let mut deadline = self.deadline.lock().unwrap();
-        let mut tracker = self.tracker.lock().unwrap();
-        tracker.flush_idle_wait_at(now, &mut deadline);
-        *deadline
+        self.deadline.with_soft(|d| {
+            self.tracker.lock().unwrap().flush_idle_wait_at(now, d);
+            *d
+        })
+    }
+
+    /// The hard limit at `now`, after crediting any idle wait still running.
+    pub fn hard_deadline_at(&self, now: tokio::time::Instant) -> tokio::time::Instant {
+        self.current_deadline_at(now) + self.deadline.salvage
     }
 
     pub fn current_deadline(&self) -> tokio::time::Instant {
@@ -210,84 +303,70 @@ impl DeadlineBudget {
 
     #[cfg(test)]
     pub fn on_wait_start_at(&self, now: tokio::time::Instant) {
-        let mut d = self.deadline.lock().unwrap();
-        self.tracker.lock().unwrap().on_wait_start_at(now, &mut d);
+        self.deadline
+            .with_soft(|d| self.tracker.lock().unwrap().on_wait_start_at(now, d));
     }
 
     #[cfg(test)]
     pub fn on_wait_end_at(&self, now: tokio::time::Instant) {
-        let mut d = self.deadline.lock().unwrap();
-        self.tracker.lock().unwrap().on_wait_end_at(now, &mut d);
+        self.deadline
+            .with_soft(|d| self.tracker.lock().unwrap().on_wait_end_at(now, d));
     }
 
     #[cfg(test)]
     pub fn on_request_start_at(&self, now: tokio::time::Instant) {
-        let mut d = self.deadline.lock().unwrap();
-        self.tracker
-            .lock()
-            .unwrap()
-            .on_request_start_at(now, &mut d);
+        self.deadline
+            .with_soft(|d| self.tracker.lock().unwrap().on_request_start_at(now, d));
     }
 
     #[cfg(test)]
     pub fn on_request_end_at(&self, now: tokio::time::Instant) {
-        let mut d = self.deadline.lock().unwrap();
-        self.tracker.lock().unwrap().on_request_end_at(now, &mut d);
+        self.deadline
+            .with_soft(|d| self.tracker.lock().unwrap().on_request_end_at(now, d));
     }
 
     #[cfg(test)]
     pub fn credit_wait_at(&self, now: tokio::time::Instant, slept: Duration) {
-        let mut d = self.deadline.lock().unwrap();
-        self.tracker
-            .lock()
-            .unwrap()
-            .credit_wait_at(now, slept, &mut d);
+        self.deadline
+            .with_soft(|d| self.tracker.lock().unwrap().credit_wait_at(now, slept, d));
     }
 }
 
 impl RetryBudget for DeadlineBudget {
     fn on_wait_start(&self) {
         let now = tokio::time::Instant::now();
-        let mut d = self.deadline.lock().unwrap();
-        self.tracker.lock().unwrap().on_wait_start_at(now, &mut d);
+        self.deadline
+            .with_soft(|d| self.tracker.lock().unwrap().on_wait_start_at(now, d));
     }
 
     fn on_wait_end(&self) {
         let now = tokio::time::Instant::now();
-        let mut d = self.deadline.lock().unwrap();
-        self.tracker.lock().unwrap().on_wait_end_at(now, &mut d);
+        self.deadline
+            .with_soft(|d| self.tracker.lock().unwrap().on_wait_end_at(now, d));
     }
 
     fn on_request_start(&self) {
         let now = tokio::time::Instant::now();
-        let mut d = self.deadline.lock().unwrap();
-        self.tracker
-            .lock()
-            .unwrap()
-            .on_request_start_at(now, &mut d);
+        self.deadline
+            .with_soft(|d| self.tracker.lock().unwrap().on_request_start_at(now, d));
     }
 
     fn on_request_end(&self) {
         let now = tokio::time::Instant::now();
-        let mut d = self.deadline.lock().unwrap();
-        self.tracker.lock().unwrap().on_request_end_at(now, &mut d);
+        self.deadline
+            .with_soft(|d| self.tracker.lock().unwrap().on_request_end_at(now, d));
     }
 
     fn credit_wait(&self, slept: Duration) {
         let now = tokio::time::Instant::now();
-        let mut d = self.deadline.lock().unwrap();
-        self.tracker
-            .lock()
-            .unwrap()
-            .credit_wait_at(now, slept, &mut d);
+        self.deadline
+            .with_soft(|d| self.tracker.lock().unwrap().credit_wait_at(now, slept, d));
     }
 
     fn check(&self) -> Result<()> {
-        let current = self.current_deadline();
-        if tokio::time::Instant::now() > current {
-            return Err(anyhow::anyhow!(
-                "Review tool timed out (active time exceeded)"
-            ));
+        let now = tokio::time::Instant::now();
+        if now > self.hard_deadline_at(now) {
+            return Err(self.deadline.timed_out().into());
         }
         Ok(())
     }
@@ -751,42 +830,120 @@ mod tests {
         assert!(observer.events.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
+    /// Paused, so the clock moves only when the test says and the credited
+    /// amounts are exact rather than within scheduling jitter.
+    #[tokio::test(start_paused = true)]
     async fn deadline_budget_credit_wait_deduplicates_overlapping_sleeps() {
-        let deadline = Arc::new(std::sync::Mutex::new(
-            tokio::time::Instant::now() + Duration::from_secs(60),
-        ));
+        let deadline = Arc::new(ReviewDeadline::new(Duration::from_secs(60), Duration::ZERO));
+        let start = deadline.soft();
         let budget = DeadlineBudget::new(deadline.clone());
 
-        // First sleep of 10s credits approximately 10s.
+        // A 10s wait that has just ended credits all 10s.
+        tokio::time::advance(Duration::from_secs(10)).await;
         budget.credit_wait(Duration::from_secs(10));
-        let d1 = *deadline.lock().unwrap();
+        let d1 = deadline.soft();
+        assert_eq!(d1, start + Duration::from_secs(10));
 
-        // An immediately following call reporting the same 10s sleep should not add another 10s.
+        // A second task reporting the same wait adds nothing.
         budget.credit_wait(Duration::from_secs(10));
-        let d2 = *deadline.lock().unwrap();
-        assert_eq!(d1, d2);
+        assert_eq!(deadline.soft(), d1);
 
-        // Zero sleep should not affect deadline.
+        // A zero wait does not touch the deadline.
         budget.credit_wait(Duration::ZERO);
-        let d3 = *deadline.lock().unwrap();
-        assert_eq!(d2, d3);
+        assert_eq!(deadline.soft(), d1);
+    }
+
+    /// A credited wait is not active time in either phase, so it moves the
+    /// hard limit with the soft one and the salvage window keeps its length.
+    #[tokio::test(start_paused = true)]
+    async fn a_credit_moves_both_limits() {
+        let deadline = ReviewDeadline::new(Duration::from_secs(60), Duration::from_secs(30));
+        let (soft, hard) = (deadline.soft(), deadline.hard());
+        assert_eq!(hard - soft, Duration::from_secs(30));
+
+        deadline.with_soft(|soft| *soft += Duration::from_secs(5));
+        assert_eq!(deadline.soft(), soft + Duration::from_secs(5));
+        assert_eq!(deadline.hard(), hard + Duration::from_secs(5));
+    }
+
+    /// A wait still in progress at the quota gate is credited when a limit is
+    /// read, to the hard limit as much as the soft one. Reading the deadline
+    /// itself would miss it, and a review parked on a rate limit would be
+    /// stopped early.
+    #[test]
+    fn both_limits_count_an_idle_wait_still_running() {
+        let base = tokio::time::Instant::now();
+        let deadline = Arc::new(ReviewDeadline::starting_at(
+            base,
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+        ));
+        let budget = DeadlineBudget::new(deadline.clone());
+        budget.on_wait_start_at(base);
+
+        let now = base + Duration::from_secs(3);
+        assert_eq!(
+            budget.hard_deadline_at(now),
+            base + Duration::from_secs(18),
+            "the 3s of idle waiting moves the hard limit"
+        );
+        assert_eq!(
+            budget.current_deadline_at(now),
+            base + Duration::from_secs(13)
+        );
+        assert_eq!(deadline.hard(), base + Duration::from_secs(18));
+    }
+
+    /// With salvage disabled the review is stopped the moment it is due to
+    /// wind down.
+    #[tokio::test(start_paused = true)]
+    async fn without_salvage_the_hard_limit_is_the_soft_one() {
+        let deadline = ReviewDeadline::new(Duration::from_secs(60), Duration::ZERO);
+        assert_eq!(deadline.hard(), deadline.soft());
+    }
+
+    /// Retries keep going through the salvage window, so a consolidation
+    /// request in backoff is not abandoned at the soft limit, and stop with
+    /// the typed timeout once the hard limit has passed.
+    #[tokio::test(start_paused = true)]
+    async fn the_budget_runs_out_at_the_hard_limit_not_the_soft_one() {
+        let deadline = Arc::new(ReviewDeadline::new(
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        ));
+        let budget = DeadlineBudget::new(deadline);
+        assert!(budget.check().is_ok());
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(budget.check().is_ok(), "between soft and hard");
+
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let err = budget.check().expect_err("past the hard limit");
+        assert_eq!(
+            err.downcast_ref::<ReviewTimedOut>(),
+            Some(&ReviewTimedOut {
+                active_seconds: 60,
+                salvage_seconds: 30,
+            })
+        );
+        assert_eq!(
+            err.to_string(),
+            "Review tool timed out (active time exceeded)"
+        );
     }
 
     #[test]
     fn test_credit_wait_does_not_extend_deadline_during_active_requests() {
-        let deadline = Arc::new(std::sync::Mutex::new(
-            tokio::time::Instant::now() + Duration::from_secs(10),
-        ));
+        let deadline = Arc::new(ReviewDeadline::new(Duration::from_secs(10), Duration::ZERO));
         let budget = DeadlineBudget::new(deadline.clone());
 
         // When a sibling request is active
         budget.on_request_start();
-        let initial_deadline = *deadline.lock().unwrap();
+        let initial_deadline = deadline.soft();
 
         // Calling credit_wait while active_requests > 0 must NOT extend the deadline
         budget.credit_wait(Duration::from_secs(5));
-        assert_eq!(*deadline.lock().unwrap(), initial_deadline);
+        assert_eq!(deadline.soft(), initial_deadline);
 
         budget.on_request_end();
     }
@@ -794,20 +951,24 @@ mod tests {
     #[test]
     fn test_credit_wait_clamps_to_last_active_end() {
         let base = tokio::time::Instant::now();
-        let deadline = Arc::new(std::sync::Mutex::new(base + Duration::from_secs(10)));
+        let deadline = Arc::new(ReviewDeadline::starting_at(
+            base,
+            Duration::from_secs(10),
+            Duration::ZERO,
+        ));
         let budget = DeadlineBudget::new(deadline.clone());
 
         budget.on_request_start();
         budget.on_request_end_at(base + Duration::from_millis(500));
 
-        let initial_deadline = *deadline.lock().unwrap();
+        let initial_deadline = deadline.soft();
         // Calling credit_wait_at with a sleep duration that predates active_end
         // gives no credit because effective_start is clamped to active_end.
         budget.credit_wait_at(
             base + Duration::from_millis(500),
             Duration::from_millis(500),
         );
-        assert_eq!(*deadline.lock().unwrap(), initial_deadline);
+        assert_eq!(deadline.soft(), initial_deadline);
 
         // Calling credit_wait_at at base + 600ms for a sleep of 500ms credits only the 100ms
         // elapsed after active_end.
@@ -815,14 +976,18 @@ mod tests {
             base + Duration::from_millis(600),
             Duration::from_millis(500),
         );
-        let advanced = *deadline.lock().unwrap();
+        let advanced = deadline.soft();
         assert_eq!(advanced, initial_deadline + Duration::from_millis(100));
     }
 
     #[test]
     fn test_staggered_waiters_credit_full_idle_interval() {
         let base = tokio::time::Instant::now();
-        let deadline = Arc::new(std::sync::Mutex::new(base + Duration::from_secs(10)));
+        let deadline = Arc::new(ReviewDeadline::starting_at(
+            base,
+            Duration::from_secs(10),
+            Duration::ZERO,
+        ));
         let budget = DeadlineBudget::new(deadline.clone());
 
         // Waiter 1 starts waiting at t1 = base
@@ -838,7 +1003,7 @@ mod tests {
         budget.on_wait_end_at(base + Duration::from_millis(500));
 
         // The entire [base, base + 500ms] idle window should be credited (500ms)
-        let advanced = *deadline.lock().unwrap();
+        let advanced = deadline.soft();
         assert_eq!(
             advanced,
             base + Duration::from_secs(10) + Duration::from_millis(500)
@@ -851,7 +1016,11 @@ mod tests {
         use tokio::sync::Semaphore;
 
         let base = tokio::time::Instant::now();
-        let deadline = Arc::new(std::sync::Mutex::new(base + Duration::from_secs(10)));
+        let deadline = Arc::new(ReviewDeadline::starting_at(
+            base,
+            Duration::from_secs(10),
+            Duration::ZERO,
+        ));
         let budget = Arc::new(DeadlineBudget::new(deadline.clone()));
         let sem = Arc::new(Semaphore::new(0));
 
@@ -908,9 +1077,7 @@ mod tests {
             }
         }
 
-        let deadline = Arc::new(std::sync::Mutex::new(
-            tokio::time::Instant::now() + Duration::from_secs(60),
-        ));
+        let deadline = Arc::new(ReviewDeadline::new(Duration::from_secs(60), Duration::ZERO));
         let budget = Arc::new(DeadlineBudget::new(deadline));
         // Configure quota with max_tpm = 100 and a 150ms window.
         let quota = Arc::new(QuotaManager::with_limits_and_window(
