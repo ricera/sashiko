@@ -3702,6 +3702,32 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
             return oa < ob ? -1 : oa > ob ? 1 : 0;
         }
 
+        // Why a stopped stage stopped, from a stored failure or a live phase.
+        //
+        // Rows written before the cause existed carry only `cancelled`. A legacy
+        // `cancelled: true` becomes 'stopped' rather than 'cancelled': the flag
+        // was set mostly for stages that ran out of time or were still running
+        // when the worker died, and "stopped" is what those rows always read.
+        function stageStopCause(record) {
+            if (record.cause != null) return String(record.cause);
+            return record.cancelled ? 'stopped' : 'error';
+        }
+
+        // The words after a stopped stage's name. The same labels as
+        // StageStopCause::label on the server, so the activity descriptions, the
+        // CLI and this page say the same thing. A cause this page does not know
+        // reads 'stopped', which claims no fault.
+        function stageStopLabel(cause) {
+            switch (cause) {
+                case 'error': return 'failed';
+                case 'cancelled': return 'cancelled';
+                case 'out_of_time': return 'stopped: out of time';
+                case 'cut_short': return 'cut short';
+                case 'interrupted': return 'still running when the review stopped';
+                default: return 'stopped';
+            }
+        }
+
         // One patch's live state from the patchset's activity entries: its own
         // entry (`patch`, what it is doing as a whole) and one row per stage,
         // sorted. A stage the plan holds but that has not started is a
@@ -3717,7 +3743,7 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
                     return { ...base, state: 'done', seconds: phase.seconds || 0, turns: phase.turns || 0 };
                 }
                 if (phase.kind === 'stage_failed') {
-                    return { ...base, state: 'stopped', reason: phase.reason || '', cancelled: !!phase.cancelled, age: entry.age_seconds || 0 };
+                    return { ...base, state: 'stopped', reason: phase.reason || '', cause: stageStopCause(phase), age: entry.age_seconds || 0 };
                 }
                 return {
                     ...base, state: 'running', age: entry.age_seconds || 0, idle: entry.idle_seconds || 0,
@@ -3746,7 +3772,7 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
                     return { status: 'done', turns: row.turns ? String(row.turns) : '—', time: formatDuration(row.seconds) };
                 case 'stopped':
                     return {
-                        status: `${row.cancelled ? 'stopped' : 'failed'}: ${summarizeReason(row.reason)}`,
+                        status: `${stageStopLabel(row.cause)}: ${summarizeReason(row.reason)}`,
                         turns: '—', time: row.age ? `${formatDuration(row.age)} ago` : '—',
                     };
                 case 'pending':
@@ -3767,7 +3793,9 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
         function renderLiveStageRow(row, idx, expanded) {
             const cells = liveStageCells(row);
             const opens = row.state !== 'pending';
-            const colour = row.state === 'stopped' && !row.cancelled ? 'var(--status-failed)'
+            // Only a stage's own error is coloured as a fault: a cancel or a
+            // deadline says nothing about the stage.
+            const colour = row.state === 'stopped' && row.cause === 'error' ? 'var(--status-failed)'
                 : row.state === 'pending' || row.state === 'done' ? 'var(--text-dim)' : 'inherit';
             return `<tr id="rm-live-row-${idx}"${opens ? ` onclick="toggleLiveMapStage(${idx})" style="cursor:pointer;"` : ''}>`
                 + `<td><span id="rm-live-chevron-${idx}">${opens ? (expanded ? '▾' : '▸') : ''}</span> `

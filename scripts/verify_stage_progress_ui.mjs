@@ -45,7 +45,7 @@ const NAMES = [
     'countFindingsBySeverity', 'renderCollapsibleBlock', 'toggleCollapsible', 'copyToClipboard',
     // Live review progress, in the Review Map and on the patchset page.
     'formatDuration', 'describeStageWait', 'summarizeReason', 'compareStageRows',
-    'stageRowsFromActivity', 'liveStageLabel', 'liveStageCells', 'renderLiveStageRow',
+    'stageStopCause', 'stageStopLabel', 'stageRowsFromActivity', 'liveStageLabel', 'liveStageCells', 'renderLiveStageRow',
     'isReviewRunning', 'liveLogRunOf', 'lastSeqOf', 'patchLiveSummary', 'liveStatusPlaceholder',
 ];
 
@@ -240,7 +240,7 @@ const activity = [
     { key: 'y', patch_id: 70, stage: 'goal', stage_label: 'Goal', order: 0,
       phase: { kind: 'stage_done', stage: 'goal', seconds: 252, turns: 11 } },
     { key: 'z', patch_id: 70, stage: 'odd', stage_label: null, order: null,
-      phase: { kind: 'stage_failed', stage: 'odd', reason: 'boom\nmore detail', cancelled: false },
+      phase: { kind: 'stage_failed', stage: 'odd', reason: 'boom\nmore detail', cause: 'error' },
       age_seconds: 30 },
     // Another patch of the same patchset, which must not leak into patch 70.
     { key: 'w', patch_id: 71, stage: 'security', stage_label: 'Security', order: 5,
@@ -284,7 +284,7 @@ function liveChecks(fns) {
 
     const evil = '<img src=x onerror=alert(1)>';
     const row = safe(() => fns.renderLiveStageRow({ stage: evil, stage_label: evil, state: 'stopped',
-        reason: evil, cancelled: false, age: 1 }, 3, false));
+        reason: evil, cause: evil, age: 1 }, 3, false));
     expect('row: escaped', typeof row === 'string' && !row.includes('<img') && row.includes('&lt;img'));
     expect('row: only the index reaches a handler', typeof row === 'string'
         && row.includes('toggleLiveMapStage(3)') && !/onclick="[^"]*img/.test(row));
@@ -333,6 +333,53 @@ const noProgress = load({ ...sources,
 check('rows that drop pending stages are caught', liveChecks(noPending).length > 0);
 check('a stage row that does not escape is caught', liveChecks(liveUnescaped).length > 0);
 check('a summary without progress is caught', liveChecks(noProgress).length > 0);
+
+// ---- why a stage stopped ----------------------------------------------------
+// Each cause has its own words, the same ones the activity descriptions and
+// the CLI use, and only a stage's own error is coloured as a fault. A phase
+// written before the cause existed reads as it always did.
+function causeChecks(fns) {
+    const failed = [];
+    const expect = (name, cond) => { if (!cond) failed.push(name); };
+    const guard = f => { try { return f(); } catch (e) { return `THREW ${e}`; } };
+    const live = phase => {
+        const got = guard(() => fns.stageRowsFromActivity([{ patch_id: 1, stage: 'goal', order: 0,
+            phase: { kind: 'stage_failed', stage: 'goal', reason: 'why', ...phase } }], 1));
+        const rows = got && Array.isArray(got.rows) ? got.rows : null;
+        return rows ? String(guard(() => fns.renderLiveStageRow(rows[0], 0, false))) : String(got);
+    };
+    // The text a reader sees: tags dropped, entities decoded.
+    const text = html => html.replace(/<[^>]*>/g, '').replaceAll('&amp;', '&');
+    const shows = (html, words) => text(html).includes(`${words}: why`);
+    const red = html => html.includes('var(--status-failed)');
+
+    for (const [cause, words] of [
+        ['error', 'failed'], ['cancelled', 'cancelled'], ['out_of_time', 'stopped: out of time'],
+        ['cut_short', 'cut short'], ['interrupted', 'still running when the review stopped'],
+    ]) {
+        const html = live({ cause });
+        expect(`cause: ${cause} reads "${words}"`, shows(html, words));
+        expect(`cause: only an error is coloured as a fault (${cause})`, red(html) === (cause === 'error'));
+    }
+    expect('cause: a cause wins over a legacy flag beside it',
+        shows(live({ cause: 'error', cancelled: true }), 'failed'));
+    expect('legacy: cancelled reads "stopped", not "cancelled"',
+        shows(live({ cancelled: true }), 'stopped') && !red(live({ cancelled: true })));
+    expect('legacy: not cancelled reads "failed"',
+        shows(live({ cancelled: false }), 'failed') && red(live({ cancelled: false })));
+    expect('legacy: no flag at all reads "failed"', shows(live({}), 'failed'));
+    expect('cause: an unknown cause reads "stopped" and claims no fault',
+        shows(live({ cause: 'constructor' }), 'stopped') && !red(live({ cause: 'constructor' })));
+    return failed;
+}
+console.log('stage stop causes');
+const causeFailures = causeChecks(ctx);
+check('every cause check passes', causeFailures.length === 0, causeFailures.join(', '));
+const oneLabel = load({ ...sources, stageStopLabel: replaceBody('stageStopLabel', " return 'failed';") });
+check('a label that ignores the cause is caught', causeChecks(oneLabel).length > 0);
+const noLegacy = load({ ...sources, stageStopCause: replaceBody('stageStopCause',
+    " return record.cause != null ? String(record.cause) : 'error';") });
+check('a reader that ignores the legacy flag is caught', causeChecks(noLegacy).length > 0);
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL CHECKS PASSED');
 process.exit(failures ? 1 : 0);

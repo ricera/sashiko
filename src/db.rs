@@ -12835,7 +12835,8 @@ impl Database {
     }
 
     /// Records which review stages did not complete, as a JSON array of
-    /// `{stage, reason, cancelled}`.
+    /// `{stage, reason, cause}`. Older rows carry a boolean `cancelled` instead
+    /// of `cause`, and readers fall back to it.
     ///
     /// The concurrent review stages run best-effort, so one failing stage does
     /// not abort the review while its siblings succeed. That is only safe if the
@@ -40548,7 +40549,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         db.set_review_duration(review_id, 321).await.unwrap();
         db.set_review_stage_failures(
             review_id,
-            r#"[{"stage":"security","reason":"boom","cancelled":false}]"#,
+            r#"[{"stage":"security","reason":"boom","cause":"error"}]"#,
         )
         .await
         .unwrap();
