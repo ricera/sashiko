@@ -13,11 +13,11 @@
 // limitations under the License.
 
 #[cfg(feature = "server")]
-use crate::ReviewStatus;
-#[cfg(feature = "server")]
 use crate::patch::{RevisionStep, SubjectRevision};
 #[cfg(feature = "server")]
 use crate::settings::DatabaseSettings;
+#[cfg(feature = "server")]
+use crate::{PatchOutcome, ReviewStatus};
 #[cfg(feature = "server")]
 use anyhow::Context;
 use anyhow::{Result, bail};
@@ -4132,12 +4132,18 @@ impl Database {
         }
     }
 
-    pub async fn has_failed_review(
+    /// The verdict an earlier run already reached for a patch that must
+    /// not be reviewed again when its patchset is processed again, as
+    /// after a daemon restart.
+    ///
+    /// A patch is final as `Failed` when it has a failed review row that
+    /// never reached the model (no interaction), so the failure stays
+    /// visible instead of being retried on every restart.
+    pub async fn prior_final_outcome(
         &self,
         patchset_id: i64,
         patch_id: i64,
-        _baseline_id: Option<i64>,
-    ) -> Result<bool> {
+    ) -> Result<Option<PatchOutcome>> {
         let mut rows = self
             .read_conn()
             .query(
@@ -4146,7 +4152,7 @@ impl Database {
             )
             .await?;
 
-        Ok(rows.next().await.ok().flatten().is_some())
+        Ok(rows.next().await?.map(|_| PatchOutcome::Failed))
     }
 
     pub async fn update_review_status(
@@ -14331,6 +14337,13 @@ impl Database {
         Ok(self.claim_patchset_for_review_with_gen(id).await?.is_some())
     }
 
+    /// Writes the final outcome of a patch's review, under the same guards
+    /// as [`Self::update_patch_status`]. Typed, so only a final outcome can be
+    /// written, in the spelling `ReviewStatus` reads back.
+    pub async fn set_patch_outcome(&self, patch_id: i64, outcome: PatchOutcome) -> Result<()> {
+        self.update_patch_status(patch_id, outcome.as_str()).await
+    }
+
     pub async fn update_patch_status(&self, patch_id: i64, status: &str) -> Result<()> {
         let (claim_ps_id, claim_gen) = self.claim_params();
         self.execute(
@@ -15966,7 +15979,7 @@ impl Database {
 
         // Delete associated tool usages, findings, bug links, and unsent
         // outbox entries for infra-failed attempts (interaction_id IS NULL,
-        // which are the only Failed rows matched by has_failed_review()) and
+        // which are the only Failed rows matched by prior_final_outcome()) and
         // interrupted/cancelled ('In Review', 'Cancelled') attempts before
         // deleting those review rows. Standalone ai_interactions rows have no
         // foreign key to reviews and remain in the ledger for cumulative token
@@ -23177,7 +23190,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_has_failed_review_logic() {
+    async fn test_set_patch_outcome_writes_the_outcome_spelling() {
+        let db = setup_db().await;
+        let thread_id = db.create_thread("root", "Subject", 100).await.unwrap();
+        db.create_message(
+            "msg1", thread_id, None, "Author", "Subject", 100, "", "", "", None, None,
+        )
+        .await
+        .unwrap();
+        let ps_id = db
+            .create_patchset(
+                thread_id, None, "msg1", "Subject", "Author", 100, 1, 1, "", "", None, 1, None,
+                true, None, None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let patch_id = db.create_patch(ps_id, "msg1", 1, "diff").await.unwrap();
+
+        for outcome in [
+            PatchOutcome::Reviewed,
+            PatchOutcome::Failed,
+            PatchOutcome::Skipped,
+            PatchOutcome::Cancelled,
+        ] {
+            // A cancel is written only to an unfinished patch of a cancelled
+            // patchset, as update_patch_status guards it.
+            if outcome == PatchOutcome::Cancelled {
+                db.update_patch_status(patch_id, "Pending").await.unwrap();
+                db.update_patchset_status(ps_id, ReviewStatus::Cancelled.as_str())
+                    .await
+                    .unwrap();
+            }
+            db.set_patch_outcome(patch_id, outcome).await.unwrap();
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT status FROM patches WHERE id = ?",
+                    libsql::params![patch_id],
+                )
+                .await
+                .unwrap();
+            let stored: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+            assert_eq!(stored, outcome.as_str());
+
+            // The restart guard's rule reads review rows only: a patch status with no
+            // failed review behind it is not a prior final outcome.
+            assert_eq!(db.prior_final_outcome(ps_id, patch_id).await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prior_final_outcome_keeps_a_failed_review_final() {
         let db = setup_db().await;
 
         // Setup patchset
@@ -23212,7 +23276,7 @@ mod tests {
         let patch_id = db.create_patch(ps_id, "msg1", 1, "diff").await.unwrap();
 
         // 1. Initial State: No reviews
-        assert!(!db.has_failed_review(ps_id, patch_id, None).await.unwrap());
+        assert_eq!(db.prior_final_outcome(ps_id, patch_id).await.unwrap(), None);
 
         // 2. Failed Review (No interaction) -> Should be detected
         let review_id = db
@@ -23223,19 +23287,25 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(db.has_failed_review(ps_id, patch_id, None).await.unwrap());
+        assert_eq!(
+            db.prior_final_outcome(ps_id, patch_id).await.unwrap(),
+            Some(PatchOutcome::Failed)
+        );
 
         // 3. Status "Failed" (No interaction) -> Should be detected
         db.update_review_status(review_id, "Failed", None)
             .await
             .unwrap();
-        assert!(db.has_failed_review(ps_id, patch_id, None).await.unwrap());
+        assert_eq!(
+            db.prior_final_outcome(ps_id, patch_id).await.unwrap(),
+            Some(PatchOutcome::Failed)
+        );
 
         // 4. Status "Reviewed" (Success) -> Should NOT be detected
         db.update_review_status(review_id, "Reviewed", None)
             .await
             .unwrap();
-        assert!(!db.has_failed_review(ps_id, patch_id, None).await.unwrap());
+        assert_eq!(db.prior_final_outcome(ps_id, patch_id).await.unwrap(), None);
 
         // 5. Status "Failed" WITH interaction_id -> Should NOT be detected (reached AI)
         // Revert to Failed first
@@ -23272,7 +23342,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(!db.has_failed_review(ps_id, patch_id, None).await.unwrap());
+        assert_eq!(db.prior_final_outcome(ps_id, patch_id).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -23557,10 +23627,9 @@ mod tests {
         assert_eq!(target, 1);
 
         // Verify blocking review is present
-        assert!(
-            db.has_failed_review(ps_failed, patch_id, None)
-                .await
-                .unwrap()
+        assert_eq!(
+            db.prior_final_outcome(ps_failed, patch_id).await.unwrap(),
+            Some(PatchOutcome::Failed)
         );
 
         // RERUN Reviewed patchset -> Should increment target count
@@ -23603,10 +23672,9 @@ mod tests {
         assert!(rows.next().await.unwrap().is_none());
 
         // Verify blocking review is NO LONGER blocking
-        assert!(
-            !db.has_failed_review(ps_failed, patch_id, None)
-                .await
-                .unwrap()
+        assert_eq!(
+            db.prior_final_outcome(ps_failed, patch_id).await.unwrap(),
+            None
         );
 
         // Verify AI failure review is NOT cancelled (remains Failed)
@@ -33101,7 +33169,7 @@ mod tests {
         drop(count_rows);
         assert_eq!(total_patchsets, 2);
 
-        // 3. `count_successful_reviews` and `has_failed_review` must route
+        // 3. `count_successful_reviews` and `prior_final_outcome` must route
         // through `read_conn()` rather than the pinned `db.conn` handle.
         let ok_rev = db
             .create_review(placeholder_id, Some(patch_id), "gemini", "pro", None, None)
@@ -33128,10 +33196,11 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert!(
-            db.has_failed_review(placeholder_id, patch_id, None)
+        assert_eq!(
+            db.prior_final_outcome(placeholder_id, patch_id)
                 .await
-                .unwrap()
+                .unwrap(),
+            Some(PatchOutcome::Failed)
         );
 
         assert!(pinned_conn_cursor.next().await.unwrap().is_some());

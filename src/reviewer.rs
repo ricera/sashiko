@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::ReviewStatus;
 use crate::ai::backoff_provider::{ReviewDeadline, ReviewTimedOut};
 use crate::ai::quota::QuotaManager;
 use crate::ai::{
@@ -28,6 +27,7 @@ use crate::prerequisites::{PrerequisitePatch, resolve_prerequisites_from_lore};
 use crate::settings::Settings;
 use crate::utils::redact_secret;
 use crate::worker::prompts::ReviewError;
+use crate::{PatchOutcome, ReviewStatus};
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1521,7 +1521,11 @@ impl Reviewer {
                 }
 
                 if should_skip {
-                    if let Err(e) = ctx.db.update_patch_status(*patch_id, "Skipped").await {
+                    if let Err(e) = ctx
+                        .db
+                        .set_patch_outcome(*patch_id, PatchOutcome::Skipped)
+                        .await
+                    {
                         warn!(
                             "Failed to mark patch {} as Skipped for patchset {}: {}",
                             patch_id, patchset_id, e
@@ -3222,25 +3226,21 @@ impl Reviewer {
                 )
                 .await?;
             }
-            let status = if completed.is_some() {
-                "Reviewed"
+            let outcome = if completed.is_some() {
+                PatchOutcome::Reviewed
             } else {
-                "Skipped"
+                PatchOutcome::Skipped
             };
-            ctx.db.update_patch_status(patch_id, status).await?;
+            ctx.db.set_patch_outcome(patch_id, outcome).await?;
             return Ok(PatchResult::Success);
         }
 
-        if ctx
-            .db
-            .has_failed_review(patchset_id, patch_id, baseline_id)
-            .await?
-        {
+        if let Some(outcome) = ctx.db.prior_final_outcome(patchset_id, patch_id).await? {
             debug!(
-                "Patch {}/{} (ID: {}) already has a failed review. Skipping to keep it visible.",
-                patchset_id, index, patch_id
+                "Patch {}/{} (ID: {}) already ended {} in an earlier run. Skipping to keep it visible.",
+                patchset_id, index, patch_id, outcome
             );
-            ctx.db.update_patch_status(patch_id, "Failed").await?;
+            ctx.db.set_patch_outcome(patch_id, outcome).await?;
             return Ok(PatchResult::ReviewFailed);
         }
 
@@ -3297,7 +3297,9 @@ impl Reviewer {
                 // review and the patch where a retry or rerun picks them up again.
                 return Err(e);
             }
-            ctx.db.update_patch_status(patch_id, "Skipped").await?;
+            ctx.db
+                .set_patch_outcome(patch_id, PatchOutcome::Skipped)
+                .await?;
             crate::metrics::inc_review_completed(crate::metrics::ReviewOutcomeMetric::SkippedOther);
 
             return Ok(PatchResult::Success);
@@ -3380,7 +3382,9 @@ impl Reviewer {
             // where a retry finds the finished row and queues the check.
             Self::queue_inherited_check_unless_embargoed(ctx, input_payload, index, embargo_until)
                 .await?;
-            ctx.db.update_patch_status(patch_id, "Skipped").await?;
+            ctx.db
+                .set_patch_outcome(patch_id, PatchOutcome::Skipped)
+                .await?;
             crate::metrics::inc_reviews_skipped_unchanged();
             let _ = ctx
                 .db
@@ -3576,7 +3580,7 @@ impl Reviewer {
                     retries += 1;
                     // Keep the review row In Review and hand it to the next
                     // attempt so an intermediate retry never writes a Failed row
-                    // that would poison has_failed_review() on crash recovery.
+                    // that would poison prior_final_outcome() on crash recovery.
                     existing_pending_review_id = Some(review_id);
                 }
                 AttemptVerdict::Retry(failure) | AttemptVerdict::GiveUp(failure) => {
@@ -3646,7 +3650,7 @@ impl Reviewer {
         }
         if let Err(e) = ctx
             .db
-            .update_patch_status(patch.patch_id, ReviewStatus::Cancelled.as_str())
+            .set_patch_outcome(patch.patch_id, PatchOutcome::Cancelled)
             .await
         {
             warn!(
@@ -3849,7 +3853,9 @@ impl Reviewer {
             // review and the patch where a retry or rerun picks them up again.
             return Err(e);
         }
-        ctx.db.update_patch_status(patch.patch_id, "Failed").await?;
+        ctx.db
+            .set_patch_outcome(patch.patch_id, PatchOutcome::Failed)
+            .await?;
         Self::record_failed_review_metrics(ctx, review_id, patch.patchset_id, failure.tokens).await;
         Ok(PatchResult::ReviewFailed)
     }
@@ -4071,7 +4077,7 @@ impl Reviewer {
                 return Err(e);
             }
             ctx.db
-                .update_patch_status(patch.patch_id, "Skipped")
+                .set_patch_outcome(patch.patch_id, PatchOutcome::Skipped)
                 .await?;
             crate::metrics::inc_review_completed(crate::metrics::ReviewOutcomeMetric::SkippedOther);
             return Ok(AttemptVerdict::Final(PatchResult::Success));
@@ -4142,7 +4148,7 @@ impl Reviewer {
                 .await?;
         }
         ctx.db
-            .update_patch_status(patch.patch_id, "Reviewed")
+            .set_patch_outcome(patch.patch_id, PatchOutcome::Reviewed)
             .await?;
         Ok(AttemptVerdict::Final(PatchResult::Success))
     }
