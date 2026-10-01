@@ -1228,7 +1228,7 @@ pub struct GitSettings {
 }
 
 /// What a reference repository is, which decides how the prompt frames it.
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ReferenceKind {
     /// The Linux kernel tree the code under review builds against. Attaching
