@@ -1400,8 +1400,13 @@ async fn ingest_benchmark_commits(
     let repo_url = Some(repo_override.unwrap_or(DEFAULT_KERNEL_REPO_URL).to_string());
     let repo_path = PathBuf::from(&settings.git.repository_path);
     let (tx, mut rx) = mpsc::channel::<Event>(to_fetch.len().saturating_mul(2).max(32));
-    let (mut fetch_agent, _fetch_req_tx) =
-        FetchAgent::new(repo_path, tx, settings.forge.api_token.clone());
+    let (mut fetch_agent, _fetch_req_tx) = FetchAgent::new(
+        repo_path,
+        tx,
+        settings.forge.api_token.clone(),
+        // Nothing reads a benchmark run's activity.
+        crate::activity::ActivityRegistry::new(),
+    );
 
     fetch_agent
         .fetch_and_submit_batch(repo_url, to_fetch.clone())
@@ -1661,9 +1666,14 @@ async fn run_benchmark_reviews(
         related_preexisting: Default::default(),
     };
     let reviewer = Arc::new(
-        Reviewer::new(db.clone(), settings.clone())
-            .await
-            .with_worker_overrides(worker_overrides),
+        Reviewer::new(
+            db.clone(),
+            settings.clone(),
+            // Nothing reads a benchmark run's activity.
+            crate::activity::ActivityRegistry::new(),
+        )
+        .await
+        .with_worker_overrides(worker_overrides),
     );
     let reviewer_task = {
         let reviewer = reviewer.clone();

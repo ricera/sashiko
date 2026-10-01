@@ -49,6 +49,79 @@ pub fn stage_short_label(project: ProjectId, stage: &str) -> Option<&'static str
     }
 }
 
+/// Rank of a review stage of `project` in pipeline order, or `None` for a
+/// name the project's tables do not know (including the pre-screen and the
+/// planner, which are not stage rows).
+///
+/// Ordering lives on the daemon side because only the daemon knows which
+/// project it reviews; clients receive the rank rather than deriving one from
+/// the name.
+pub fn stage_order(project: ProjectId, stage: &str) -> Option<u32> {
+    let tables = stage_tables(project);
+    let normalized = guard::normalize_stage_name(stage);
+    if let Some(i) = tables.analysis.iter().position(|s| s.name == normalized) {
+        return Some(i as u32);
+    }
+    // Through the lookup rather than by exact name, so each parallel
+    // post-verification-N stage ranks with the post-verification entry it
+    // runs for instead of falling to the end, after report.
+    let consolidation = (tables.consolidation_by_name)(stage)?;
+    tables
+        .consolidation
+        .iter()
+        .position(|s| s.name == consolidation.name)
+        .map(|i| (tables.analysis.len() + i) as u32)
+}
+
+/// A project's stage tables: its analysis stages, then the consolidation
+/// stages that always follow, and the lookup that maps a parallel
+/// consolidation stage's name to its table entry.
+struct StageTables {
+    analysis: &'static [linux_patch_review::AnalysisStage],
+    consolidation: &'static [&'static linux_patch_review::ConsolidationStage],
+    consolidation_by_name: fn(&str) -> Option<&'static linux_patch_review::ConsolidationStage>,
+}
+
+fn stage_tables(project: ProjectId) -> StageTables {
+    macro_rules! tables {
+        ($workflow:ident) => {
+            StageTables {
+                analysis: $workflow::ANALYSIS_STAGES,
+                consolidation: $workflow::CONSOLIDATION_STAGES,
+                consolidation_by_name: $workflow::consolidation_stage_by_name,
+            }
+        };
+    }
+    match project {
+        ProjectId::Linux => tables!(linux_patch_review),
+        ProjectId::Sashiko => tables!(sashiko_patch_review),
+        ProjectId::Gcc => tables!(gcc_patch_review),
+        ProjectId::Qemu => tables!(qemu_patch_review),
+        ProjectId::Zephyr => tables!(zephyr_patch_review),
+        ProjectId::E2fsprogs => tables!(e2fsprogs_patch_review),
+        ProjectId::Llvm => tables!(llvm_patch_review),
+        ProjectId::BinutilsGdb => tables!(binutils_gdb_patch_review),
+    }
+}
+
+/// Whether a stage of `project` is shown as its own row of live activity.
+///
+/// The single predicate shared by the daemon's decoding of worker progress and
+/// its model-slot observer. The pre-screen and the planner tag their model calls
+/// like every other stage, and the worker reports their turns too (they are
+/// counted stages for the terminal progress bar), but their progress is the
+/// patch's phase rather than a stage row. A row opened for one of them would
+/// have nobody responsible for closing it, and would sit at its first reported
+/// wait until the whole patchset ended.
+pub fn reports_stage_row(project: ProjectId, stage: &str) -> bool {
+    // Both have short labels for the terminal display, so a label alone is
+    // not enough.
+    !matches!(
+        guard::normalize_stage_name(stage).as_str(),
+        "pre-screen" | "planning"
+    ) && stage_short_label(project, stage).is_some()
+}
+
 /// Returns the default total stage count (all analysis + consolidation stages)
 /// when dynamic planning has not yet narrowed the fan-out.
 pub fn default_stage_count(project: ProjectId) -> usize {
@@ -298,4 +371,54 @@ pub fn refine_planned_stages_with_post_verification(
         }
     }
     updated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Display order comes from the tables, in the order the pipeline runs
+    /// them, for each project separately.
+    #[test]
+    fn test_stage_order_follows_each_projects_pipeline() {
+        for project in [
+            ProjectId::Linux,
+            ProjectId::Sashiko,
+            ProjectId::Gcc,
+            ProjectId::Qemu,
+            ProjectId::Zephyr,
+            ProjectId::E2fsprogs,
+        ] {
+            let tables = stage_tables(project);
+            let names: Vec<&str> = tables
+                .analysis
+                .iter()
+                .map(|s| s.name)
+                .chain(tables.consolidation.iter().map(|s| s.name))
+                .collect();
+            for (rank, name) in names.iter().enumerate() {
+                assert_eq!(stage_order(project, name), Some(rank as u32), "{name}");
+                assert!(reports_stage_row(project, name), "{name}");
+            }
+            // The planner and the pre-screen are the patch's phase, not rows,
+            // and have no rank; nor does a name the table does not know.
+            for name in ["planning", "pre-screen", "nonexistent"] {
+                assert_eq!(stage_order(project, name), None, "{name}");
+                assert!(!reports_stage_row(project, name), "{name}");
+            }
+        }
+        // Each parallel post-verification stage ranks with the entry it runs
+        // for, ahead of the report rather than unranked after it.
+        for project in [ProjectId::Linux, ProjectId::Sashiko] {
+            let base = stage_order(project, "post-verification").expect("ranked");
+            for name in linux_patch_review::POST_VERIFICATION_STAGE_NAMES {
+                assert_eq!(stage_order(project, name), Some(base), "{name}");
+                assert!(reports_stage_row(project, name), "{name}");
+            }
+            assert!(stage_order(project, "report") > Some(base));
+        }
+        // Names are matched the way the rest of the pipeline matches them.
+        assert_eq!(stage_order(ProjectId::Linux, "Stage_Goal"), Some(0));
+        assert_eq!(stage_order(ProjectId::Sashiko, "llm-pipeline"), Some(5));
+    }
 }

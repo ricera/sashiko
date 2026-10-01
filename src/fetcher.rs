@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::activity::{ActivityKey, ActivityRegistry, Phase};
 use crate::db::{Database, FetchQueueRow};
 use crate::events::{Event, MessageSource};
 use crate::utils::redact_secret;
@@ -66,6 +67,37 @@ pub struct FetchAgent {
     mr_metadata: std::sync::Mutex<HashMap<String, (Option<String>, Option<String>, Option<i64>)>>,
     gitlab_token: Option<String>,
     db: Option<(Arc<Database>, u32)>,
+    /// Where each requested commit or range reports the git operation in
+    /// flight. A fetch against a slow or unreachable remote otherwise leaves
+    /// its patchset sitting in Fetching with nothing to say why.
+    activity: Arc<ActivityRegistry>,
+}
+
+/// The fetch activity of one batch of commits or ranges, cleared when the
+/// batch is done however it ends: the fetch paths leave early on every
+/// failure, and an entry left behind would claim a fetch is still running.
+struct BatchMarks<'a> {
+    activity: &'a ActivityRegistry,
+    commits: Vec<String>,
+}
+
+impl BatchMarks<'_> {
+    /// Keyed by what was asked for, a commit or a range, because that is all
+    /// a fetch knows; the API finds the patchset through its placeholder.
+    fn mark(&self, phase: Phase) {
+        for commit in &self.commits {
+            self.activity
+                .update(ActivityKey::Commit(commit.clone()), phase.clone());
+        }
+    }
+}
+
+impl Drop for BatchMarks<'_> {
+    fn drop(&mut self) {
+        for commit in &self.commits {
+            self.activity.clear(&ActivityKey::Commit(commit.clone()));
+        }
+    }
 }
 
 impl FetchAgent {
@@ -73,6 +105,7 @@ impl FetchAgent {
         repo_path: PathBuf,
         main_tx: mpsc::Sender<Event>,
         gitlab_token: Option<String>,
+        activity: Arc<ActivityRegistry>,
     ) -> (Self, mpsc::Sender<FetchRequest>) {
         let (tx, rx) = mpsc::channel(100);
         (
@@ -83,6 +116,7 @@ impl FetchAgent {
                 mr_metadata: std::sync::Mutex::new(HashMap::new()),
                 gitlab_token,
                 db: None,
+                activity,
             },
             tx,
         )
@@ -108,6 +142,10 @@ impl FetchAgent {
             mr_metadata.remove(&req.commit_hash);
         }
         drop(mr_metadata);
+        // Batched on a tick, so a request can wait that long before anything
+        // happens to it.
+        self.activity
+            .update(ActivityKey::Commit(req.commit_hash.clone()), Phase::Queued);
         queue
             .entry(req.repo_url)
             .or_default()
@@ -332,6 +370,13 @@ impl FetchAgent {
     }
 
     async fn process_fetch_queue_row(&self, db: &Database, row: FetchQueueRow, max_retries: u32) {
+        let marks = BatchMarks {
+            activity: &self.activity,
+            commits: vec![row.commit_range.clone()],
+        };
+        marks.mark(Phase::GitOp {
+            op: "git rev-parse (checking commit presence)".to_string(),
+        });
         let commits_to_check = Self::collect_endpoints(&row.commit_range);
         let mut missing_commits = Vec::new();
         for commit in &commits_to_check {
@@ -351,9 +396,14 @@ impl FetchAgent {
                 return;
             }
 
+            // Redacted: a forge token can ride in the URL, and this is served
+            // to anyone who can read the patchset.
             let url_display = redact_secret(&row.repo_url);
             let remote_name = self.get_remote_name(&row.repo_url);
 
+            marks.mark(Phase::GitOp {
+                op: format!("git remote setup for {}", url_display),
+            });
             if let Err(e) = self.ensure_remote(&remote_name, &row.repo_url).await {
                 let err_msg = format!(
                     "Failed to set up remote {}: {}",
@@ -366,12 +416,20 @@ impl FetchAgent {
                 return;
             }
 
+            marks.mark(Phase::Fetching {
+                remote: url_display.clone(),
+                commits: missing_commits.len(),
+            });
             if let Err(e) = self.fetch_commits(&remote_name, &missing_commits).await {
                 warn!(
                     "Optimistic fetch failed for {}: {}. Falling back to full fetch.",
                     url_display,
                     redact_secret(&e.to_string())
                 );
+                marks.mark(Phase::Fetching {
+                    remote: format!("{} (all heads)", url_display),
+                    commits: missing_commits.len(),
+                });
                 if let Err(e) = self.fetch_all(&remote_name).await {
                     let err_msg = format!(
                         "Failed to fetch from {}: {}",
@@ -408,6 +466,9 @@ impl FetchAgent {
             }
         }
 
+        marks.mark(Phase::GitOp {
+            op: "extracting patch metadata".to_string(),
+        });
         let events = if row.commit_range.contains("..") {
             match self
                 .extract_range_events(
@@ -516,6 +577,13 @@ impl FetchAgent {
                 .as_deref()
                 .map(redact_secret)
                 .unwrap_or_else(|| "local".to_string());
+            let marks = BatchMarks {
+                activity: &self.activity,
+                commits: commit_list.clone(),
+            };
+            marks.mark(Phase::GitOp {
+                op: "git rev-parse (checking commit presence)".to_string(),
+            });
 
             debug!(
                 "Processing {} commits for remote {}",
@@ -576,7 +644,12 @@ impl FetchAgent {
                         missing_commits
                     );
                     // Do not continue here; let it fall through to Step 3 where it will fail individually
-                } else if let Err(e) = self.ensure_remote(&remote_name, &url).await {
+                } else if let Err(e) = {
+                    marks.mark(Phase::GitOp {
+                        op: format!("git remote setup for {}", url_display),
+                    });
+                    self.ensure_remote(&remote_name, &url).await
+                } {
                     let err_msg = redact_secret(&e.to_string());
                     error!("Failed to ensure remote {}: {}", url_display, err_msg);
                     for item in &commit_list {
@@ -589,13 +662,23 @@ impl FetchAgent {
                         }
                     }
                     fetch_failed = true;
-                } else if let Err(e) = self.fetch_commits(&remote_name, &missing_commits).await {
+                } else if let Err(e) = {
+                    marks.mark(Phase::Fetching {
+                        remote: url_display.clone(),
+                        commits: missing_commits.len(),
+                    });
+                    self.fetch_commits(&remote_name, &missing_commits).await
+                } {
                     // 1. Optimistic fetch failed; fall back to fetching all heads.
                     warn!(
                         "Optimistic fetch failed for {}: {}. Falling back to full fetch.",
                         url_display,
                         redact_secret(&e.to_string())
                     );
+                    marks.mark(Phase::Fetching {
+                        remote: format!("{} (all heads)", url_display),
+                        commits: missing_commits.len(),
+                    });
                     if let Err(e) = self.fetch_all(&remote_name).await {
                         let err_msg = redact_secret(&e.to_string());
                         error!("Full fetch failed for {}: {}", url_display, err_msg);
@@ -620,6 +703,9 @@ impl FetchAgent {
             }
 
             // 3. Process each commit or range
+            marks.mark(Phase::GitOp {
+                op: "extracting patch metadata".to_string(),
+            });
             for commit_or_range in commit_list {
                 if fetch_failed && items_needing_fetch.contains(&commit_or_range) {
                     continue;
@@ -1090,7 +1176,12 @@ mod tests {
     async fn test_fetch_agent_lifecycle() {
         let (tx, _rx) = mpsc::channel(1);
         let repo_path = PathBuf::from("/tmp");
-        let (_agent, _sender) = FetchAgent::new(repo_path, tx, None);
+        let (_agent, _sender) = FetchAgent::new(
+            repo_path,
+            tx,
+            None,
+            crate::activity::ActivityRegistry::new(),
+        );
     }
 
     #[tokio::test]
@@ -1126,7 +1217,12 @@ mod tests {
             .await?;
 
         let (tx, _rx) = mpsc::channel(1);
-        let (agent, _) = FetchAgent::new(repo_path.clone(), tx, None);
+        let (agent, _) = FetchAgent::new(
+            repo_path.clone(),
+            tx,
+            None,
+            crate::activity::ActivityRegistry::new(),
+        );
 
         let output = crate::git_cmd::in_dir_async(&repo_path)
             .args(["rev-parse", "HEAD"])
@@ -1192,7 +1288,12 @@ mod tests {
             .await?;
 
         let (tx, _rx) = mpsc::channel(1);
-        let (agent, _) = FetchAgent::new(repo_path.clone(), tx, None);
+        let (agent, _) = FetchAgent::new(
+            repo_path.clone(),
+            tx,
+            None,
+            crate::activity::ActivityRegistry::new(),
+        );
 
         let output = crate::git_cmd::in_dir_async(&repo_path)
             .args(["rev-parse", "HEAD^{tree}"])
@@ -1230,7 +1331,12 @@ mod tests {
             .await?;
 
         let (tx, mut rx) = mpsc::channel(10);
-        let (agent, _) = FetchAgent::new(repo_path, tx, None);
+        let (agent, _) = FetchAgent::new(
+            repo_path,
+            tx,
+            None,
+            crate::activity::ActivityRegistry::new(),
+        );
 
         let req = FetchRequest {
             repo_url: Some("https://oauth2:glpat_secret123@127.0.0.1:0/group/repo.git".to_string()),
@@ -1342,7 +1448,12 @@ mod tests {
 
         let range = format!("{}..{}", base_sha, head_sha);
         let (tx, mut rx) = mpsc::channel(10);
-        let (agent, _) = FetchAgent::new(repo_path, tx, None);
+        let (agent, _) = FetchAgent::new(
+            repo_path,
+            tx,
+            None,
+            crate::activity::ActivityRegistry::new(),
+        );
 
         let mut queue: HashMap<Option<String>, HashSet<String>> = HashMap::new();
         queue.entry(None).or_default().insert(range.clone());
@@ -1457,7 +1568,12 @@ mod tests {
 
         let range = format!("{}..{}", base_sha, head_sha);
         let (tx, mut rx) = mpsc::channel(10);
-        let (agent, _) = FetchAgent::new(repo_path, tx, None);
+        let (agent, _) = FetchAgent::new(
+            repo_path,
+            tx,
+            None,
+            crate::activity::ActivityRegistry::new(),
+        );
         agent.mr_metadata.lock().unwrap().insert(
             range.clone(),
             (
@@ -1556,7 +1672,12 @@ mod tests {
         let remote_range = format!("{}..deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", base_sha);
 
         let (tx, mut rx) = mpsc::channel(10);
-        let (agent, _) = FetchAgent::new(repo_path, tx, None);
+        let (agent, _) = FetchAgent::new(
+            repo_path,
+            tx,
+            None,
+            crate::activity::ActivityRegistry::new(),
+        );
         agent.mr_metadata.lock().unwrap().insert(
             local_range.clone(),
             (
@@ -1696,7 +1817,12 @@ mod tests {
         .await?;
 
         let (tx, mut rx) = mpsc::channel(10);
-        let (agent, _) = FetchAgent::new(repo_path, tx, None);
+        let (agent, _) = FetchAgent::new(
+            repo_path,
+            tx,
+            None,
+            crate::activity::ActivityRegistry::new(),
+        );
         let agent = agent.with_db(db.clone(), 2);
 
         agent.drain_db_queue(&db, 2).await;
