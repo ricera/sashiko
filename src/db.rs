@@ -61,6 +61,28 @@ pub use stats_queries::{
     canonical_labels_json, decode_labels_json,
 };
 
+/// Most messages of one review's conversation stored for its live log.
+///
+/// A review that runs long enough to reach this keeps streaming nothing more
+/// until its final log lands; the page says the live view was capped.
+#[cfg(feature = "server")]
+const MAX_LIVE_LOG_ENTRIES: i64 = 2000;
+
+/// Where a review's streamed conversation stands.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveLogSpan {
+    /// The lowest stored seq, or `None` when nothing is stored. It marks the
+    /// run the entries belong to: a later run of the same review row starts
+    /// past every seq an earlier run used, so a reader holding entries from
+    /// one run sees this change when another starts.
+    pub first_seq: Option<i64>,
+    /// The seq a run starting now should use first: past every seq stored.
+    pub next_seq: i64,
+    /// Whether streaming stopped at [`MAX_LIVE_LOG_ENTRIES`].
+    pub capped: bool,
+}
+
 /// The SQL form of [`Database::is_closed_to_new_parts`], for the statements
 /// that have to ask the question of a row they are updating. The two must
 /// answer alike, which a test below checks.
@@ -3918,7 +3940,9 @@ impl Database {
                 "UPDATE reviews
                     SET status = 'In Review', interaction_id = NULL,
                         inherited_from_review_id = NULL, baseline_commit = NULL,
-                        cheap = 0, stages = NULL
+                        cheap = 0, stages = NULL,
+                        stage_failures = NULL, stage_durations = NULL,
+                        duration_seconds = NULL, attempt = NULL
                   WHERE id = (
                       SELECT id FROM reviews
                        WHERE patchset_id = ?
@@ -4277,7 +4301,149 @@ impl Database {
         if updated == 0 {
             bail!("review {} no longer exists or was superseded", review_id);
         }
+        // Every terminal transition lands its final log here, so the streamed
+        // copy goes in the same call: a reader sees the live log or the final
+        // one, never neither, and nothing is left behind to sweep. Anything
+        // that wants to keep the streamed entries -- promoting them to the
+        // final log, say -- must read them before calling this.
+        self.delete_review_log_entries(review_id).await?;
         Ok(())
+    }
+
+    /// Appends one streamed message of a running review's conversation.
+    ///
+    /// `message_json` is a serialised [`crate::ai::AiMessage`], the type the
+    /// finished log stores, so the live log and the finished log cannot drift
+    /// into two shapes. Compressed as `reviews.logs` is, because a tool result
+    /// can be a whole file. Once the review holds [`MAX_LIVE_LOG_ENTRIES`]
+    /// rows, writes are dropped without error: a runaway review degrades its
+    /// own live view rather than flooding the table, and
+    /// [`review_live_log_span`](Self::review_live_log_span) says so. The cap
+    /// counts rows rather than reading `seq`, because a run that follows an
+    /// earlier one on the same review row does not start at 0.
+    pub async fn append_review_log_entry(
+        &self,
+        review_id: i64,
+        seq: i64,
+        stage: Option<&str>,
+        role: &str,
+        message_json: &str,
+    ) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.execute(
+            "INSERT INTO review_log_entries (review_id, seq, stage, role, message, created_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6
+                 WHERE (SELECT COUNT(*) FROM review_log_entries WHERE review_id = ?1) < ?7",
+            libsql::params![
+                review_id,
+                seq,
+                stage,
+                role,
+                crate::compression::compress_string_if_needed(message_json),
+                now,
+                MAX_LIVE_LOG_ENTRIES
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// A running review's streamed conversation, in order.
+    ///
+    /// `after_seq` returns only what follows a sequence the caller already
+    /// holds. A row whose message does not parse is skipped rather than shown
+    /// as something it is not.
+    pub async fn get_review_log_entries(
+        &self,
+        review_id: i64,
+        after_seq: Option<i64>,
+    ) -> Result<Vec<crate::api::LiveLogEntry>> {
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT seq, stage, message, created_at FROM review_log_entries
+                 WHERE review_id = ? AND seq > ? ORDER BY seq",
+                libsql::params![review_id, after_seq.unwrap_or(-1)],
+            )
+            .await?;
+
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let Some(message) = crate::compression::get_compressed_string_opt(&row, 2)
+                .ok()
+                .flatten()
+                .and_then(|m| serde_json::from_str::<crate::ai::AiMessage>(&m).ok())
+            else {
+                continue;
+            };
+            out.push(crate::api::LiveLogEntry {
+                seq: row.get::<i64>(0)?,
+                stage: row.get::<Option<String>>(1)?,
+                // The project is the daemon's setting, not the database's;
+                // the route that serves the entries adds the label.
+                stage_label: None,
+                created_at: row.get::<i64>(3)?,
+                message,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Where a review's streamed conversation stands: which run it belongs
+    /// to, where the next run should start, and whether it reached the cap,
+    /// after which nothing more is stored until the final log lands.
+    pub async fn review_live_log_span(&self, review_id: i64) -> Result<LiveLogSpan> {
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT MIN(seq), MAX(seq), COUNT(*) FROM review_log_entries WHERE review_id = ?",
+                libsql::params![review_id],
+            )
+            .await?;
+        let (first, last, count) = match rows.next().await? {
+            Some(row) => (
+                row.get::<Option<i64>>(0)?,
+                row.get::<Option<i64>>(1)?,
+                row.get::<i64>(2)?,
+            ),
+            None => (None, None, 0),
+        };
+        Ok(LiveLogSpan {
+            first_seq: first,
+            next_seq: last.map_or(0, |l| l + 1),
+            capped: count >= MAX_LIVE_LOG_ENTRIES,
+        })
+    }
+
+    /// Drops a review's streamed conversation.
+    pub async fn delete_review_log_entries(&self, review_id: i64) -> Result<()> {
+        self.execute(
+            "DELETE FROM review_log_entries WHERE review_id = ?",
+            libsql::params![review_id],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Removes streamed entries of every review that is not running.
+    ///
+    /// A daemon killed mid-review never completes it, so its rows would
+    /// otherwise linger. Written as "not one of the running reviews" rather
+    /// than "one of the finished reviews", so rows whose review row is gone
+    /// altogether go too.
+    pub async fn sweep_orphan_review_log_entries(&self) -> Result<u64> {
+        let count = self
+            .execute(
+                "DELETE FROM review_log_entries WHERE review_id NOT IN (
+                     SELECT id FROM reviews WHERE status IN ('Pending', 'In Review')
+                 )",
+                (),
+            )
+            .await?;
+        Ok(count)
     }
 
     pub async fn create_ai_interaction(&self, params: AiInteractionParams<'_>) -> Result<()> {
@@ -15969,9 +16135,7 @@ impl Database {
             .await?;
         let mut transitioned = 0u64;
         if id_opt.is_some() {
-            tx_db
-                .delete_aborted_review_children_in_tx(review_id)
-                .await?;
+            tx_db.end_aborted_review_children_in_tx(review_id).await?;
             transitioned = tx_db
                 .execute(
                     "UPDATE reviews
@@ -16034,9 +16198,7 @@ impl Database {
             .await?;
         let mut transitioned = 0u64;
         if let Some(review_id) = id_opt {
-            tx_db
-                .delete_aborted_review_children_in_tx(review_id)
-                .await?;
+            tx_db.end_aborted_review_children_in_tx(review_id).await?;
             transitioned = tx_db
                 .execute(
                     "UPDATE reviews
@@ -16053,6 +16215,22 @@ impl Database {
             crate::metrics::ReviewOutcomeMetric::Cancelled,
             transitioned,
         );
+        Ok(())
+    }
+
+    /// Clears what a review that is ending, not retrying, left behind: the
+    /// partial artifacts, and its streamed log, which nothing will replace
+    /// with a final one. A review about to retry keeps the streamed log for
+    /// now: the next worker numbers its entries past it before clearing it,
+    /// so a page left open sees the run change rather than lose the new
+    /// run's first entries behind its cursor.
+    async fn end_aborted_review_children_in_tx(&self, review_id: i64) -> Result<()> {
+        self.delete_aborted_review_children_in_tx(review_id).await?;
+        self.execute(
+            "DELETE FROM review_log_entries WHERE review_id = ?",
+            libsql::params![review_id],
+        )
+        .await?;
         Ok(())
     }
 
@@ -16116,7 +16294,9 @@ impl Database {
                 "UPDATE reviews
                     SET status = 'In Review', interaction_id = NULL,
                         inherited_from_review_id = NULL, baseline_commit = NULL,
-                        cheap = 0, stages = NULL
+                        cheap = 0, stages = NULL,
+                        stage_failures = NULL, stage_durations = NULL,
+                        duration_seconds = NULL, attempt = NULL
                   WHERE id = ?
                     AND COALESCE(status, '') != 'Cancelled'
                     AND NOT EXISTS (
@@ -16170,7 +16350,7 @@ impl Database {
             }
         }
         for rev_id in review_ids {
-            tx_db.delete_aborted_review_children_in_tx(rev_id).await?;
+            tx_db.end_aborted_review_children_in_tx(rev_id).await?;
             tx_db
                 .execute(
                     "UPDATE reviews
@@ -16228,9 +16408,7 @@ impl Database {
                 PanickedPatchOutcome::KeptCompletedReview
             }
             Some((review_id, Some(status))) if status == ReviewStatus::InReview.as_str() => {
-                tx_db
-                    .delete_aborted_review_children_in_tx(review_id)
-                    .await?;
+                tx_db.end_aborted_review_children_in_tx(review_id).await?;
                 tx_db
                     .execute(
                         "UPDATE reviews
@@ -40754,5 +40932,303 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         // A patchset that did not come from a fetch has no fetch commit.
         let (ordinary, _, _) = reviewed_patchset(&db, "ordinary").await;
         assert_eq!(db.get_patchset_fetch_commit(ordinary).await.unwrap(), None);
+    }
+
+    fn live_message(role: &str, content: &str) -> String {
+        serde_json::json!({ "role": role, "content": content }).to_string()
+    }
+
+    #[tokio::test]
+    async fn test_review_log_entries_round_trip_in_order() {
+        let db = setup_db().await;
+        let (_, _, review_id) = reviewed_patchset(&db, "log1").await;
+
+        // Inserted out of order to prove the read is ordered by seq, not rowid.
+        db.append_review_log_entry(
+            review_id,
+            2,
+            Some("execution-flow"),
+            "tool",
+            &live_message("tool", "tool output"),
+        )
+        .await
+        .unwrap();
+        db.append_review_log_entry(review_id, 0, None, "system", &live_message("system", "sys"))
+            .await
+            .unwrap();
+        // Carries the calls as data, exactly as the finished log stores them.
+        db.append_review_log_entry(
+            review_id,
+            1,
+            Some("execution-flow"),
+            "assistant",
+            &serde_json::json!({
+                "role": "assistant",
+                "content": "thinking",
+                "tool_calls": [{"id": "c0", "function_name": "git_grep",
+                                "arguments": {"pattern": "x"}}],
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+        let entries = db.get_review_log_entries(review_id, None).await.unwrap();
+        let seqs: Vec<i64> = entries.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, [0, 1, 2]);
+        assert_eq!(entries[0].message.role, crate::ai::AiRole::System);
+        assert_eq!(entries[0].stage, None);
+        assert_eq!(entries[2].stage.as_deref(), Some("execution-flow"));
+        assert_eq!(entries[2].message.content.as_deref(), Some("tool output"));
+        let calls = entries[1]
+            .message
+            .tool_calls
+            .as_ref()
+            .expect("calls survive");
+        assert_eq!(calls[0].function_name, "git_grep");
+        assert_eq!(calls[0].arguments["pattern"], "x");
+
+        // Only what follows a sequence already held.
+        let tail = db.get_review_log_entries(review_id, Some(0)).await.unwrap();
+        assert_eq!(tail.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2]);
+        assert!(
+            db.get_review_log_entries(review_id, Some(2))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A tool result can be a whole file; it is stored compressed, as the
+    /// finished log is, and reads back whole.
+    #[tokio::test]
+    async fn test_a_large_review_log_entry_is_stored_compressed_and_read_whole() {
+        let db = setup_db().await;
+        let (_, _, review_id) = reviewed_patchset(&db, "logbig").await;
+        let big = "line of a large file\n".repeat(20_000);
+        db.append_review_log_entry(
+            review_id,
+            0,
+            Some("goal"),
+            "tool",
+            &live_message("tool", &big),
+        )
+        .await
+        .unwrap();
+        let mut rows = db
+            .conn
+            .query("SELECT typeof(message) FROM review_log_entries", ())
+            .await
+            .unwrap();
+        let kind: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        assert_eq!(kind, "blob");
+        let entries = db.get_review_log_entries(review_id, None).await.unwrap();
+        assert_eq!(entries[0].message.content.as_deref(), Some(big.as_str()));
+    }
+
+    /// Writes past the cap are dropped rather than erroring, and the cap is
+    /// reported so the page can say why the live log stopped.
+    #[tokio::test]
+    async fn test_review_log_entries_are_capped() {
+        let db = setup_db().await;
+        let (_, _, review_id) = reviewed_patchset(&db, "log3").await;
+
+        let span = db.review_live_log_span(review_id).await.unwrap();
+        assert_eq!(
+            span,
+            LiveLogSpan {
+                first_seq: None,
+                next_seq: 0,
+                capped: false
+            }
+        );
+        // Started past an earlier run's seqs, as a restarted review is: the
+        // cap counts rows, so it is not reached early by a high first seq.
+        let start = MAX_LIVE_LOG_ENTRIES + 10;
+        for seq in start..start + MAX_LIVE_LOG_ENTRIES - 1 {
+            db.append_review_log_entry(review_id, seq, None, "user", &live_message("user", "x"))
+                .await
+                .unwrap();
+        }
+        assert!(!db.review_live_log_span(review_id).await.unwrap().capped);
+        let last = start + MAX_LIVE_LOG_ENTRIES - 1;
+        for seq in [last, last + 1, last + 50] {
+            db.append_review_log_entry(review_id, seq, None, "user", &live_message("user", "x"))
+                .await
+                .unwrap();
+        }
+        let entries = db.get_review_log_entries(review_id, None).await.unwrap();
+        assert_eq!(
+            entries.len() as i64,
+            MAX_LIVE_LOG_ENTRIES,
+            "only in-cap entries are stored"
+        );
+        assert_eq!(entries.last().map(|e| e.seq), Some(last));
+        let span = db.review_live_log_span(review_id).await.unwrap();
+        assert!(span.capped);
+        assert_eq!(span.first_seq, Some(start));
+        assert_eq!(span.next_seq, last + 1);
+    }
+
+    /// The final log replaces the streamed one in the same call, so a reader
+    /// sees one or the other.
+    #[tokio::test]
+    async fn test_complete_review_clears_its_streamed_log() {
+        let db = setup_db().await;
+        let (_, _, review_id) = reviewed_patchset(&db, "log2").await;
+        let (_, _, other) = reviewed_patchset(&db, "log2b").await;
+        for seq in 0..5 {
+            db.append_review_log_entry(
+                review_id,
+                seq,
+                Some("goal"),
+                "user",
+                &live_message("user", "u"),
+            )
+            .await
+            .unwrap();
+        }
+        db.append_review_log_entry(other, 0, Some("goal"), "user", &live_message("user", "u"))
+            .await
+            .unwrap();
+
+        db.complete_review(review_id, "Reviewed", "ok", None, None, None, Some("[]"))
+            .await
+            .unwrap();
+        assert!(
+            db.get_review_log_entries(review_id, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.get_review_log_entries(other, None).await.unwrap().len(),
+            1,
+            "another review's entries are untouched"
+        );
+    }
+
+    /// A daemon killed mid-review never completes it. The sweep keeps what a
+    /// running review streamed and drops the rest, including rows whose review
+    /// row is gone altogether.
+    #[tokio::test]
+    async fn test_orphan_sweep_spares_running_reviews() {
+        let db = setup_db().await;
+        let (_, _, finished) = reviewed_patchset(&db, "log4").await;
+        let (_, _, running) = reviewed_patchset(&db, "log5").await;
+        let (_, _, pending) = reviewed_patchset(&db, "log6").await;
+        let vanished = 999_999;
+
+        for review in [finished, running, pending, vanished] {
+            db.append_review_log_entry(review, 0, None, "user", &live_message("user", "x"))
+                .await
+                .unwrap();
+        }
+        // Set directly: complete_review would clear the rows itself.
+        db.update_review_status(finished, "Failed", None)
+            .await
+            .unwrap();
+        db.update_review_status(running, "In Review", None)
+            .await
+            .unwrap();
+
+        let swept = db.sweep_orphan_review_log_entries().await.unwrap();
+        assert_eq!(swept, 2);
+        for (review, kept) in [(finished, 0), (vanished, 0), (running, 1), (pending, 1)] {
+            assert_eq!(
+                db.get_review_log_entries(review, None).await.unwrap().len(),
+                kept,
+                "review {review}"
+            );
+        }
+    }
+
+    /// A review reset to Pending by a restart reuses its row. Its entries are
+    /// deleted when it starts again, and the new run must not collide with
+    /// the old one's seqs; the reviewer starts it at `next_seq`.
+    #[tokio::test]
+    async fn test_a_restarted_review_streams_past_the_old_run() {
+        let db = setup_db().await;
+        let (_, _, review_id) = reviewed_patchset(&db, "log7").await;
+        db.append_review_log_entry(review_id, 0, None, "user", &live_message("user", "old"))
+            .await
+            .unwrap();
+        assert!(
+            db.append_review_log_entry(review_id, 0, None, "user", &live_message("user", "dup"))
+                .await
+                .is_err(),
+            "the unique index refuses a duplicate rather than storing it twice"
+        );
+        let next = db.review_live_log_span(review_id).await.unwrap().next_seq;
+        assert_eq!(next, 1);
+        db.delete_review_log_entries(review_id).await.unwrap();
+        db.append_review_log_entry(review_id, next, None, "user", &live_message("user", "new"))
+            .await
+            .unwrap();
+        let entries = db.get_review_log_entries(review_id, None).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].seq, 1);
+        assert_eq!(entries[0].message.content.as_deref(), Some("new"));
+        assert_eq!(
+            db.review_live_log_span(review_id).await.unwrap().first_seq,
+            Some(1),
+            "the new run is told apart from the old by where it starts"
+        );
+    }
+
+    /// A review cancelled with its patchset ends without a final log, so its
+    /// streamed one goes with the rest of what it left behind; nothing else
+    /// would remove it before the next restart.
+    #[tokio::test]
+    async fn test_cancelled_aborted_review_drops_its_streamed_log() {
+        let db = setup_db().await;
+        let (ps, _, review_id) = reviewed_patchset(&db, "cancel-log").await;
+        db.append_review_log_entry(
+            review_id,
+            0,
+            Some("goal"),
+            "user",
+            &live_message("user", "u"),
+        )
+        .await
+        .unwrap();
+        db.update_patchset_status(ps, "Cancelled").await.unwrap();
+
+        db.cancel_aborted_review(review_id, "cancelled")
+            .await
+            .unwrap();
+
+        assert!(
+            db.get_review_log_entries(review_id, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A reclaimed row starts a new attempt: what the earlier attempt
+    /// recorded about its stages and timing must not be read as this one's.
+    /// A stage failure is written only when there is one, so a stale one
+    /// would outlive a retry that succeeded.
+    #[tokio::test]
+    async fn test_reclaimed_review_drops_the_earlier_attempts_record() {
+        let db = setup_db().await;
+        let (ps, patch, review_id) = reviewed_patchset(&db, "reclaim").await;
+        db.set_review_stage_failures(review_id, r#"[{"stage":"goal","reason":"boom"}]"#)
+            .await
+            .unwrap();
+        db.set_review_duration(review_id, 42).await.unwrap();
+        db.update_review_status(review_id, "Pending", None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.claim_pending_review_id(ps, Some(patch)).await.unwrap(),
+            Some(review_id)
+        );
+
+        let review = db.get_review_details(review_id).await.unwrap().unwrap();
+        assert!(review["stage_failures"].is_null(), "{review}");
+        assert!(review["duration_seconds"].is_null(), "{review}");
     }
 }
