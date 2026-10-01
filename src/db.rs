@@ -40506,8 +40506,8 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         let db = setup_db().await;
         let (ps_id, _, review_id) = reviewed_patchset(&db, "attempt").await;
 
-        // Each retry gets its own review row, so the attempt number is what
-        // makes "it took three goes" answerable once the live counter is gone.
+        // A retry reuses the review row, so the attempt number is what makes
+        // "it took three goes" answerable once the live counter is gone.
         db.set_review_attempt(review_id, 3).await.unwrap();
 
         let summary = db

@@ -66,6 +66,10 @@ struct ReviewContext {
     provider: Arc<dyn AiProvider>,
     worker_overrides: WorkerSubprocessOverrides,
     activity: Arc<crate::activity::ActivityRegistry>,
+    /// The program run as the review worker. `None` runs the daemon's own
+    /// binary; tests set a script that plays the worker's side of the
+    /// protocol.
+    worker_program: Option<PathBuf>,
 }
 
 enum PatchResult {
@@ -440,6 +444,7 @@ impl Reviewer {
                 provider: self.provider.clone(),
                 worker_overrides: self.worker_overrides.clone(),
                 activity: self.activity.clone(),
+                worker_program: None,
             };
 
             let patchset_id = patchset.id;
@@ -545,6 +550,7 @@ impl Reviewer {
                 provider: self.provider.clone(),
                 worker_overrides: self.worker_overrides.clone(),
                 activity: self.activity.clone(),
+                worker_program: None,
             };
 
             if let Err(e) = Self::release_patchset_results(&context, &patchset).await {
@@ -3395,6 +3401,16 @@ impl Reviewer {
             return Ok(PatchResult::Success);
         }
 
+        let patch = PatchUnderReview {
+            patchset_id,
+            patch_id,
+            index,
+            baseline_ref,
+            commit_sha: commit_sha.as_deref(),
+            worktree_path,
+            input_payload,
+            embargo_until,
+        };
         let mut retries = 0;
         let max_retries = ctx.settings.review.max_retries;
 
@@ -3413,35 +3429,7 @@ impl Reviewer {
                         "Patchset {} was cancelled or superseded before reviewing patch {}/{}",
                         patchset_id, patchset_id, index
                     );
-                    let cancel_reason = "Cancelled because patchset was superseded or cancelled";
-                    let cancel_res = match existing_pending_review_id.take() {
-                        Some(id) => ctx.db.cancel_aborted_review(id, cancel_reason).await,
-                        None => {
-                            ctx.db
-                                .cancel_pending_review_for_patch(
-                                    patchset_id,
-                                    Some(patch_id),
-                                    cancel_reason,
-                                )
-                                .await
-                        }
-                    };
-                    if let Err(e) = cancel_res {
-                        warn!(
-                            "Failed to cancel pending/aborted review for patchset {} patch {}: {}",
-                            patchset_id, index, e
-                        );
-                    }
-                    if let Err(e) = ctx
-                        .db
-                        .update_patch_status(patch_id, ReviewStatus::Cancelled.as_str())
-                        .await
-                    {
-                        warn!(
-                            "Failed to mark patch {} as Cancelled for patchset {}: {}",
-                            patch_id, patchset_id, e
-                        );
-                    }
+                    Self::cancel_attempt(ctx, existing_pending_review_id.take(), &patch).await;
                     return Ok(PatchResult::Cancelled);
                 }
                 Err(e) => {
@@ -3525,7 +3513,11 @@ impl Reviewer {
             // reaches a terminal state still records which attempt it was.
             let _ = ctx.db.set_review_attempt(review_id, retries + 1).await;
 
+            // Owned here rather than by the run, so what it saw of the stages
+            // outlives a run that ended in an error.
+            let mut stages = crate::activity::StageTracker::new(ctx.activity.clone());
             let result = run_review_tool(
+                ctx.worker_program.as_deref(),
                 patchset_id,
                 input_payload,
                 &ctx.settings,
@@ -3545,6 +3537,7 @@ impl Reviewer {
                     attempt: retries + 1,
                     max_attempts: max_retries + 1,
                 },
+                &mut stages,
             )
             .await;
 
@@ -3557,873 +3550,40 @@ impl Reviewer {
                 .set_review_duration(review_id, review_started.elapsed().as_secs())
                 .await;
 
-            match Self::check_patchset_claim_active_with_retry(&ctx.db, patchset_id).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    debug!(
-                        "Patchset {} was cancelled or superseded while reviewing patch {}/{}",
-                        patchset_id, patchset_id, index
-                    );
-                    if let Err(e) = ctx
-                        .db
-                        .cancel_aborted_review(
-                            review_id,
-                            "Cancelled because patchset was superseded or cancelled",
-                        )
-                        .await
-                    {
-                        warn!(
-                            "Failed to cancel aborted review {} for patchset {} patch {}: {}",
-                            review_id, patchset_id, index, e
-                        );
-                    }
-                    if let Err(e) = ctx
-                        .db
-                        .update_patch_status(patch_id, ReviewStatus::Cancelled.as_str())
-                        .await
-                    {
-                        warn!(
-                            "Failed to mark patch {} as Cancelled for patchset {}: {}",
-                            patch_id, patchset_id, e
-                        );
-                    }
-                    return Ok(PatchResult::Cancelled);
-                }
+            // A cancel decides the end whatever the run returned: the patchset
+            // is no longer wanted, so neither is its result. A claim that
+            // cannot be checked is not taken for a cancel, because every write
+            // below is fenced by the claim anyway.
+            let cancelled = match Self::check_patchset_claim_active_with_retry(&ctx.db, patchset_id)
+                .await
+            {
+                Ok(active) => !active,
                 Err(e) => {
                     warn!(
                         "Failed to verify active patchset claim after reviewing patch {}/{} (proceeding with fenced DB writes): {}",
                         patchset_id, index, e
                     );
+                    false
                 }
-            }
+            };
+            let end = if cancelled {
+                AttemptEnd::Cancelled
+            } else {
+                AttemptEnd::classify(result, index, ctx.settings.ai.no_ai)
+            };
+            Self::settle_attempt(ctx, review_id, &mut stages, &end).await;
 
-            match result {
-                Ok(mut json_output) => {
-                    let patches_status = json_output["patches"].as_array();
-                    let target_applied = patches_status
-                        .and_then(|arr| arr.iter().find(|p| p["index"] == index))
-                        .map(|p| p["status"] == "applied")
-                        .unwrap_or(false);
-
-                    // Record incomplete coverage before anything else touches the
-                    // review row, so a partial review can never be presented as a
-                    // complete one.
-                    if let Some(failures) = json_output
-                        .get("review")
-                        .and_then(|r| r.get("stage_failures"))
-                        .or_else(|| json_output.get("stage_failures"))
-                        .and_then(|f| f.as_array())
-                        .filter(|f| !f.is_empty())
-                    {
-                        let stages: Vec<&str> = failures
-                            .iter()
-                            .filter_map(|f| f["stage"].as_str())
-                            .collect();
-                        warn!(
-                            "Review {} completed with {} incomplete stage(s): {:?}",
-                            review_id,
-                            failures.len(),
-                            stages
-                        );
-                        let _ = ctx
-                            .db
-                            .set_review_stage_failures(
-                                review_id,
-                                &serde_json::Value::Array(failures.clone()).to_string(),
-                            )
-                            .await;
-                    }
-
-                    // Reserve related pre-existing bugs before recording
-                    // ai_interactions.output_raw or completing the review: a
-                    // crash after completion would otherwise skip straight to
-                    // the idempotent notification path and lose them, and
-                    // filtering output_raw to the reserved winners keeps UI
-                    // severity counts aligned with the inline review and email.
-                    // A reservation of a review that never completes expires on
-                    // its own.
-                    let reserved_related =
-                        if target_applied && json_output["error"].as_str().is_none() {
-                            let top_inline = json_output
-                                .get("inline_review")
-                                .and_then(Value::as_str)
-                                .map(str::to_string);
-                            if let Some(review_content) =
-                                json_output.get_mut("review").filter(|v| !v.is_null())
-                            {
-                                if let Some(inline_str) = top_inline.as_deref()
-                                    && let Some(obj) = review_content.as_object_mut()
-                                    && !obj.contains_key("review_inline")
-                                {
-                                    obj.insert(
-                                        "review_inline".to_string(),
-                                        Value::String(inline_str.to_string()),
-                                    );
-                                }
-                                let won = if let Some(patch_msg_id) = input_payload["patches"]
-                                    .as_array()
-                                    .and_then(|arr| arr.iter().find(|p| p["index"] == index))
-                                    .and_then(|p| p["message_id"].as_str())
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    let won = Self::reserve_related_preexisting(
-                                        ctx,
-                                        patch_msg_id,
-                                        review_content,
-                                    )
-                                    .await;
-                                    crate::related_preexisting::retain_reserved_disclosures(
-                                        review_content,
-                                        &won,
-                                    );
-                                    won
-                                } else {
-                                    crate::related_preexisting::retain_reserved_disclosures(
-                                        review_content,
-                                        &[],
-                                    );
-                                    Vec::new()
-                                };
-                                if let Some(updated_inline) = review_content
-                                    .get("review_inline")
-                                    .or_else(|| review_content.get("inline_review"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string)
-                                {
-                                    json_output["inline_review"] = Value::String(updated_inline);
-                                }
-                                won
-                            } else {
-                                Vec::new()
-                            }
-                        } else {
-                            Vec::new()
-                        };
-
-                    let history = json_output.get("history");
-                    let logs_str = if let Some(h) = history {
-                        let mut scrubbed = h.clone();
-                        crate::ai::scrub_thought_signatures(&mut scrubbed);
-                        serde_json::to_string_pretty(&scrubbed).ok()
-                    } else {
-                        None
-                    };
-
-                    if let Some(fv) = json_output["format_violations"].as_u64() {
-                        crate::metrics::add_ai_errors(
-                            crate::metrics::AiErrorKind::FormatViolation,
-                            fv,
-                        );
-                    }
-                    let interaction_id = if let Some(tokens_in) = json_output["tokens_in"].as_u64()
-                    {
-                        let t_out = json_output["tokens_out"].as_u64().unwrap_or(0);
-                        let t_cached = json_output["tokens_cached"].as_u64().unwrap_or(0);
-                        crate::metrics::add_ai_tokens(
-                            crate::metrics::AiWorkload::Review,
-                            tokens_in.saturating_sub(t_cached),
-                            t_cached,
-                            t_out,
-                        );
-                        let i_id = generate_interaction_id();
-                        let input_ctx = json_output["input_context"].as_str().unwrap_or("");
-                        let output_raw = if let Some(r) = json_output.get("review") {
-                            r.to_string()
-                        } else if let Some(e) = json_output.get("error") {
-                            e.to_string()
-                        } else {
-                            String::new()
-                        };
-
-                        match ctx
-                            .db
-                            .create_ai_interaction(AiInteractionParams {
-                                id: &i_id,
-                                parent_id: None,
-                                workflow_id: None,
-                                provider: &ctx.settings.ai.provider,
-                                model: &ctx.settings.ai.model,
-                                input: input_ctx,
-                                output: &output_raw,
-                                tokens_in: tokens_in as u32,
-                                tokens_out: json_output["tokens_out"].as_u64().unwrap_or(0) as u32,
-                                tokens_cached: json_output["tokens_cached"].as_u64().unwrap_or(0)
-                                    as u32,
-                            })
-                            .await
-                        {
-                            Ok(()) => Some(i_id),
-                            Err(e) => {
-                                warn!("Failed to record AI interaction {}: {}", i_id, e);
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
-
-                    if target_applied {
-                        if let Some(error_msg) = json_output["error"].as_str() {
-                            error!(
-                                "Review tool returned error for ps={} idx={}: {}",
-                                patchset_id, index, error_msg
-                            );
-                            if retries < max_retries {
-                                retries += 1;
-                                // Keep the review row In Review and hand it to the next
-                                // attempt so an intermediate retry never writes a Failed row
-                                // that would poison has_failed_review() on crash recovery.
-                                existing_pending_review_id = Some(review_id);
-                                continue;
-                            }
-                            if let Err(e) = Self::complete_review_with_retry(
-                                ctx,
-                                review_id,
-                                ReviewStatus::Failed.as_str(),
-                                error_msg,
-                                None,
-                                interaction_id.as_deref(),
-                                None,
-                                logs_str.as_deref(),
-                            )
-                            .await
-                            {
-                                if Self::is_deleted_review_error(&e) {
-                                    debug!(
-                                        "Review {} for patch {}/{} was deleted by a concurrent rerun, aborting superseded worker",
-                                        review_id, patchset_id, index
-                                    );
-                                    return Ok(PatchResult::Cancelled);
-                                }
-                                error!("Failed to complete review {}: {}", review_id, e);
-                                // Propagate a failed review completion before the patch row is
-                                // moved to a terminal status, so a database error leaves both the
-                                // review and the patch where a retry or rerun picks them up again.
-                                return Err(e);
-                            }
-                            ctx.db.update_patch_status(patch_id, "Failed").await?;
-                            Self::record_failed_review_metrics(
-                                ctx,
-                                review_id,
-                                patchset_id,
-                                Some(&json_output),
-                            )
-                            .await;
-                            return Ok(PatchResult::ReviewFailed);
-                        } else if let Some(review_content) = json_output.get("review") {
-                            if !review_content.is_null() {
-                                if let Some(findings_arr) =
-                                    review_content.get("findings").and_then(|f| f.as_array())
-                                {
-                                    for f in findings_arr {
-                                        let severity_str = f["severity"].as_str().unwrap_or("Low");
-                                        let severity = Severity::from_str(severity_str);
-
-                                        let problem =
-                                            f["problem"].as_str().unwrap_or("").to_string();
-                                        let severity_explanation = f["severity_explanation"]
-                                            .as_str()
-                                            .map(|s| s.to_string());
-                                        let preexisting = f["preexisting"].as_bool();
-                                        if preexisting == Some(true)
-                                            && !ctx.settings.linux_bug.enabled
-                                        {
-                                            continue;
-                                        }
-                                        let locations = f.get("locations").cloned();
-                                        let prior_attribution: Option<
-                                            crate::prior_context::PriorAttribution,
-                                        > = f
-                                            .get("prior_attribution")
-                                            .filter(|v| !v.is_null())
-                                            .and_then(|v| serde_json::from_value(v.clone()).ok());
-                                        let found_by = f.get("found_by").and_then(|v| v.as_str());
-
-                                        if let Err(e) = ctx
-                                            .db
-                                            .create_finding_with_provenance(
-                                                Finding {
-                                                    review_id,
-                                                    severity,
-                                                    severity_explanation,
-                                                    problem,
-                                                    preexisting,
-                                                    locations,
-                                                },
-                                                prior_attribution.as_ref(),
-                                                found_by,
-                                            )
-                                            .await
-                                        {
-                                            if Self::is_deleted_review_error(&e) {
-                                                debug!(
-                                                    "Review {} for patch {}/{} was deleted by a concurrent rerun while saving findings, aborting",
-                                                    review_id, patchset_id, index
-                                                );
-                                                return Ok(PatchResult::Cancelled);
-                                            }
-                                            return Err(e);
-                                        }
-                                    }
-                                }
-
-                                if let Some(resolutions_arr) = review_content
-                                    .get("prior_resolutions")
-                                    .and_then(|v| v.as_array())
-                                    && !resolutions_arr.is_empty()
-                                    && let Err(e) = ctx
-                                        .db
-                                        .insert_prior_feedback_resolutions(
-                                            review_id,
-                                            patchset_id,
-                                            Some(patch_id),
-                                            resolutions_arr,
-                                        )
-                                        .await
-                                {
-                                    if Self::is_deleted_review_error(&e) {
-                                        debug!(
-                                            "Review {} for patch {}/{} was deleted by a concurrent rerun while saving prior resolutions, aborting",
-                                            review_id, patchset_id, index
-                                        );
-                                        return Ok(PatchResult::Cancelled);
-                                    }
-                                    return Err(e);
-                                }
-
-                                let summary =
-                                    review_content["summary"].as_str().unwrap_or("").to_string();
-                                let result_desc = "Review completed successfully.";
-
-                                let raw_inline_review = json_output["inline_review"].as_str();
-                                let has_any_findings = review_content
-                                    .get("findings")
-                                    .and_then(|f| f.as_array())
-                                    .is_some_and(|arr| !arr.is_empty());
-
-                                let composed_inline_review = if !reserved_related.is_empty()
-                                    || raw_inline_review.is_some_and(|s| s.contains("[BUG_REF"))
-                                {
-                                    let domain = if ctx.settings.project.domain.is_empty() {
-                                        "sashiko.dev"
-                                    } else {
-                                        ctx.settings.project.domain.as_str()
-                                    };
-                                    let (_, body) = crate::related_preexisting::compose_inline_review_with_related(
-                                        raw_inline_review.unwrap_or(""),
-                                        has_any_findings,
-                                        &reserved_related,
-                                        domain,
-                                    );
-                                    Some(body)
-                                } else {
-                                    None
-                                };
-                                let inline_review =
-                                    composed_inline_review.as_deref().or(raw_inline_review);
-
-                                // Persist the Reviewed status before queueing
-                                // pre-existing bug discoveries or notifications so
-                                // neither bug enrichment nor an email/Patchwork worker
-                                // can publish artifacts for an uncompleted review
-                                // whose row might be cancelled or deleted by a rerun.
-                                if let Err(e) = Self::complete_review_with_retry(
-                                    ctx,
-                                    review_id,
-                                    ReviewStatus::Reviewed.as_str(),
-                                    result_desc,
-                                    Some(&summary),
-                                    interaction_id.as_deref(),
-                                    inline_review,
-                                    logs_str.as_deref(),
-                                )
-                                .await
-                                {
-                                    if Self::is_deleted_review_error(&e) {
-                                        debug!(
-                                            "Review {} for patch {}/{} was deleted by a concurrent rerun, aborting superseded worker",
-                                            review_id, patchset_id, index
-                                        );
-                                        return Ok(PatchResult::Cancelled);
-                                    }
-                                    return Err(e.context(format!(
-                                        "Failed to save review completion for patch {}/{} (ID: {})",
-                                        patchset_id, index, patch_id
-                                    )));
-                                }
-                                crate::metrics::inc_review_completed(
-                                    crate::metrics::ReviewOutcomeMetric::Reviewed,
-                                );
-                                let t_in = json_output["tokens_in"].as_u64().unwrap_or(0);
-                                let t_out = json_output["tokens_out"].as_u64().unwrap_or(0);
-                                let t_cached = json_output["tokens_cached"].as_u64().unwrap_or(0);
-                                if let Ok(dur_secs) = ctx
-                                    .db
-                                    .record_completed_review_telemetry(
-                                        review_id,
-                                        patchset_id,
-                                        &ctx.settings.ai.provider,
-                                        &ctx.settings.ai.model,
-                                        ReviewStatus::Reviewed.as_str(),
-                                        false,
-                                        t_in as i64,
-                                        t_out as i64,
-                                        t_cached as i64,
-                                        Some(review_content),
-                                    )
-                                    .await
-                                {
-                                    crate::metrics::observe_review_duration(
-                                        std::time::Duration::from_secs(dur_secs),
-                                    );
-                                }
-
-                                if ctx.settings.linux_bug.enabled
-                                    && let Some(arr) =
-                                        review_content.get("concerns").and_then(|f| f.as_array())
-                                {
-                                    for concern in arr {
-                                        let problem = concern
-                                            .get("description")
-                                            .or_else(|| concern.get("type"))
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .to_string();
-                                        if problem.is_empty() {
-                                            continue;
-                                        }
-                                        let reasoning = concern
-                                            .get("reasoning")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .to_string();
-                                        let locations = concern.get("locations").cloned();
-                                        let mut source_files = Vec::new();
-                                        if let Some(locs) =
-                                            locations.as_ref().and_then(|v| v.as_array())
-                                        {
-                                            for loc in locs {
-                                                if let Some(f) =
-                                                    loc.get("file").and_then(|v| v.as_str())
-                                                {
-                                                    source_files.push(f.to_string());
-                                                }
-                                            }
-                                        }
-                                        let project = ctx.settings.project.kind.unwrap_or_default();
-                                        let mindex = crate::maintainers::get_global_maintainers()
-                                            .unwrap_or_else(|| {
-                                                crate::maintainers::MaintainersIndex::load_for_project(
-                                                    project,
-                                                    std::path::Path::new(
-                                                        &ctx.settings.git.repository_path,
-                                                    ),
-                                                )
-                                            });
-                                        let matched_subsystems: Vec<_> = if project
-                                            .uses_maintainers()
-                                        {
-                                            if mindex.is_ready_for_reconcile() {
-                                                mindex.attribute_files(&source_files)
-                                            } else {
-                                                Vec::new()
-                                            }
-                                        } else {
-                                            let mut subs: Vec<_> =
-                                                crate::workflows::linux_bug::extract_directory_subsystems_for_project(
-                                                    &source_files,
-                                                    project,
-                                                )
-                                                .into_iter()
-                                                .map(
-                                                    crate::db::AttributedSubsystem::from_path_prefix,
-                                                )
-                                                .collect();
-                                            subs.extend(
-                                                mindex
-                                                    .bugs_access_sections(&source_files)
-                                                    .into_iter()
-                                                    .map(crate::db::AttributedSubsystem::from_upstream_grant),
-                                            );
-                                            subs
-                                        };
-
-                                        let input = crate::api::BugInput {
-                                            problem,
-                                            reasoning,
-                                            locations,
-                                            subsystems: matched_subsystems,
-                                            source_files,
-                                            commit_sha: commit_sha.clone(),
-                                            patchset_id: Some(patchset_id),
-                                            patch_id: Some(patch_id),
-                                            baseline_sha: Some(baseline_ref.to_string()),
-                                            review_id: Some(review_id),
-                                            min_severity: None,
-                                        };
-                                        let repo_path = std::path::PathBuf::from(
-                                            &ctx.settings.git.repository_path,
-                                        );
-                                        let mainline_sha =
-                                            crate::workflows::linux_bug::resolve_mainline_sha(
-                                                &repo_path, project,
-                                            )
-                                            .await;
-
-                                        let mut toolbox = None;
-                                        let base_path = if repo_path.exists() {
-                                            Some(repo_path.clone())
-                                        } else {
-                                            worktree_path.map(|wt| wt.to_path_buf())
-                                        };
-                                        if let Some(target_dir) = base_path {
-                                            let mut tb = crate::toolbox::ToolBox::new(target_dir);
-                                            if let Some(m_sha) = mainline_sha {
-                                                tb.set_virtual_head(m_sha);
-                                            }
-                                            toolbox = Some(Arc::new(tb));
-                                        }
-                                        let review_tool = match project {
-                                            crate::project::ProjectId::Linux => {
-                                                "sashiko:linux_patch_review"
-                                            }
-                                            crate::project::ProjectId::Sashiko => {
-                                                "sashiko:sashiko_patch_review"
-                                            }
-                                            crate::project::ProjectId::Gcc => {
-                                                "sashiko:gcc_patch_review"
-                                            }
-                                            crate::project::ProjectId::Qemu => {
-                                                "sashiko:qemu_patch_review"
-                                            }
-                                            crate::project::ProjectId::Zephyr => {
-                                                "sashiko:zephyr_patch_review"
-                                            }
-                                            crate::project::ProjectId::E2fsprogs => {
-                                                "sashiko:e2fsprogs_patch_review"
-                                            }
-                                            crate::project::ProjectId::Llvm => {
-                                                "sashiko:llvm_patch_review"
-                                            }
-                                            crate::project::ProjectId::BinutilsGdb => {
-                                                "sashiko:binutils_gdb_patch_review"
-                                            }
-                                        };
-                                        let discovery_db = ctx.db.with_bug_actor(
-                                            ctx.settings.project.attribution(),
-                                            review_tool,
-                                            Some(ctx.provider.get_capabilities().model_name),
-                                        );
-                                        if let Err(e) =
-                                            crate::workflows::linux_bug::process_issue_for_project(
-                                                ctx.provider.as_ref(),
-                                                toolbox,
-                                                &discovery_db,
-                                                input,
-                                                Some("bug"),
-                                                project,
-                                            )
-                                            .await
-                                        {
-                                            warn!(
-                                                "Failed to queue candidate pre-existing bug: {}",
-                                                e
-                                            );
-                                        }
-                                    }
-                                }
-
-                                if let Some(inline) = inline_review {
-                                    // Any patchset carrying embargo_until defers notifications to
-                                    // release_patchset_results / queue_patchset_notifications so
-                                    // an embargo that elapses mid-review never queues twice.
-                                    if let Some(until) = embargo_until {
-                                        debug!(
-                                            "Review completed under embargo (until {}) for patch {}/{}",
-                                            until, patchset_id, index
-                                        );
-                                    } else {
-                                        let patch_msg_id = input_payload["patches"]
-                                            .as_array()
-                                            .and_then(|arr| {
-                                                arr.iter().find(|p| p["index"] == index)
-                                            })
-                                            .and_then(|p| p["message_id"].as_str())
-                                            .unwrap_or("");
-
-                                        let patchset_msg_id = input_payload["message_id"]
-                                            .as_str()
-                                            .unwrap_or(patch_msg_id);
-                                        let is_multi_patch = input_payload["patches"]
-                                            .as_array()
-                                            .is_some_and(|arr| arr.len() > 1);
-
-                                        Self::queue_notifications_with_retry(
-                                            ctx,
-                                            patchset_id,
-                                            Some(review_id),
-                                            patch_id,
-                                            patch_msg_id,
-                                            patchset_msg_id,
-                                            index,
-                                            inline,
-                                            review_content["findings"].as_array(),
-                                            &summary,
-                                            is_multi_patch,
-                                        )
-                                        .await?;
-                                    }
-                                }
-                                ctx.db.update_patch_status(patch_id, "Reviewed").await?;
-                                return Ok(PatchResult::Success);
-                            } else if ctx.settings.ai.no_ai {
-                                debug!(
-                                    "Review skipped as requested for ps={} idx={}",
-                                    patchset_id, index
-                                );
-                                if let Err(e) = Self::complete_review_with_retry(
-                                    ctx,
-                                    review_id,
-                                    ReviewStatus::Skipped.as_str(),
-                                    "Skipped AI review via --no-ai",
-                                    None,
-                                    interaction_id.as_deref(),
-                                    None,
-                                    logs_str.as_deref(),
-                                )
-                                .await
-                                {
-                                    if Self::is_deleted_review_error(&e) {
-                                        debug!(
-                                            "Review {} for patch {}/{} was deleted by a concurrent rerun, aborting superseded worker",
-                                            review_id, patchset_id, index
-                                        );
-                                        return Ok(PatchResult::Cancelled);
-                                    }
-                                    error!("Failed to complete review {}: {}", review_id, e);
-                                    // Propagate a failed review completion before the patch row is
-                                    // moved to a terminal status, so a database error leaves both the
-                                    // review and the patch where a retry or rerun picks them up again.
-                                    return Err(e);
-                                }
-                                ctx.db.update_patch_status(patch_id, "Skipped").await?;
-                                crate::metrics::inc_review_completed(
-                                    crate::metrics::ReviewOutcomeMetric::SkippedOther,
-                                );
-                                return Ok(PatchResult::Success);
-                            } else {
-                                if retries < max_retries {
-                                    retries += 1;
-                                    // Keep the review row In Review and hand it to the next
-                                    // attempt so an intermediate retry never writes a Failed row
-                                    // that would poison has_failed_review() on crash recovery.
-                                    existing_pending_review_id = Some(review_id);
-                                    continue;
-                                }
-                                if let Err(e) = Self::complete_review_with_retry(
-                                    ctx,
-                                    review_id,
-                                    ReviewStatus::Failed.as_str(),
-                                    "AI returned null response",
-                                    None,
-                                    interaction_id.as_deref(),
-                                    None,
-                                    logs_str.as_deref(),
-                                )
-                                .await
-                                {
-                                    if Self::is_deleted_review_error(&e) {
-                                        debug!(
-                                            "Review {} for patch {}/{} was deleted by a concurrent rerun, aborting superseded worker",
-                                            review_id, patchset_id, index
-                                        );
-                                        return Ok(PatchResult::Cancelled);
-                                    }
-                                    error!("Failed to complete review {}: {}", review_id, e);
-                                    // Propagate a failed review completion before the patch row is
-                                    // moved to a terminal status, so a database error leaves both the
-                                    // review and the patch where a retry or rerun picks them up again.
-                                    return Err(e);
-                                }
-                                ctx.db.update_patch_status(patch_id, "Failed").await?;
-                                Self::record_failed_review_metrics(
-                                    ctx,
-                                    review_id,
-                                    patchset_id,
-                                    Some(&json_output),
-                                )
-                                .await;
-                                return Ok(PatchResult::ReviewFailed);
-                            }
-                        } else {
-                            let error_msg = json_output["error"]
-                                .as_str()
-                                .unwrap_or("Missing review content");
-                            if retries < max_retries {
-                                retries += 1;
-                                // Keep the review row In Review and hand it to the next
-                                // attempt so an intermediate retry never writes a Failed row
-                                // that would poison has_failed_review() on crash recovery.
-                                existing_pending_review_id = Some(review_id);
-                                continue;
-                            }
-                            if let Err(e) = Self::complete_review_with_retry(
-                                ctx,
-                                review_id,
-                                ReviewStatus::Failed.as_str(),
-                                error_msg,
-                                None,
-                                interaction_id.as_deref(),
-                                None,
-                                logs_str.as_deref(),
-                            )
-                            .await
-                            {
-                                if Self::is_deleted_review_error(&e) {
-                                    debug!(
-                                        "Review {} for patch {}/{} was deleted by a concurrent rerun, aborting superseded worker",
-                                        review_id, patchset_id, index
-                                    );
-                                    return Ok(PatchResult::Cancelled);
-                                }
-                                error!("Failed to complete review {}: {}", review_id, e);
-                                // Propagate a failed review completion before the patch row is
-                                // moved to a terminal status, so a database error leaves both the
-                                // review and the patch where a retry or rerun picks them up again.
-                                return Err(e);
-                            }
-                            ctx.db.update_patch_status(patch_id, "Failed").await?;
-                            Self::record_failed_review_metrics(
-                                ctx,
-                                review_id,
-                                patchset_id,
-                                Some(&json_output),
-                            )
-                            .await;
-                            return Ok(PatchResult::ReviewFailed);
-                        }
-                    } else {
-                        // Tool failed to process or missing patches array
-                        let error_msg = json_output["error"]
-                            .as_str()
-                            .unwrap_or("Tool failed to return patch status");
-                        if retries < max_retries {
-                            retries += 1;
-                            // Keep the review row In Review and hand it to the next
-                            // attempt so an intermediate retry never writes a Failed row
-                            // that would poison has_failed_review() on crash recovery.
-                            existing_pending_review_id = Some(review_id);
-                            continue;
-                        }
-                        if let Err(e) = Self::complete_review_with_retry(
-                            ctx,
-                            review_id,
-                            ReviewStatus::Failed.as_str(),
-                            error_msg,
-                            None,
-                            interaction_id.as_deref(),
-                            None,
-                            logs_str.as_deref(),
-                        )
-                        .await
-                        {
-                            if Self::is_deleted_review_error(&e) {
-                                debug!(
-                                    "Review {} for patch {}/{} was deleted by a concurrent rerun, aborting superseded worker",
-                                    review_id, patchset_id, index
-                                );
-                                return Ok(PatchResult::Cancelled);
-                            }
-                            error!("Failed to complete review {}: {}", review_id, e);
-                            // Propagate a failed review completion before the patch row is
-                            // moved to a terminal status, so a database error leaves both the
-                            // review and the patch where a retry or rerun picks them up again.
-                            return Err(e);
-                        }
-                        ctx.db.update_patch_status(patch_id, "Failed").await?;
-                        Self::record_failed_review_metrics(
-                            ctx,
-                            review_id,
-                            patchset_id,
-                            Some(&json_output),
-                        )
-                        .await;
-                        return Ok(PatchResult::ReviewFailed);
-                    }
+            match Self::conclude_attempt(ctx, &patch, review_id, end).await? {
+                AttemptVerdict::Final(result) => return Ok(result),
+                AttemptVerdict::Retry(_) if retries < max_retries => {
+                    retries += 1;
+                    // Keep the review row In Review and hand it to the next
+                    // attempt so an intermediate retry never writes a Failed row
+                    // that would poison has_failed_review() on crash recovery.
+                    existing_pending_review_id = Some(review_id);
                 }
-                Err(e) => {
-                    if e.downcast_ref::<ReviewError>()
-                        .is_some_and(|re| matches!(re, ReviewError::Cancelled))
-                    {
-                        info!(
-                            "Review cancelled for patchset {} patch {}",
-                            patchset_id, index
-                        );
-                        if let Err(err) = ctx
-                            .db
-                            .cancel_aborted_review(
-                                review_id,
-                                "Cancelled because patchset was superseded or cancelled",
-                            )
-                            .await
-                        {
-                            warn!(
-                                "Failed to cancel aborted review {} for patchset {} patch {}: {}",
-                                review_id, patchset_id, index, err
-                            );
-                        }
-                        if let Err(err) = ctx
-                            .db
-                            .update_patch_status(patch_id, ReviewStatus::Cancelled.as_str())
-                            .await
-                        {
-                            warn!(
-                                "Failed to mark patch {} as Cancelled for patchset {}: {}",
-                                patch_id, patchset_id, err
-                            );
-                        }
-                        return Ok(PatchResult::Cancelled);
-                    }
-                    let budget_exceeded = e
-                        .downcast_ref::<ReviewError>()
-                        .is_some_and(|re| matches!(re, ReviewError::BudgetExceeded(_)));
-                    error!("Review execution failed for {}: {}", patchset_id, e);
-                    if !budget_exceeded && retries < max_retries {
-                        retries += 1;
-                        // Keep the review row In Review and hand it to the next
-                        // attempt so an intermediate retry never writes a Failed row
-                        // that would poison has_failed_review() on crash recovery.
-                        existing_pending_review_id = Some(review_id);
-                        continue;
-                    }
-                    if let Err(err) = Self::complete_review_with_retry(
-                        ctx,
-                        review_id,
-                        ReviewStatus::Failed.as_str(),
-                        &format!("Tool error: {}", e),
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .await
-                    {
-                        if Self::is_deleted_review_error(&err) {
-                            debug!(
-                                "Review {} for patch {}/{} was deleted by a concurrent rerun, aborting superseded worker",
-                                review_id, patchset_id, index
-                            );
-                            return Ok(PatchResult::Cancelled);
-                        }
-                        error!("Failed to complete review {}: {}", review_id, err);
-                        // Propagate a failed review completion before the patch row is
-                        // moved to a terminal status, so a database error leaves both the
-                        // review and the patch where a retry or rerun picks them up again.
-                        return Err(err);
-                    }
-                    ctx.db.update_patch_status(patch_id, "Failed").await?;
-                    Self::record_failed_review_metrics(ctx, review_id, patchset_id, None).await;
-                    return Ok(PatchResult::ReviewFailed);
+                AttemptVerdict::Retry(failure) | AttemptVerdict::GiveUp(failure) => {
+                    return Self::fail_patch(ctx, &patch, review_id, failure).await;
                 }
             }
         }
@@ -4433,16 +3593,14 @@ impl Reviewer {
         ctx: &ReviewContext,
         review_id: i64,
         patchset_id: i64,
-        json_output: Option<&serde_json::Value>,
+        tokens: ReviewTokens,
     ) {
         crate::metrics::inc_review_completed(crate::metrics::ReviewOutcomeMetric::Failed);
-        let (t_in, t_out, t_cached) = json_output.map_or((0, 0, 0), |v| {
-            (
-                v["tokens_in"].as_u64().unwrap_or(0),
-                v["tokens_out"].as_u64().unwrap_or(0),
-                v["tokens_cached"].as_u64().unwrap_or(0),
-            )
-        });
+        let ReviewTokens {
+            input: t_in,
+            output: t_out,
+            cached: t_cached,
+        } = tokens;
         let _ = ctx
             .db
             .record_completed_review_telemetry(
@@ -4459,6 +3617,936 @@ impl Reviewer {
             )
             .await;
     }
+
+    /// Marks the attempt's review row, when it has one, and the patch as
+    /// cancelled. Without a row of its own the attempt cancels the patch's
+    /// pending one, if any.
+    async fn cancel_attempt(
+        ctx: &ReviewContext,
+        review_id: Option<i64>,
+        patch: &PatchUnderReview<'_>,
+    ) {
+        let reason = "Cancelled because patchset was superseded or cancelled";
+        let cancelled = match review_id {
+            Some(id) => ctx.db.cancel_aborted_review(id, reason).await,
+            None => {
+                ctx.db
+                    .cancel_pending_review_for_patch(
+                        patch.patchset_id,
+                        Some(patch.patch_id),
+                        reason,
+                    )
+                    .await
+            }
+        };
+        if let Err(e) = cancelled {
+            warn!(
+                "Failed to cancel pending/aborted review for patchset {} patch {}: {}",
+                patch.patchset_id, patch.index, e
+            );
+        }
+        if let Err(e) = ctx
+            .db
+            .update_patch_status(patch.patch_id, ReviewStatus::Cancelled.as_str())
+            .await
+        {
+            warn!(
+                "Failed to mark patch {} as Cancelled for patchset {}: {}",
+                patch.patch_id, patch.patchset_id, e
+            );
+        }
+    }
+
+    /// Settles the stages still running when the worker stopped, and writes
+    /// the daemon's record of an attempt that ended without a review from the
+    /// worker.
+    ///
+    /// Settling always runs, because it is also what stops a killed worker's
+    /// stage rows claiming to be mid-turn. When the worker returned a review,
+    /// its own list of stage failures is the record, and nothing is still
+    /// running in practice.
+    async fn settle_attempt(
+        ctx: &ReviewContext,
+        review_id: i64,
+        stages: &mut crate::activity::StageTracker,
+        end: &AttemptEnd,
+    ) {
+        let settled = stages.settle(end.settle_cause());
+        if !settled.is_empty() {
+            info!(
+                "Review {} stopped with {} stage(s) still running: {:?}",
+                review_id,
+                settled.len(),
+                settled.iter().map(|s| s.stage.as_str()).collect::<Vec<_>>()
+            );
+        }
+        if !end.has_worker_review() {
+            Self::record_unfinished_attempt(ctx, review_id, stages).await;
+        }
+    }
+
+    /// Writes which stages of an attempt with no review from the worker did
+    /// not run to completion, and why.
+    ///
+    /// Taken from the stage tracker, which saw every stage failure the worker
+    /// reported as well as the stages settled when it stopped. The worker's
+    /// own output carries no list for a patch whose review failed, so without
+    /// this a failed or timed-out row could not say which stage was stuck.
+    async fn record_unfinished_attempt(
+        ctx: &ReviewContext,
+        review_id: i64,
+        stages: &crate::activity::StageTracker,
+    ) {
+        let project = ctx.settings.project.kind.unwrap_or_default();
+        let mut failures = stages.stopped();
+        if failures.is_empty() {
+            return;
+        }
+        failures.sort_by_cached_key(|f| pipeline_position(project, &f.stage));
+        let stored = match serde_json::to_string(&failures) {
+            Ok(json) => ctx.db.set_review_stage_failures(review_id, &json).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = stored {
+            warn!(
+                "Failed to record the unfinished stages of review {}: {}",
+                review_id, e
+            );
+        }
+    }
+
+    /// Stores what an attempt left and decides what follows it.
+    async fn conclude_attempt(
+        ctx: &ReviewContext,
+        patch: &PatchUnderReview<'_>,
+        review_id: i64,
+        end: AttemptEnd,
+    ) -> Result<AttemptVerdict> {
+        let (patchset_id, index) = (patch.patchset_id, patch.index);
+        let verdict = match end {
+            AttemptEnd::Finished { mut output } => {
+                return Self::store_finished_attempt(ctx, patch, review_id, &mut output).await;
+            }
+            AttemptEnd::Cancelled => {
+                info!(
+                    "Review {} of patch {}/{} was cancelled",
+                    review_id, patchset_id, index
+                );
+                Self::cancel_attempt(ctx, Some(review_id), patch).await;
+                AttemptVerdict::Final(PatchResult::Cancelled)
+            }
+            AttemptEnd::TimedOut { timeout } => {
+                error!(
+                    "Review {} of patch {}/{} timed out after {} active seconds",
+                    review_id, patchset_id, index, timeout.active_seconds
+                );
+                AttemptVerdict::Retry(AttemptFailure::reason(format!("Tool error: {}", timeout)))
+            }
+            AttemptEnd::BudgetExceeded { error } => {
+                error!("Review execution failed for {}: {}", patchset_id, error);
+                // Another attempt would spend as many tokens again.
+                AttemptVerdict::GiveUp(AttemptFailure::reason(format!("Tool error: {}", error)))
+            }
+            AttemptEnd::Failed { reason, output } => {
+                error!(
+                    "Review {} of patch {}/{} failed: {}",
+                    review_id, patchset_id, index, reason
+                );
+                let (interaction_id, logs) = match &output {
+                    Some(output) => Self::record_worker_output(ctx, output).await,
+                    None => (None, None),
+                };
+                AttemptVerdict::Retry(AttemptFailure {
+                    reason,
+                    interaction_id,
+                    logs,
+                    tokens: output.as_ref().map(ReviewTokens::of).unwrap_or_default(),
+                })
+            }
+        };
+        Ok(verdict)
+    }
+
+    /// Marks the review row and the patch Failed once no attempt is left.
+    async fn fail_patch(
+        ctx: &ReviewContext,
+        patch: &PatchUnderReview<'_>,
+        review_id: i64,
+        failure: AttemptFailure,
+    ) -> Result<PatchResult> {
+        if let Err(e) = Self::complete_review_with_retry(
+            ctx,
+            review_id,
+            ReviewStatus::Failed.as_str(),
+            &failure.reason,
+            None,
+            failure.interaction_id.as_deref(),
+            None,
+            failure.logs.as_deref(),
+        )
+        .await
+        {
+            if Self::is_deleted_review_error(&e) {
+                debug!(
+                    "Review {} for patch {}/{} was deleted by a concurrent rerun, aborting superseded worker",
+                    review_id, patch.patchset_id, patch.index
+                );
+                return Ok(PatchResult::Cancelled);
+            }
+            error!("Failed to complete review {}: {}", review_id, e);
+            // Propagate a failed review completion before the patch row is
+            // moved to a terminal status, so a database error leaves both the
+            // review and the patch where a retry or rerun picks them up again.
+            return Err(e);
+        }
+        ctx.db.update_patch_status(patch.patch_id, "Failed").await?;
+        Self::record_failed_review_metrics(ctx, review_id, patch.patchset_id, failure.tokens).await;
+        Ok(PatchResult::ReviewFailed)
+    }
+
+    /// What a write that failed because a concurrent rerun deleted the review
+    /// row means for the attempt: the worker was superseded, so the patch's
+    /// result is a cancel. Any other error is returned.
+    fn superseded_or(
+        e: anyhow::Error,
+        review_id: i64,
+        patch: &PatchUnderReview<'_>,
+        what: &str,
+    ) -> Result<AttemptVerdict> {
+        if Self::is_deleted_review_error(&e) {
+            debug!(
+                "Review {} for patch {}/{} was deleted by a concurrent rerun{}, aborting superseded worker",
+                review_id, patch.patchset_id, patch.index, what
+            );
+            return Ok(AttemptVerdict::Final(PatchResult::Cancelled));
+        }
+        Err(e)
+    }
+
+    /// Stores the worker output's token counts as an AI interaction, and
+    /// renders its history as the review's log. Returns the interaction's id,
+    /// when the output had token counts and it was stored, and the log.
+    async fn record_worker_output(
+        ctx: &ReviewContext,
+        output: &Value,
+    ) -> (Option<String>, Option<String>) {
+        let logs = output.get("history").and_then(|h| {
+            let mut scrubbed = h.clone();
+            crate::ai::scrub_thought_signatures(&mut scrubbed);
+            serde_json::to_string_pretty(&scrubbed).ok()
+        });
+
+        if let Some(fv) = output["format_violations"].as_u64() {
+            crate::metrics::add_ai_errors(crate::metrics::AiErrorKind::FormatViolation, fv);
+        }
+        let Some(tokens_in) = output["tokens_in"].as_u64() else {
+            return (None, logs);
+        };
+        let tokens = ReviewTokens::of(output);
+        crate::metrics::add_ai_tokens(
+            crate::metrics::AiWorkload::Review,
+            tokens.input.saturating_sub(tokens.cached),
+            tokens.cached,
+            tokens.output,
+        );
+        let id = generate_interaction_id();
+        let input_ctx = output["input_context"].as_str().unwrap_or("");
+        let output_raw = if let Some(r) = output.get("review") {
+            r.to_string()
+        } else if let Some(e) = output.get("error") {
+            e.to_string()
+        } else {
+            String::new()
+        };
+        match ctx
+            .db
+            .create_ai_interaction(AiInteractionParams {
+                id: &id,
+                parent_id: None,
+                workflow_id: None,
+                provider: &ctx.settings.ai.provider,
+                model: &ctx.settings.ai.model,
+                input: input_ctx,
+                output: &output_raw,
+                tokens_in: tokens_in as u32,
+                tokens_out: output["tokens_out"].as_u64().unwrap_or(0) as u32,
+                tokens_cached: output["tokens_cached"].as_u64().unwrap_or(0) as u32,
+            })
+            .await
+        {
+            Ok(()) => (Some(id), logs),
+            Err(e) => {
+                warn!("Failed to record AI interaction {}: {}", id, e);
+                (None, logs)
+            }
+        }
+    }
+
+    /// Records incomplete coverage the worker reported for a review it
+    /// returned. Written before anything else touches the review row, so a
+    /// partial review can never be presented as a complete one.
+    async fn store_worker_stage_failures(ctx: &ReviewContext, review_id: i64, output: &Value) {
+        let Some(failures) = output
+            .get("review")
+            .and_then(|r| r.get("stage_failures"))
+            .or_else(|| output.get("stage_failures"))
+            .and_then(|f| f.as_array())
+            .filter(|f| !f.is_empty())
+        else {
+            return;
+        };
+        let stages: Vec<&str> = failures
+            .iter()
+            .filter_map(|f| f["stage"].as_str())
+            .collect();
+        warn!(
+            "Review {} completed with {} incomplete stage(s): {:?}",
+            review_id,
+            failures.len(),
+            stages
+        );
+        let _ = ctx
+            .db
+            .set_review_stage_failures(
+                review_id,
+                &serde_json::Value::Array(failures.clone()).to_string(),
+            )
+            .await;
+    }
+
+    /// The message id of the patch under review, or "" when the payload has
+    /// none.
+    fn patch_message_id<'p>(patch: &PatchUnderReview<'p>) -> &'p str {
+        patch.input_payload["patches"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|p| p["index"] == patch.index))
+            .and_then(|p| p["message_id"].as_str())
+            .unwrap_or("")
+    }
+
+    /// Reserves the related pre-existing bugs the review disclosed and keeps
+    /// only the ones it won, in the review and in its inline text.
+    ///
+    /// Done before ai_interactions.output_raw is recorded or the review is
+    /// completed: a crash after completion would otherwise skip straight to
+    /// the idempotent notification path and lose them, and filtering
+    /// output_raw to the reserved winners keeps UI severity counts aligned
+    /// with the inline review and email. A reservation of a review that never
+    /// completes expires on its own.
+    async fn reserve_related_for_output(
+        ctx: &ReviewContext,
+        patch: &PatchUnderReview<'_>,
+        output: &mut Value,
+    ) -> Vec<crate::db::PreexistingDisclosure> {
+        let top_inline = output
+            .get("inline_review")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let Some(review_content) = output.get_mut("review").filter(|v| !v.is_null()) else {
+            return Vec::new();
+        };
+        if let Some(inline_str) = top_inline.as_deref()
+            && let Some(obj) = review_content.as_object_mut()
+            && !obj.contains_key("review_inline")
+        {
+            obj.insert(
+                "review_inline".to_string(),
+                Value::String(inline_str.to_string()),
+            );
+        }
+        let patch_msg_id = Self::patch_message_id(patch);
+        let won = if patch_msg_id.is_empty() {
+            Vec::new()
+        } else {
+            Self::reserve_related_preexisting(ctx, patch_msg_id, review_content).await
+        };
+        crate::related_preexisting::retain_reserved_disclosures(review_content, &won);
+        if let Some(updated_inline) = review_content
+            .get("review_inline")
+            .or_else(|| review_content.get("inline_review"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            output["inline_review"] = Value::String(updated_inline);
+        }
+        won
+    }
+
+    /// Stores an attempt in which the worker returned a review for the patch,
+    /// or skipped the review as it was asked to.
+    async fn store_finished_attempt(
+        ctx: &ReviewContext,
+        patch: &PatchUnderReview<'_>,
+        review_id: i64,
+        output: &mut Value,
+    ) -> Result<AttemptVerdict> {
+        Self::store_worker_stage_failures(ctx, review_id, output).await;
+        let reserved_related = Self::reserve_related_for_output(ctx, patch, output).await;
+        let (interaction_id, logs) = Self::record_worker_output(ctx, output).await;
+
+        // `AttemptEnd::classify` lets a null review through only when the AI
+        // review was turned off.
+        let Some(review_content) = output.get("review").filter(|r| !r.is_null()) else {
+            debug!(
+                "Review skipped as requested for ps={} idx={}",
+                patch.patchset_id, patch.index
+            );
+            if let Err(e) = Self::complete_review_with_retry(
+                ctx,
+                review_id,
+                ReviewStatus::Skipped.as_str(),
+                "Skipped AI review via --no-ai",
+                None,
+                interaction_id.as_deref(),
+                None,
+                logs.as_deref(),
+            )
+            .await
+            {
+                if Self::is_deleted_review_error(&e) {
+                    return Self::superseded_or(e, review_id, patch, "");
+                }
+                error!("Failed to complete review {}: {}", review_id, e);
+                // Propagate a failed review completion before the patch row is
+                // moved to a terminal status, so a database error leaves both
+                // the review and the patch where a retry or rerun picks them up
+                // again.
+                return Err(e);
+            }
+            ctx.db
+                .update_patch_status(patch.patch_id, "Skipped")
+                .await?;
+            crate::metrics::inc_review_completed(crate::metrics::ReviewOutcomeMetric::SkippedOther);
+            return Ok(AttemptVerdict::Final(PatchResult::Success));
+        };
+
+        if let Err(e) = Self::store_review_findings(ctx, review_id, review_content).await {
+            return Self::superseded_or(e, review_id, patch, " while saving findings");
+        }
+        if let Some(resolutions_arr) = review_content
+            .get("prior_resolutions")
+            .and_then(|v| v.as_array())
+            && !resolutions_arr.is_empty()
+            && let Err(e) = ctx
+                .db
+                .insert_prior_feedback_resolutions(
+                    review_id,
+                    patch.patchset_id,
+                    Some(patch.patch_id),
+                    resolutions_arr,
+                )
+                .await
+        {
+            return Self::superseded_or(e, review_id, patch, " while saving prior resolutions");
+        }
+
+        let summary = review_content["summary"].as_str().unwrap_or("").to_string();
+        let composed_inline_review =
+            Self::compose_inline_review(ctx, output, review_content, &reserved_related);
+        let inline_review = composed_inline_review
+            .as_deref()
+            .or(output["inline_review"].as_str());
+
+        // Persist the Reviewed status before queueing pre-existing bug
+        // discoveries or notifications so neither bug enrichment nor an
+        // email/Patchwork worker can publish artifacts for an uncompleted
+        // review whose row might be cancelled or deleted by a rerun.
+        if let Err(e) = Self::complete_review_with_retry(
+            ctx,
+            review_id,
+            ReviewStatus::Reviewed.as_str(),
+            "Review completed successfully.",
+            Some(&summary),
+            interaction_id.as_deref(),
+            inline_review,
+            logs.as_deref(),
+        )
+        .await
+        {
+            if Self::is_deleted_review_error(&e) {
+                return Self::superseded_or(e, review_id, patch, "");
+            }
+            return Err(e.context(format!(
+                "Failed to save review completion for patch {}/{} (ID: {})",
+                patch.patchset_id, patch.index, patch.patch_id
+            )));
+        }
+        Self::record_reviewed_metrics(ctx, patch, review_id, output, review_content).await;
+
+        if ctx.settings.linux_bug.enabled
+            && let Some(concerns) = review_content.get("concerns").and_then(|f| f.as_array())
+        {
+            for concern in concerns {
+                Self::hand_off_concern(ctx, patch, review_id, concern).await;
+            }
+        }
+        if let Some(inline) = inline_review {
+            Self::notify_reviewed_patch(ctx, patch, review_id, inline, review_content, &summary)
+                .await?;
+        }
+        ctx.db
+            .update_patch_status(patch.patch_id, "Reviewed")
+            .await?;
+        Ok(AttemptVerdict::Final(PatchResult::Success))
+    }
+
+    /// Counts a completed review and stores its telemetry.
+    async fn record_reviewed_metrics(
+        ctx: &ReviewContext,
+        patch: &PatchUnderReview<'_>,
+        review_id: i64,
+        output: &Value,
+        review_content: &Value,
+    ) {
+        crate::metrics::inc_review_completed(crate::metrics::ReviewOutcomeMetric::Reviewed);
+        let tokens = ReviewTokens::of(output);
+        if let Ok(dur_secs) = ctx
+            .db
+            .record_completed_review_telemetry(
+                review_id,
+                patch.patchset_id,
+                &ctx.settings.ai.provider,
+                &ctx.settings.ai.model,
+                ReviewStatus::Reviewed.as_str(),
+                false,
+                tokens.input as i64,
+                tokens.output as i64,
+                tokens.cached as i64,
+                Some(review_content),
+            )
+            .await
+        {
+            crate::metrics::observe_review_duration(std::time::Duration::from_secs(dur_secs));
+        }
+    }
+
+    /// The inline review with the related pre-existing bugs it reserved
+    /// written in, or `None` when the worker's inline review stands as it is.
+    fn compose_inline_review(
+        ctx: &ReviewContext,
+        output: &Value,
+        review_content: &Value,
+        reserved_related: &[crate::db::PreexistingDisclosure],
+    ) -> Option<String> {
+        let raw_inline_review = output["inline_review"].as_str();
+        if reserved_related.is_empty() && !raw_inline_review.is_some_and(|s| s.contains("[BUG_REF"))
+        {
+            return None;
+        }
+        let has_any_findings = review_content
+            .get("findings")
+            .and_then(|f| f.as_array())
+            .is_some_and(|arr| !arr.is_empty());
+        let domain = if ctx.settings.project.domain.is_empty() {
+            "sashiko.dev"
+        } else {
+            ctx.settings.project.domain.as_str()
+        };
+        let (_, body) = crate::related_preexisting::compose_inline_review_with_related(
+            raw_inline_review.unwrap_or(""),
+            has_any_findings,
+            reserved_related,
+            domain,
+        );
+        Some(body)
+    }
+
+    /// Stores the findings of a review, with their provenance.
+    async fn store_review_findings(
+        ctx: &ReviewContext,
+        review_id: i64,
+        review_content: &Value,
+    ) -> Result<()> {
+        let Some(findings_arr) = review_content.get("findings").and_then(|f| f.as_array()) else {
+            return Ok(());
+        };
+        for f in findings_arr {
+            let preexisting = f["preexisting"].as_bool();
+            if preexisting == Some(true) && !ctx.settings.linux_bug.enabled {
+                continue;
+            }
+            let prior_attribution: Option<crate::prior_context::PriorAttribution> = f
+                .get("prior_attribution")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            ctx.db
+                .create_finding_with_provenance(
+                    Finding {
+                        review_id,
+                        severity: Severity::from_str(f["severity"].as_str().unwrap_or("Low")),
+                        severity_explanation: f["severity_explanation"]
+                            .as_str()
+                            .map(|s| s.to_string()),
+                        problem: f["problem"].as_str().unwrap_or("").to_string(),
+                        preexisting,
+                        locations: f.get("locations").cloned(),
+                    },
+                    prior_attribution.as_ref(),
+                    f.get("found_by").and_then(|v| v.as_str()),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Queues the notifications of a patch whose review completed, unless the
+    /// patchset is under embargo; the embargo's release sends them later.
+    async fn notify_reviewed_patch(
+        ctx: &ReviewContext,
+        patch: &PatchUnderReview<'_>,
+        review_id: i64,
+        inline: &str,
+        review_content: &Value,
+        summary: &str,
+    ) -> Result<()> {
+        // Any patchset carrying embargo_until defers notifications to
+        // release_patchset_results / queue_patchset_notifications so an
+        // embargo that elapses mid-review never queues twice.
+        if let Some(until) = patch.embargo_until {
+            debug!(
+                "Review completed under embargo (until {}) for patch {}/{}",
+                until, patch.patchset_id, patch.index
+            );
+            return Ok(());
+        }
+        let patch_msg_id = Self::patch_message_id(patch);
+        let patchset_msg_id = patch.input_payload["message_id"]
+            .as_str()
+            .unwrap_or(patch_msg_id);
+        let is_multi_patch = patch.input_payload["patches"]
+            .as_array()
+            .is_some_and(|arr| arr.len() > 1);
+        Self::queue_notifications_with_retry(
+            ctx,
+            patch.patchset_id,
+            Some(review_id),
+            patch.patch_id,
+            patch_msg_id,
+            patchset_msg_id,
+            patch.index,
+            inline,
+            review_content["findings"].as_array(),
+            summary,
+            is_multi_patch,
+        )
+        .await
+    }
+
+    /// Hands one concern of a completed review to the pre-existing bug
+    /// workflow. Best effort: a concern that cannot be queued is logged.
+    async fn hand_off_concern(
+        ctx: &ReviewContext,
+        patch: &PatchUnderReview<'_>,
+        review_id: i64,
+        concern: &Value,
+    ) {
+        let problem = concern
+            .get("description")
+            .or_else(|| concern.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if problem.is_empty() {
+            return;
+        }
+        let reasoning = concern
+            .get("reasoning")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let locations = concern.get("locations").cloned();
+        let source_files: Vec<String> = locations
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|loc| loc.get("file").and_then(|v| v.as_str()))
+            .map(str::to_string)
+            .collect();
+        let project = ctx.settings.project.kind.unwrap_or_default();
+        let input = crate::api::BugInput {
+            problem,
+            reasoning,
+            locations,
+            subsystems: Self::concern_subsystems(ctx, project, &source_files),
+            source_files,
+            commit_sha: patch.commit_sha.map(str::to_string),
+            patchset_id: Some(patch.patchset_id),
+            patch_id: Some(patch.patch_id),
+            baseline_sha: Some(patch.baseline_ref.to_string()),
+            review_id: Some(review_id),
+            min_severity: None,
+        };
+        let toolbox = Self::mainline_toolbox(ctx, project, patch.worktree_path).await;
+        let review_tool = match project {
+            crate::project::ProjectId::Linux => "sashiko:linux_patch_review",
+            crate::project::ProjectId::Sashiko => "sashiko:sashiko_patch_review",
+            crate::project::ProjectId::Gcc => "sashiko:gcc_patch_review",
+            crate::project::ProjectId::Qemu => "sashiko:qemu_patch_review",
+            crate::project::ProjectId::Zephyr => "sashiko:zephyr_patch_review",
+            crate::project::ProjectId::E2fsprogs => "sashiko:e2fsprogs_patch_review",
+            crate::project::ProjectId::Llvm => "sashiko:llvm_patch_review",
+            crate::project::ProjectId::BinutilsGdb => "sashiko:binutils_gdb_patch_review",
+        };
+        let discovery_db = ctx.db.with_bug_actor(
+            ctx.settings.project.attribution(),
+            review_tool,
+            Some(ctx.provider.get_capabilities().model_name),
+        );
+        if let Err(e) = crate::workflows::linux_bug::process_issue_for_project(
+            ctx.provider.as_ref(),
+            toolbox,
+            &discovery_db,
+            input,
+            Some("bug"),
+            project,
+        )
+        .await
+        {
+            warn!("Failed to queue candidate pre-existing bug: {}", e);
+        }
+    }
+
+    /// The subsystems a concern touching `source_files` belongs to.
+    fn concern_subsystems(
+        ctx: &ReviewContext,
+        project: crate::project::ProjectId,
+        source_files: &[String],
+    ) -> Vec<crate::db::AttributedSubsystem> {
+        let mindex = crate::maintainers::get_global_maintainers().unwrap_or_else(|| {
+            crate::maintainers::MaintainersIndex::load_for_project(
+                project,
+                std::path::Path::new(&ctx.settings.git.repository_path),
+            )
+        });
+        if project.uses_maintainers() {
+            return if mindex.is_ready_for_reconcile() {
+                mindex.attribute_files(source_files)
+            } else {
+                Vec::new()
+            };
+        }
+        let mut subs: Vec<_> =
+            crate::workflows::linux_bug::extract_directory_subsystems_for_project(
+                source_files,
+                project,
+            )
+            .into_iter()
+            .map(crate::db::AttributedSubsystem::from_path_prefix)
+            .collect();
+        subs.extend(
+            mindex
+                .bugs_access_sections(source_files)
+                .into_iter()
+                .map(crate::db::AttributedSubsystem::from_upstream_grant),
+        );
+        subs
+    }
+
+    /// A toolbox over the main repository, or the patch's worktree when the
+    /// repository is missing, with its head set to the project's mainline.
+    async fn mainline_toolbox(
+        ctx: &ReviewContext,
+        project: crate::project::ProjectId,
+        worktree_path: Option<&Path>,
+    ) -> Option<Arc<crate::toolbox::ToolBox>> {
+        let repo_path = std::path::PathBuf::from(&ctx.settings.git.repository_path);
+        let mainline_sha =
+            crate::workflows::linux_bug::resolve_mainline_sha(&repo_path, project).await;
+        let target_dir = if repo_path.exists() {
+            repo_path
+        } else {
+            worktree_path?.to_path_buf()
+        };
+        let mut tb = crate::toolbox::ToolBox::new(target_dir);
+        if let Some(m_sha) = mainline_sha {
+            tb.set_virtual_head(m_sha);
+        }
+        Some(Arc::new(tb))
+    }
+}
+
+/// The patch one call of `process_patch_review` reviews, and what its review
+/// runs against. Grouped because the helpers that store an attempt need most
+/// of it.
+struct PatchUnderReview<'a> {
+    patchset_id: i64,
+    patch_id: i64,
+    index: i64,
+    baseline_ref: &'a str,
+    commit_sha: Option<&'a str>,
+    worktree_path: Option<&'a Path>,
+    input_payload: &'a Value,
+    embargo_until: Option<i64>,
+}
+
+/// How one worker run for a patch ended.
+///
+/// Decided once, right after the run, so that what is recorded and whether
+/// the patch is tried again follow from one value. Whether the I/O loop
+/// returned `Err` does not decide it: a worker whose review failed reports
+/// that in an `Ok` output, while a killed one comes back as an `Err`.
+#[derive(Debug)]
+enum AttemptEnd {
+    /// The worker returned a review for the patch, or skipped the review as
+    /// it was asked to.
+    Finished { output: Value },
+    /// The review's deadline passed and the worker was killed.
+    TimedOut { timeout: ReviewTimedOut },
+    /// The daemon stopped the worker because the review used more tokens
+    /// than `max_total_tokens` or `max_total_output_tokens` allow. `error` is
+    /// the `ReviewError::BudgetExceeded` the I/O loop returned, kept whole so
+    /// the row's reason reads as it always has.
+    BudgetExceeded { error: anyhow::Error },
+    /// The patchset was cancelled or superseded while the patch was reviewed.
+    Cancelled,
+    /// Any other end with no review for the patch. `output` is the worker's
+    /// output when it returned one, kept for its token counts and history.
+    Failed {
+        reason: String,
+        output: Option<Value>,
+    },
+}
+
+impl AttemptEnd {
+    /// Classifies what a run of the worker for patch `index` returned.
+    /// `no_ai` is whether the AI review was turned off, which makes a null
+    /// review the expected answer rather than a failure.
+    fn classify(result: Result<Value>, index: i64, no_ai: bool) -> Self {
+        let output = match result {
+            Ok(output) => output,
+            Err(e) => return Self::from_error(e),
+        };
+        match missing_review(&output, index, no_ai) {
+            None => Self::Finished { output },
+            Some(reason) => Self::Failed {
+                reason,
+                output: Some(output),
+            },
+        }
+    }
+
+    fn from_error(e: anyhow::Error) -> Self {
+        if let Some(timeout) = e.downcast_ref::<ReviewTimedOut>() {
+            return Self::TimedOut { timeout: *timeout };
+        }
+        match e.downcast_ref::<ReviewError>() {
+            Some(ReviewError::Cancelled) => Self::Cancelled,
+            Some(ReviewError::BudgetExceeded(_)) => Self::BudgetExceeded { error: e },
+            _ => Self::Failed {
+                reason: format!("Tool error: {}", e),
+                output: None,
+            },
+        }
+    }
+
+    /// Why the stages still running when the worker stopped are stopped.
+    fn settle_cause(&self) -> crate::workflow::StageStopCause {
+        use crate::workflow::StageStopCause;
+        match self {
+            Self::TimedOut { .. } => StageStopCause::OutOfTime,
+            Self::Cancelled => StageStopCause::Cancelled,
+            Self::Finished { .. } | Self::BudgetExceeded { .. } | Self::Failed { .. } => {
+                StageStopCause::Interrupted
+            }
+        }
+    }
+
+    /// Whether the worker returned a review for the patch. Every other end
+    /// gets the daemon's record of what the attempt did.
+    fn has_worker_review(&self) -> bool {
+        matches!(self, Self::Finished { .. })
+    }
+}
+
+/// Why the worker's `output` holds no review for patch `index`, or `None`
+/// when it holds one. `no_ai` makes a null review count as one: the review
+/// was skipped as asked.
+fn missing_review(output: &Value, index: i64, no_ai: bool) -> Option<String> {
+    let applied = output["patches"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|p| p["index"] == index))
+        .is_some_and(|p| p["status"] == "applied");
+    let error = output["error"].as_str();
+    if !applied {
+        return Some(
+            error
+                .unwrap_or("Tool failed to return patch status")
+                .to_string(),
+        );
+    }
+    if let Some(error) = error {
+        return Some(error.to_string());
+    }
+    match output.get("review") {
+        None => Some("Missing review content".to_string()),
+        Some(review) if review.is_null() && !no_ai => Some("AI returned null response".to_string()),
+        Some(_) => None,
+    }
+}
+
+/// What follows an attempt: a final result for the patch, another attempt
+/// while retries remain, or the patch marked failed with no further attempt.
+enum AttemptVerdict {
+    Final(PatchResult),
+    /// The attempt failed in a way another attempt may get past.
+    Retry(AttemptFailure),
+    /// The attempt failed in a way an identical attempt would repeat, so the
+    /// patch fails now whatever retries remain.
+    GiveUp(AttemptFailure),
+}
+
+/// What a failed attempt leaves for its review row, should no attempt
+/// follow it.
+struct AttemptFailure {
+    reason: String,
+    /// The AI interaction its token counts were stored as.
+    interaction_id: Option<String>,
+    /// Its rendered conversation.
+    logs: Option<String>,
+    /// The tokens its worker output reported, for the review's telemetry.
+    tokens: ReviewTokens,
+}
+
+impl AttemptFailure {
+    /// A failure that left no worker output.
+    fn reason(reason: String) -> Self {
+        Self {
+            reason,
+            interaction_id: None,
+            logs: None,
+            tokens: ReviewTokens::default(),
+        }
+    }
+}
+
+/// The token counts a worker output reported; zero where it reported none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReviewTokens {
+    input: u64,
+    output: u64,
+    cached: u64,
+}
+
+impl ReviewTokens {
+    fn of(output: &Value) -> Self {
+        Self {
+            input: output["tokens_in"].as_u64().unwrap_or(0),
+            output: output["tokens_out"].as_u64().unwrap_or(0),
+            cached: output["tokens_cached"].as_u64().unwrap_or(0),
+        }
+    }
+}
+
+/// Where `stage` sits in the project's pipeline, as a sort key: stages the
+/// project does not know go last, by name. Stored stage lists are written in
+/// this order because their readers cannot recover it: they do not know which
+/// project's pipeline ran.
+fn pipeline_position(project: crate::project::ProjectId, stage: &str) -> (u32, String) {
+    (
+        crate::workflows::stage_order(project, stage).unwrap_or(u32::MAX),
+        stage.to_string(),
+    )
 }
 
 /// Where one patch's review reports what it is doing, and which attempt it is.
@@ -4556,6 +4644,7 @@ impl crate::ai::concurrency_limited_provider::SlotObserver for StageSlotObserver
 
 #[allow(clippy::too_many_arguments)]
 async fn run_review_tool(
+    worker_program: Option<&Path>,
     patchset_id: i64,
     input_payload: &serde_json::Value,
     settings: &Settings,
@@ -4570,8 +4659,12 @@ async fn run_review_tool(
     llm_semaphore: Arc<Semaphore>,
     worker_overrides: &WorkerSubprocessOverrides,
     patch: PatchActivity,
+    stages: &mut crate::activity::StageTracker,
 ) -> Result<serde_json::Value> {
-    let cmd = default_worker_command()?;
+    let cmd = match worker_program {
+        Some(program) => Command::new(program),
+        None => default_worker_command()?,
+    };
     run_review_tool_with_cmd_and_overrides(
         cmd,
         patchset_id,
@@ -4588,6 +4681,7 @@ async fn run_review_tool(
         llm_semaphore,
         worker_overrides,
         patch,
+        stages,
     )
     .await
 }
@@ -4672,6 +4766,7 @@ async fn run_review_tool_with_cmd(
     provider: Arc<dyn AiProvider>,
     llm_semaphore: Arc<Semaphore>,
     patch: PatchActivity,
+    stages: &mut crate::activity::StageTracker,
 ) -> Result<serde_json::Value> {
     run_review_tool_with_cmd_and_overrides(
         cmd,
@@ -4689,6 +4784,7 @@ async fn run_review_tool_with_cmd(
         llm_semaphore,
         &WorkerSubprocessOverrides::default(),
         patch,
+        stages,
     )
     .await
 }
@@ -4710,6 +4806,7 @@ async fn run_review_tool_with_cmd_and_overrides(
     llm_semaphore: Arc<Semaphore>,
     worker_overrides: &WorkerSubprocessOverrides,
     patch: PatchActivity,
+    stages: &mut crate::activity::StageTracker,
 ) -> Result<serde_json::Value> {
     let project = settings.project.kind.unwrap_or_default();
     let activity = patch.registry.clone();
@@ -4908,10 +5005,6 @@ async fn run_review_tool_with_cmd_and_overrides(
             .with_observer(observer.clone()),
         )
     });
-
-    // Applies the worker's progress to the registry and times each stage.
-    // Outside the interaction block so its timings outlive it.
-    let mut stages = crate::activity::StageTracker::new(activity.clone());
 
     // The conversation starts over with this worker, and so does its live log.
     // A review reset to Pending by a restart reuses its row, so the old run's
@@ -5306,20 +5399,12 @@ async fn run_review_tool_with_cmd_and_overrides(
         }
         .await;
 
-    // Recorded for a completed attempt only. A failed one is retried with its
-    // stages run again, and the breakdown of a run that did not finish would
-    // describe work the review does not rest on.
-    if interaction_result.is_ok() && !stages.timings().is_empty() {
-        // Stored in pipeline order rather than the order the stages happened to
-        // finish in, because readers cannot recover it: they do not know which
-        // project's pipeline ran.
-        let mut timings = stages.timings().to_vec();
-        timings.sort_by_cached_key(|t| {
-            (
-                crate::workflows::stage_order(project, &t.stage).unwrap_or(u32::MAX),
-                t.stage.clone(),
-            )
-        });
+    // Recorded for every attempt however it ended. A retry that reuses the
+    // row clears them first, so the timings of attempts never mix, and on a
+    // row that failed or timed out they show which stage used up the time.
+    let mut timings = stages.timings();
+    if !timings.is_empty() {
+        timings.sort_by_cached_key(|t| pipeline_position(project, &t.stage));
         match serde_json::to_string(&timings) {
             Ok(json) => {
                 let _ = db.set_review_stage_durations(review_id, &json).await;
@@ -6492,6 +6577,8 @@ mod tests {
     use crate::settings::Settings;
     use async_trait::async_trait;
     use std::collections::HashSet;
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -6704,6 +6791,7 @@ mod tests {
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
         let candidate = BaselineResolution::Commit(CommitId::parse(&base_sha).unwrap());
         let diffs = vec![(
@@ -6829,6 +6917,7 @@ mod tests {
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
 
         // A decoy tree that is unreachable, and one that shares the local
@@ -6943,6 +7032,8 @@ mod tests {
         review_id: i64,
         patchset_id: i64,
         patch_id: i64,
+        /// What the daemon saw of the worker's stages.
+        stages: crate::activity::StageTracker,
     }
 
     /// As [`run_review_tool_mock`], reporting into `activity`.
@@ -7012,6 +7103,7 @@ mod tests {
                 .await?;
         }
 
+        let mut stages = crate::activity::StageTracker::new(activity.clone());
         let result = run_review_tool_with_cmd(
             Command::new(&bin_path),
             ps_id,
@@ -7032,6 +7124,7 @@ mod tests {
                 attempt: 1,
                 max_attempts: 1,
             },
+            &mut stages,
         )
         .await;
         Ok(MockRun {
@@ -7040,6 +7133,7 @@ mod tests {
             review_id,
             patchset_id: ps_id,
             patch_id: p_id,
+            stages,
         })
     }
 
@@ -7318,6 +7412,16 @@ mod tests {
         // Nothing finished, so there is no breakdown to record.
         let review = run.db.get_review_details(run.review_id).await?.unwrap();
         assert!(review["stage_durations"].is_null(), "{review}");
+
+        // The daemon knows the stage stopped, should the worker stop later.
+        assert_eq!(
+            run.stages.stopped(),
+            [crate::activity::StageFailureRecord {
+                stage: stage(),
+                reason: "Failed to generate valid response".to_string(),
+                cause: crate::workflow::StageStopCause::Error,
+            }]
+        );
         Ok(())
     }
 
@@ -7769,6 +7873,7 @@ sleep 30
                 provider,
                 Arc::new(Semaphore::new(56)),
                 PatchActivity::untracked(p_id),
+                &mut crate::activity::StageTracker::new(crate::activity::ActivityRegistry::new()),
             ),
         )
         .await;
@@ -7883,6 +7988,7 @@ fi
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         })
     }
 
@@ -8083,6 +8189,7 @@ fi
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         }
     }
 
@@ -8728,6 +8835,7 @@ fi
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
 
         let candidate = |problem: &str| {
@@ -8839,6 +8947,7 @@ fi
             provider,
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
 
         // Create dummy patchset and patch in DB
@@ -9121,6 +9230,7 @@ echo '{"patchset_id": 1, "patches": [{"index": 1, "status": "applied"}]}'
             provider,
             Arc::new(Semaphore::new(56)),
             PatchActivity::untracked(p_id),
+            &mut crate::activity::StageTracker::new(crate::activity::ActivityRegistry::new()),
         )
         .await
         .map(|_| ())
@@ -9303,6 +9413,7 @@ echo '{{"patchset_id": 1, "patches": [{{"index": 1, "status": "applied"}}]}}'
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
 
         db.reserve_preexisting_disclosures(
@@ -9674,6 +9785,7 @@ inline review content (previously raised in v1 [4]).
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
 
         // Scenario 1: Mixed findings
@@ -10007,6 +10119,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
 
         Reviewer::queue_notifications(
@@ -10174,6 +10287,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: Default::default(),
+            worker_program: None,
         };
 
         let empty_findings = Vec::new();
@@ -10385,6 +10499,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: Default::default(),
+            worker_program: None,
         };
 
         Reviewer::review_patchset_task(ctx, patchset).await;
@@ -10508,6 +10623,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             provider: Arc::new(FailingProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
 
         let payload = json!({
@@ -10640,6 +10756,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             provider: Arc::new(FailingProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
 
         let payload = json!({
@@ -10861,6 +10978,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
 
         Reviewer::queue_forge_pr_comment(&ctx, &patchset, &diffs).await?;
@@ -11001,6 +11119,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
 
         db.update_patchset_status(ps_id, ReviewStatus::Failed.as_str())
@@ -11347,6 +11466,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
 
         // Scenario 1: 6-patch series with cover letter: patches 1-4 and 6 clean, patch 5 has 2 findings.
@@ -11702,6 +11822,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
 
         let make_ps = |id: i64, mid: &str, subj: &str, mr_url: Option<&str>| PatchsetRow {
@@ -12021,6 +12142,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
 
         // Placeholder root message created by ensure_thread_for_message.
@@ -12279,6 +12401,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             provider: Arc::new(MockProvider),
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: crate::activity::ActivityRegistry::new(),
+            worker_program: None,
         };
 
         // Scenario A: Partial-series retry in Dry-Run mode.
@@ -12807,6 +12930,420 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         resp.truncated = false;
         record_tool_calls(&db, review_id, "prov", "model", &resp).await;
         assert_eq!(tool_usage_rows(&db, review_id).await?, 1);
+        Ok(())
+    }
+
+    /// What a run of the worker returned decides how the attempt ended,
+    /// whichever arm of the I/O loop's `Result` it came back in.
+    #[test]
+    fn an_attempt_end_is_classified_from_what_the_run_returned() {
+        use crate::workflow::StageStopCause;
+
+        let applied = |extra: Value| {
+            let mut output = json!({
+                "patchset_id": 1,
+                "patches": [{"index": 1, "status": "applied"}],
+            });
+            if let (Some(fields), Some(more)) = (output.as_object_mut(), extra.as_object()) {
+                fields.extend(more.clone());
+            }
+            output
+        };
+        let failed = |end: AttemptEnd| match end {
+            AttemptEnd::Failed { reason, output } => (reason, output.is_some()),
+            other => panic!("expected Failed, got {other:?}"),
+        };
+
+        let timeout = ReviewTimedOut {
+            active_seconds: 60,
+            salvage_seconds: 0,
+        };
+        let end = AttemptEnd::classify(
+            Err(anyhow::Error::new(timeout).context("while reading the worker")),
+            1,
+            false,
+        );
+        assert!(
+            matches!(end, AttemptEnd::TimedOut { timeout: t } if t == timeout),
+            "a timeout behind further context is still a timeout: {end:?}"
+        );
+        assert_eq!(end.settle_cause(), StageStopCause::OutOfTime);
+        assert!(!end.has_worker_review());
+
+        let end = AttemptEnd::classify(Err(ReviewError::Cancelled.into()), 1, false);
+        assert!(matches!(end, AttemptEnd::Cancelled), "{end:?}");
+        assert_eq!(end.settle_cause(), StageStopCause::Cancelled);
+
+        let end = AttemptEnd::classify(Err(anyhow!("worker exited")), 1, false);
+        assert_eq!(end.settle_cause(), StageStopCause::Interrupted);
+        assert_eq!(
+            failed(end),
+            ("Tool error: worker exited".to_string(), false)
+        );
+
+        // An error output is a failure with the worker's own reason, and keeps
+        // the output for its token counts.
+        let end = AttemptEnd::classify(
+            Ok(applied(
+                json!({"review": {"findings": []}, "error": "boom"}),
+            )),
+            1,
+            false,
+        );
+        assert_eq!(end.settle_cause(), StageStopCause::Interrupted);
+        assert!(!end.has_worker_review());
+        assert_eq!(failed(end), ("boom".to_string(), true));
+
+        let not_applied = json!({"patchset_id": 1, "patches": [{"index": 1, "status": "error"}]});
+        assert_eq!(
+            failed(AttemptEnd::classify(Ok(not_applied), 1, false)).0,
+            "Tool failed to return patch status"
+        );
+        let other_patch = applied(json!({"review": {"findings": []}}));
+        assert_eq!(
+            failed(AttemptEnd::classify(Ok(other_patch), 2, false)).0,
+            "Tool failed to return patch status",
+            "a result for another patch is no result for this one"
+        );
+        assert_eq!(
+            failed(AttemptEnd::classify(Ok(applied(json!({}))), 1, false)).0,
+            "Missing review content"
+        );
+        assert_eq!(
+            failed(AttemptEnd::classify(
+                Ok(applied(json!({"review": null}))),
+                1,
+                false
+            ))
+            .0,
+            "AI returned null response"
+        );
+
+        // A null review is the answer when the AI review was turned off.
+        for (output, no_ai) in [
+            (applied(json!({"review": null})), true),
+            (applied(json!({"review": {"findings": []}})), false),
+        ] {
+            let end = AttemptEnd::classify(Ok(output), 1, no_ai);
+            assert!(end.has_worker_review(), "{end:?}");
+            assert_eq!(end.settle_cause(), StageStopCause::Interrupted);
+        }
+    }
+
+    /// A mock worker that reports `lines` and then runs `then`: the shell
+    /// that ends its run.
+    fn worker_reporting_then(lines: &[String], then: &str) -> String {
+        let mut script = String::from("#!/bin/sh\nread -r _payload\n");
+        for line in lines {
+            script.push_str(&format!("echo '{}'\n", line));
+        }
+        script.push_str(then);
+        script
+    }
+
+    /// Progress for a stage that starts and reaches `turn`.
+    fn stage_reaching(stage: &str, turn: usize) -> Vec<String> {
+        use crate::activity::ProgressWire;
+        vec![
+            progress(
+                1,
+                ProgressWire::StageStarted {
+                    stage: stage.to_string(),
+                },
+            ),
+            progress(
+                1,
+                ProgressWire::StageTurn {
+                    stage: stage.to_string(),
+                    turn,
+                    max_turns: 50,
+                },
+            ),
+        ]
+    }
+
+    /// One patch reviewed by `process_patch_review` with `script` as its
+    /// worker.
+    struct WorkerReview {
+        result: PatchResult,
+        db: Arc<Database>,
+        activity: Arc<crate::activity::ActivityRegistry>,
+        patchset_id: i64,
+        patch_id: i64,
+    }
+
+    async fn review_patch_with_worker(
+        script: &str,
+        configure: impl FnOnce(&mut Settings),
+    ) -> Result<WorkerReview> {
+        let temp_dir = tempdir()?;
+        let bin_path = temp_dir.path().join("mock_worker");
+        std::fs::write(&bin_path, script)?;
+        std::fs::set_permissions(&bin_path, Permissions::from_mode(0o755))?;
+
+        let mut settings = Settings::new()?;
+        settings.database.url = ":memory:".to_string();
+        configure(&mut settings);
+        let db = Arc::new(Database::new(&settings.database).await?);
+        db.migrate().await?;
+        let activity = crate::activity::ActivityRegistry::new();
+        let ctx = ReviewContext {
+            semaphore: Arc::new(Semaphore::new(1)),
+            llm_semaphore: Arc::new(Semaphore::new(56)),
+            db: db.clone(),
+            settings,
+            baseline_registry: Arc::new(BaselineRegistry::new(Path::new("."), None, None)?),
+            quota_manager: Arc::new(QuotaManager::new()),
+            target_review_count: 1,
+            provider: Arc::new(MockProvider),
+            worker_overrides: WorkerSubprocessOverrides::default(),
+            activity: activity.clone(),
+            worker_program: Some(bin_path),
+        };
+
+        let thread_id = db.create_thread("msg_id_1", "Subject", 1000).await?;
+        db.create_message(
+            "msg_id_p1",
+            thread_id,
+            None,
+            "Author",
+            "Subject",
+            1000,
+            "Body",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let patchset_id = db
+            .create_patchset(
+                thread_id, None, "msg_id_1", "Subject", "Author", 1000, 1, 1, "", "", None, 1,
+                None, false, None, None,
+            )
+            .await?
+            .ok_or_else(|| anyhow!("patchset was not created"))?;
+        let diff = "diff --git a/foo.c b/foo.c\n+int x;";
+        let patch_id = db.create_patch(patchset_id, "msg_id_p1", 1, diff).await?;
+
+        let result = Reviewer::process_patch_review(
+            &ctx,
+            patchset_id,
+            patch_id,
+            1,
+            "HEAD",
+            None,
+            &json!({}),
+            None,
+            None,
+            None,
+            diff,
+            None,
+        )
+        .await?;
+        Ok(WorkerReview {
+            result,
+            db,
+            activity,
+            patchset_id,
+            patch_id,
+        })
+    }
+
+    /// Every review row of the patch, oldest first, with its status, result
+    /// and recorded stage lists.
+    async fn review_rows(db: &Database, patch_id: i64) -> Result<Vec<Value>> {
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT id FROM reviews WHERE patch_id = ? ORDER BY id",
+                libsql::params![patch_id],
+            )
+            .await?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().await? {
+            ids.push(row.get::<i64>(0)?);
+        }
+        let mut reviews = Vec::new();
+        for id in ids {
+            reviews.push(
+                db.get_review_details(id)
+                    .await?
+                    .ok_or_else(|| anyhow!("review {id} vanished"))?,
+            );
+        }
+        Ok(reviews)
+    }
+
+    /// The stage failures a review row records, as (stage, cause, reason).
+    fn recorded_failures(review: &Value) -> Vec<(String, String, String)> {
+        review["stage_failures"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| {
+                (
+                    f["stage"].as_str().unwrap_or_default().to_string(),
+                    f["cause"].as_str().unwrap_or_default().to_string(),
+                    f["reason"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// The stored stage timings as (stage, turns) pairs. The seconds are left
+    /// out because they are wall-clock time spent around a real subprocess,
+    /// which a loaded machine can push past a whole second.
+    fn recorded_timings(review: &Value) -> Vec<(String, u64)> {
+        review["stage_durations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| {
+                (
+                    t["stage"].as_str().unwrap_or_default().to_string(),
+                    t["turns"].as_u64().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    /// A worker whose review fails reports it in an output, not an error, and
+    /// that output carries no stage list. The row must still say which stages
+    /// stopped and how far each got, and the attempt is retried as before, on
+    /// the same row, which ends with the last attempt's record.
+    #[tokio::test]
+    async fn test_an_error_output_records_what_the_attempt_did() -> Result<()> {
+        use crate::activity::{ActivityKey, Phase, ProgressWire};
+
+        let mut lines = stage_reaching("goal", 2);
+        lines.push(progress(
+            1,
+            ProgressWire::StageFinished {
+                stage: "goal".into(),
+            },
+        ));
+        lines.extend(stage_reaching("security", 1));
+        lines.push(progress(
+            1,
+            ProgressWire::StageFailed {
+                stage: "security".into(),
+                reason: "provider unavailable".into(),
+                cause: crate::workflow::StageStopCause::Error,
+            },
+        ));
+        lines.extend(stage_reaching("locking", 3));
+        let error_output = r#"{"patchset_id": 1, "patches": [{"index": 1, "status": "applied", "review_status": "incomplete", "review_error": "boom"}], "review": {"findings": []}, "error": "boom", "history": []}"#;
+        let script = worker_reporting_then(&lines, &format!("echo '{error_output}'\n"));
+
+        let run = review_patch_with_worker(&script, |s| s.review.max_retries = 1).await?;
+        assert!(matches!(run.result, PatchResult::ReviewFailed));
+
+        let reviews = review_rows(&run.db, run.patch_id).await?;
+        assert_eq!(reviews.len(), 1, "a retry reuses the row: {reviews:?}");
+        assert_eq!(
+            reviews[0]["attempt"], 2,
+            "an error output is retried as before"
+        );
+        for review in &reviews {
+            assert_eq!(review["status"], "Failed", "{review}");
+            assert_eq!(review["result"], "boom", "{review}");
+            let failures = recorded_failures(review);
+            let causes: Vec<(&str, &str)> = failures
+                .iter()
+                .map(|(stage, cause, _)| (stage.as_str(), cause.as_str()))
+                .collect();
+            assert_eq!(causes.len(), 2, "{failures:?}");
+            assert!(causes.contains(&("security", "error")), "{failures:?}");
+            assert!(causes.contains(&("locking", "interrupted")), "{failures:?}");
+            let locking = failures
+                .iter()
+                .find(|(stage, ..)| stage == "locking")
+                .map(|(.., reason)| reason.as_str());
+            // The elapsed time in the middle is wall-clock time around a real
+            // subprocess, so only the parts that do not depend on it are checked.
+            assert!(
+                locking.is_some_and(|reason| reason
+                    .starts_with("still running when the review stopped, after ")
+                    && reason.ends_with(" and 3 turns")),
+                "{failures:?}"
+            );
+            assert_eq!(
+                recorded_timings(review),
+                vec![("goal".to_string(), 2)],
+                "a failed attempt keeps its timings: {review}"
+            );
+        }
+
+        // The stage left running no longer claims to be mid-turn.
+        let locking = run
+            .activity
+            .get(&ActivityKey::PatchsetStage {
+                patchset_id: run.patchset_id,
+                patch_id: run.patch_id,
+                stage: "locking".into(),
+            })
+            .expect("the stage keeps its row");
+        assert!(
+            matches!(
+                locking.phase,
+                Phase::StageFailed {
+                    cause: crate::workflow::StageStopCause::Interrupted,
+                    ..
+                }
+            ),
+            "{locking:?}"
+        );
+        Ok(())
+    }
+
+    /// A worker killed at its deadline leaves the stages it was running in,
+    /// and they are recorded as stopped by the deadline, next to the timings
+    /// of the stages that finished.
+    #[tokio::test]
+    async fn test_a_timed_out_attempt_records_what_it_was_running() -> Result<()> {
+        use crate::activity::ProgressWire;
+
+        let mut lines = stage_reaching("goal", 1);
+        lines.push(progress(
+            1,
+            ProgressWire::StageFinished {
+                stage: "goal".into(),
+            },
+        ));
+        lines.extend(stage_reaching("security", 4));
+        let script = worker_reporting_then(&lines, "exec sleep 30\n");
+
+        let run = review_patch_with_worker(&script, |s| {
+            s.review.timeout_seconds = 1;
+            s.review.max_retries = 0;
+        })
+        .await?;
+        assert!(matches!(run.result, PatchResult::ReviewFailed));
+
+        let reviews = review_rows(&run.db, run.patch_id).await?;
+        assert_eq!(reviews.len(), 1);
+        let review = &reviews[0];
+        assert_eq!(review["status"], "Failed");
+        assert_eq!(
+            review["result"],
+            "Tool error: Review tool timed out (active time exceeded)"
+        );
+        let failures = recorded_failures(review);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(
+            (failures[0].0.as_str(), failures[0].1.as_str()),
+            ("security", "out_of_time")
+        );
+        assert!(
+            failures[0].2.ends_with("and 4 turns"),
+            "the reason says how far the stage got: {failures:?}"
+        );
+        assert_eq!(
+            recorded_timings(review),
+            vec![("goal".to_string(), 1)],
+            "{review}"
+        );
         Ok(())
     }
 }
