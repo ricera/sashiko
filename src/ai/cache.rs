@@ -192,7 +192,14 @@ impl CachingAiProvider {
         }
     }
 
-    async fn query_cache_row(&self, hash: &str) -> Result<Option<(String, i64, i64, String)>> {
+    /// Reads the stored response for `hash`, with its tokens saved, when it
+    /// was stored and the hash prefix to log.
+    ///
+    /// A stored response the provider cut off at its output limit is treated
+    /// as a miss. Builds before this rule cached such answers, and replaying
+    /// one would truncate the stage again without asking the model.
+    async fn cached_entry(&self, hash: &str) -> Result<Option<(AiResponse, i64, i64, String)>> {
+        let hash_prefix = &hash[..12];
         let mut rows = self
             .store
             .conn
@@ -201,18 +208,25 @@ impl CachingAiProvider {
                 libsql::params![hash.to_string()],
             )
             .await?;
-        if let Some(row) = rows.next().await? {
-            let response_json: String = row.get(0)?;
-            let tokens_saved: i64 = row.get(1)?;
-            let created_at: i64 = row.get(2)?;
-            return Ok(Some((
-                response_json,
-                tokens_saved,
-                created_at,
-                hash[..12].to_string(),
-            )));
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let response_json: String = row.get(0)?;
+        let tokens_saved: i64 = row.get(1)?;
+        let created_at: i64 = row.get(2)?;
+        let Ok(resp) = serde_json::from_str::<AiResponse>(&response_json) else {
+            return Ok(None);
+        };
+        if resp.truncated {
+            debug!("Ignoring cached truncated response [{}]", hash_prefix);
+            return Ok(None);
         }
-        Ok(None)
+        Ok(Some((
+            resp,
+            tokens_saved,
+            created_at,
+            hash_prefix.to_string(),
+        )))
     }
 
     async fn candidate_resume_hashes(
@@ -266,6 +280,48 @@ impl CachingAiProvider {
 
         Ok(candidate_hashes)
     }
+
+    /// Stores `resp` as the answer to `request`. A failed write is ignored:
+    /// the cache must never fail the request it is caching.
+    async fn store_response(
+        &self,
+        hash: String,
+        request: &AiRequest,
+        resp: &AiResponse,
+    ) -> Result<()> {
+        let response_json = serde_json::to_string(resp)?;
+        let request_json = serde_json::to_string(request)?;
+        let caps = self.inner.get_capabilities();
+        let cache_id = self.inner.cache_identity();
+        let tokens_saved = resp
+            .usage
+            .as_ref()
+            .map(|u| u.prompt_tokens + u.completion_tokens)
+            .unwrap_or(0);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+
+        let _ = self
+            .store
+            .conn
+            .execute(
+                "INSERT OR REPLACE INTO response_cache (request_hash, provider, model, request_json, response_json, tokens_saved, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                libsql::params![
+                    hash,
+                    cache_id,
+                    caps.model_name,
+                    request_json,
+                    response_json,
+                    tokens_saved as i64,
+                    now
+                ],
+            )
+            .await;
+
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -290,11 +346,11 @@ impl AiProvider for CachingAiProvider {
 
         if self.replay {
             let mut is_cross_model = false;
-            let mut cached_entry = self.query_cache_row(&hash).await?;
+            let mut cached_entry = self.cached_entry(&hash).await?;
 
             if cached_entry.is_none() && self.resume {
                 for cand_hash in self.candidate_resume_hashes(&request, &hash).await? {
-                    if let Some(entry) = self.query_cache_row(&cand_hash).await? {
+                    if let Some(entry) = self.cached_entry(&cand_hash).await? {
                         cached_entry = Some(entry);
                         is_cross_model = true;
                         break;
@@ -302,9 +358,7 @@ impl AiProvider for CachingAiProvider {
                 }
             }
 
-            if let Some((response_json, tokens_saved, created_at, hit_prefix)) = cached_entry
-                && let Ok(mut resp) = serde_json::from_str::<AiResponse>(&response_json)
-            {
+            if let Some((mut resp, tokens_saved, created_at, hit_prefix)) = cached_entry {
                 if is_cross_model {
                     Self::strip_response_thought_signatures(&mut resp);
                 }
@@ -346,37 +400,12 @@ impl AiProvider for CachingAiProvider {
 
         let resp = self.inner.generate_content(request.clone()).await?;
 
-        let response_json = serde_json::to_string(&resp)?;
-        let request_json = serde_json::to_string(&request)?;
-        let caps = self.inner.get_capabilities();
-        let cache_id = self.inner.cache_identity();
-        let tokens_saved = resp
-            .usage
-            .as_ref()
-            .map(|u| u.prompt_tokens + u.completion_tokens)
-            .unwrap_or(0);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        if resp.truncated {
+            debug!("Not caching truncated response [{}]", hash_prefix);
+            return Ok(resp);
+        }
 
-        let _ = self
-            .store
-            .conn
-            .execute(
-                "INSERT OR REPLACE INTO response_cache (request_hash, provider, model, request_json, response_json, tokens_saved, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                libsql::params![
-                    hash,
-                    cache_id,
-                    caps.model_name,
-                    request_json,
-                    response_json,
-                    tokens_saved as i64,
-                    now
-                ],
-            )
-            .await;
-
+        self.store_response(hash, &request, &resp).await?;
         Ok(resp)
     }
 
@@ -1103,5 +1132,161 @@ mod tests {
             .unwrap();
         assert_eq!(resp4.content.as_deref(), Some("answer from model-c"));
         assert_eq!(calls3.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod truncation_tests {
+    use super::*;
+    use crate::ai::{AiMessage, AiRole};
+    use std::sync::atomic::AtomicUsize;
+
+    /// Answers "half" truncated for its first `truncated_calls` calls and
+    /// "whole" after that, counting how often it was asked.
+    struct TruncatesFirst {
+        truncated_calls: usize,
+        calls: AtomicUsize,
+    }
+
+    impl TruncatesFirst {
+        fn new(truncated_calls: usize) -> Arc<Self> {
+            Arc::new(Self {
+                truncated_calls,
+                calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl AiProvider for TruncatesFirst {
+        async fn generate_content(&self, _request: AiRequest) -> Result<AiResponse> {
+            let truncated = self.calls.fetch_add(1, Ordering::SeqCst) < self.truncated_calls;
+            Ok(answer(if truncated { "half" } else { "whole" }, truncated))
+        }
+
+        fn get_capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                model_name: "truncates-first".to_string(),
+                context_window_size: 1000,
+            }
+        }
+    }
+
+    fn answer(text: &str, truncated: bool) -> AiResponse {
+        AiResponse {
+            content: Some(text.to_string()),
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            usage: None,
+            truncated,
+        }
+    }
+
+    fn request() -> AiRequest {
+        AiRequest {
+            system: None,
+            messages: vec![AiMessage {
+                role: AiRole::User,
+                content: Some("same question".to_string()),
+                thought: None,
+                thought_signature: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    async fn caching(inner: Arc<TruncatesFirst>, dir: &tempfile::TempDir) -> CachingAiProvider {
+        let path = dir.path().join("cache.db");
+        CachingAiProvider::new(inner, path.to_str().unwrap(), 7)
+            .await
+            .unwrap()
+    }
+
+    async fn stored_rows(cache: &CachingAiProvider) -> i64 {
+        let mut rows = cache
+            .store
+            .conn
+            .query("SELECT COUNT(*) FROM response_cache", ())
+            .await
+            .unwrap();
+        rows.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
+    /// A half-written answer must not become the permanent answer.
+    ///
+    /// Cached, it would be replayed for every identical request from then on,
+    /// so the next review of the same patch would truncate again without the
+    /// model being asked.
+    #[tokio::test]
+    async fn a_truncated_response_is_not_cached() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inner = TruncatesFirst::new(1);
+        let cache = caching(inner.clone(), &tmp).await;
+
+        let first = cache.generate_content(request()).await.unwrap();
+        assert!(first.truncated, "the first answer is the truncated one");
+        // The table is checked directly, because the read side also ignores
+        // truncated entries and would hide a stored one from the calls below.
+        assert_eq!(
+            stored_rows(&cache).await,
+            0,
+            "the truncated answer was stored"
+        );
+
+        // The same question again: it must reach the provider, not the cache.
+        let second = cache.generate_content(request()).await.unwrap();
+        assert!(!second.truncated, "the replay would still be truncated");
+        assert_eq!(second.content.as_deref(), Some("whole"));
+        assert_eq!(inner.calls(), 2);
+
+        // A whole answer is still cached, or this would have cost the cache
+        // its point.
+        let third = cache.generate_content(request()).await.unwrap();
+        assert_eq!(third.content.as_deref(), Some("whole"));
+        assert_eq!(
+            inner.calls(),
+            2,
+            "a complete answer must still be served from the cache"
+        );
+        let stats = cache.cache_stats().unwrap();
+        assert_eq!(stats.hits_this_session, 1);
+    }
+
+    /// An entry an older build stored while truncated is a miss: the model is
+    /// asked again, and its whole answer replaces the stale entry.
+    #[tokio::test]
+    async fn a_cached_truncated_entry_is_served_as_a_miss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inner = TruncatesFirst::new(0);
+        let cache = caching(inner.clone(), &tmp).await;
+        cache
+            .store_response(
+                cache.compute_cache_key(&request()),
+                &request(),
+                &answer("half", true),
+            )
+            .await
+            .unwrap();
+
+        let first = cache.generate_content(request()).await.unwrap();
+        assert!(!first.truncated, "the stored truncated entry was replayed");
+        assert_eq!(first.content.as_deref(), Some("whole"));
+        assert_eq!(inner.calls(), 1);
+        assert_eq!(
+            cache.cache_stats().unwrap().hits_this_session,
+            0,
+            "an ignored entry must not count as a hit"
+        );
+
+        let second = cache.generate_content(request()).await.unwrap();
+        assert_eq!(second.content.as_deref(), Some("whole"));
+        assert_eq!(inner.calls(), 1, "the whole answer replaced the entry");
     }
 }
