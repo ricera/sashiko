@@ -74,6 +74,22 @@ symbols = [
   state from the turn counter or clears `final_turn` stacks one more budget
   prompt per rejected answer.
 
+## Cut-Off Answers
+
+- A response with `truncated` set is billed (its usage counts) and logged to
+  `log_history` only; it never enters `history`, so the model never sees a
+  half-written tool call. `retry_truncated` gives the turn back and asks
+  again with `OUTPUT_TRUNCATED_FEEDBACK`, or once with
+  `OUTPUT_TRUNCATED_REASONING_FEEDBACK` when nothing was written. The count is
+  per turn (`TurnTruncations`), bounded by `max_provider_error_retries`, and
+  reset by any accepted answer.
+- When the runner gives up, the error's root cause is the typed
+  `OutputTruncated`, which classifies as Fatal, so local review does not rerun
+  the patch (`is_non_retryable_review_error`): the output limit has not moved. Keep the
+  `SessionFailure` as context, not as the root, or the rerun comes back.
+- A provider that hits its output cap must set `truncated`. Left `false`, the
+  session hands a half-written verdict to validation.
+
 ## Token Budgeting and Subprocess Providers
 
 - Sashiko deliberately uses the `TokenBudget::BYTES_PER_TOKEN` byte heuristic

@@ -423,6 +423,55 @@ pub(crate) fn truncation_remedy(answer_chars: usize, tool_arg_chars: usize) -> &
     }
 }
 
+/// A response the provider cut off at its output limit.
+///
+/// The request succeeded, so no provider returns this. `SessionRunner` builds
+/// it from the truncated response it received, because only the session can
+/// recover: the remedy is to ask the model for less, which changes the
+/// request. It carries the counts of the log line in `truncation_warning`, so
+/// the recovery decides from them rather than from text, and its message ends
+/// with the same remedy that line gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "LLM output was truncated by provider (e.g. hit max tokens) after {answer_chars} chars \
+     of answer and {tool_arg_chars} chars of tool arguments.{}",
+    truncation_remedy(*.answer_chars, *.tool_arg_chars)
+)]
+pub struct OutputTruncated {
+    /// Characters of answer text written before the cut.
+    pub answer_chars: usize,
+    /// Characters of tool-call arguments written before the cut.
+    pub tool_arg_chars: usize,
+}
+
+impl OutputTruncated {
+    /// Measures what a truncated response wrote.
+    ///
+    /// Thinking is not counted, for the reason given on `truncation_remedy`.
+    pub fn from_response(response: &AiResponse) -> Self {
+        Self {
+            answer_chars: response
+                .content
+                .as_deref()
+                .map_or(0, |answer| answer.chars().count()),
+            tool_arg_chars: tool_argument_chars(response.tool_calls.as_deref().unwrap_or_default()),
+        }
+    }
+
+    /// Nothing visible was written: the budget went on reasoning.
+    pub fn spent_on_reasoning(&self) -> bool {
+        self.answer_chars == 0 && self.tool_arg_chars == 0
+    }
+}
+
+impl ClassifyAiError for OutputTruncated {
+    /// Resending the same request cannot help, because the limit has not
+    /// moved. Recovery changes the request instead (see `SessionRunner`).
+    fn ai_error_class(&self) -> AiErrorClass {
+        AiErrorClass::Fatal
+    }
+}
+
 /// Classifies a remote AI error using the typed stdio protocol payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "class", rename_all = "snake_case")]
@@ -552,6 +601,9 @@ fn typed_ai_error(error: &anyhow::Error) -> Option<&dyn ClassifyAiError> {
     if let Some(e) = error.downcast_ref::<crate::worker::prompts::ReviewError>() {
         return Some(e);
     }
+    if let Some(e) = error.downcast_ref::<OutputTruncated>() {
+        return Some(e);
+    }
     if let Some(e) = error.downcast_ref::<ollama::OllamaError>() {
         return Some(e);
     }
@@ -588,12 +640,14 @@ pub fn is_non_retryable_review_error(error: &anyhow::Error) -> bool {
         );
     }
     // Standalone SessionFailure values (built by SessionRunner::run via
-    // anyhow::Error::new(SessionFailure { .. }) for output truncation, format
-    // validation exhaustion, turn limits, or transient retry exhaustion) have
+    // anyhow::Error::new(SessionFailure { .. }) for format validation
+    // exhaustion, turn limits, or transient retry exhaustion) have
     // SessionFailure as their root cause and remain retryable across patch
-    // attempts after cache eviction. Fatal provider and deadline errors attach
-    // SessionFailure via e.context(SessionFailure { .. }), leaving the underlying
-    // error as root_cause().
+    // attempts after cache eviction. Fatal provider and deadline errors, and an
+    // answer still cut off after its per-turn retries (OutputTruncated, which
+    // classifies as Fatal), attach SessionFailure via
+    // e.context(SessionFailure { .. }), leaving the underlying error as
+    // root_cause().
     if error.root_cause().is::<session::SessionFailure>() {
         return false;
     }
@@ -1726,6 +1780,46 @@ mod tests {
         );
     }
 
+    /// The error a session raises for a cut-off answer measures what was
+    /// written, ignores thinking, and ends with the same remedy as the log
+    /// line, so the two never disagree about what to change.
+    #[test]
+    fn output_truncated_measures_what_was_written() {
+        let response = AiResponse {
+            content: Some("héllo".to_string()),
+            thought: Some("long hidden reasoning".to_string()),
+            thought_signature: None,
+            tool_calls: Some(vec![read_files_call("a", json!({"q": 1}))]),
+            usage: None,
+            truncated: true,
+        };
+        let cut = OutputTruncated::from_response(&response);
+        assert_eq!(
+            cut,
+            OutputTruncated {
+                answer_chars: 5,
+                tool_arg_chars: 7,
+            }
+        );
+        assert!(!cut.spent_on_reasoning());
+        assert!(cut.to_string().ends_with("7 chars of tool arguments."));
+
+        let nothing = OutputTruncated::from_response(&AiResponse {
+            content: None,
+            tool_calls: None,
+            ..response
+        });
+        assert!(nothing.spent_on_reasoning());
+        assert!(
+            nothing.to_string().ends_with(truncation_remedy(0, 0)),
+            "{nothing}"
+        );
+        assert!(matches!(
+            classify_ai_error(&anyhow::Error::new(nothing)),
+            AiErrorClass::Fatal
+        ));
+    }
+
     fn read_files_call(id: &str, arguments: serde_json::Value) -> ToolCall {
         ToolCall {
             id: id.to_string(),
@@ -2546,9 +2640,18 @@ mod tests {
             crate::worker::prompts::ReviewError::FormatRejection("bad json".to_string()).into();
         assert!(!is_non_retryable_review_error(&format_err));
 
-        let truncated_err: anyhow::Error =
-            crate::worker::prompts::ReviewError::OutputTruncated.into();
-        assert!(!is_non_retryable_review_error(&truncated_err));
+        // A cut-off answer that outlasted its per-turn retries: the output
+        // limit has not moved, so rerunning the review would end the same way.
+        let truncated = OutputTruncated {
+            answer_chars: 10,
+            tool_arg_chars: 0,
+        };
+        let truncated_err = anyhow::Error::new(truncated).context(session::SessionFailure {
+            message: truncated.to_string(),
+            history: Vec::new(),
+            usage: AiUsage::default(),
+        });
+        assert!(is_non_retryable_review_error(&truncated_err));
 
         let budget_err: anyhow::Error =
             crate::worker::prompts::ReviewError::BudgetExceeded("timeout".to_string()).into();

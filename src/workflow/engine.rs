@@ -696,12 +696,47 @@ mod tests {
         assert_eq!(outcome.stage_runs[1].error, None);
     }
 
+    /// Cuts off every answer to a prompt that contains "CUT" and answers
+    /// every other prompt with one concern.
+    ///
+    /// A cut-off answer is asked for again, so a stage is lost to truncation
+    /// only when every answer it gets is cut off; a shared queue cannot say
+    /// which stage takes which answer.
+    struct CutOneStageProvider;
+
+    #[async_trait::async_trait]
+    impl AiProvider for CutOneStageProvider {
+        async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+            let cut = request
+                .messages
+                .iter()
+                .any(|m| m.content.as_deref().is_some_and(|c| c.contains("CUT")));
+            let content = if cut {
+                "__TRUNCATED__"
+            } else {
+                r#"{"items": ["concern_ok"]}"#
+            };
+            Ok(AiResponse {
+                content: Some(content.to_string()),
+                thought: None,
+                thought_signature: None,
+                tool_calls: None,
+                usage: None,
+                truncated: cut,
+            })
+        }
+
+        fn get_capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                model_name: "mock".to_string(),
+                context_window_size: 1000,
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_workflow_best_effort_records_a_truncated_stage() {
-        let provider = Arc::new(MockProvider::queued(vec![
-            "__TRUNCATED__".to_string(),
-            r#"{"items": ["concern_ok"]}"#.to_string(),
-        ]));
+        let provider = Arc::new(CutOneStageProvider);
         let tmp = tempfile::tempdir().unwrap();
         let tools = Arc::new(ToolBox::new(tmp.path().to_path_buf()));
         let env = WorkflowEnv {
@@ -712,10 +747,10 @@ mod tests {
         };
 
         let mut state = DummyState::default();
-        let stage = |name| -> Box<dyn ExecutableStage<DummyState>> {
+        let stage = |name, prompt| -> Box<dyn ExecutableStage<DummyState>> {
             Box::new(
                 Stage::builder(name)
-                    .user_prompt(PromptTemplate::new("Analyze"))
+                    .user_prompt(PromptTemplate::new(prompt))
                     .output_format(OutputFormat::json())
                     .reduce(|s: &mut DummyState, out: DummyConcernsOutput| {
                         s.concerns.extend(out.items);
@@ -725,7 +760,10 @@ mod tests {
         };
         let workflow = Workflow::builder("best_effort_truncated")
             .parallel(
-                vec![stage("stage_cut"), stage("stage_ok")],
+                vec![
+                    stage("stage_cut", "Analyze, CUT"),
+                    stage("stage_ok", "Analyze"),
+                ],
                 ParallelPolicy::BestEffort,
             )
             .build();

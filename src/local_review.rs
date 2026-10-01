@@ -3823,6 +3823,29 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(reads, [2]);
+
+        // So does an answer still cut off after its per-turn retries: the
+        // output limit has not moved, so another attempt would end the same
+        // way after repeating every stage before it.
+        let mut reads = vec![0u64; 1];
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let calls = &calls;
+        let result = attempts_counting_reads(3, &mut reads, |_| async move {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let cut = crate::ai::OutputTruncated {
+                answer_chars: 0,
+                tool_arg_chars: 0,
+            };
+            Ok((
+                Err(anyhow::Error::new(cut).context("stage Resources failed")),
+                vec![3],
+            ))
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(reads, [3]);
     }
 
     #[test]
