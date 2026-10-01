@@ -65,6 +65,14 @@ symbols = [
   request, and an assistant message with no content is rejected by Claude and
   fails to build in Bedrock, so either mistake turns a validation retry on the
   final turn into a provider error.
+- The final turn is sticky: `final_turn: Option<FinalTurn>` is set the first
+  time `turns == max_turns` and never cleared, so every later request,
+  validation, transient and recitation retries included, goes out without
+  tools. `announce_final_turn` pushes `TURN_BUDGET_PROMPT` to `history` and
+  `log_history` once, at that moment, and only when `max_turns > 1`. Retries
+  give their turn back and re-enter the final turn; a diff that recomputes the
+  state from the turn counter or clears `final_turn` stacks one more budget
+  prompt per rejected answer.
 
 ## Token Budgeting and Subprocess Providers
 

@@ -213,6 +213,33 @@ fn reply_for_history(answer: &AiMessage, is_final_turn: bool) -> AiMessage {
     }
 }
 
+/// Why the runner is forcing a tool-less verdict.
+///
+/// Once set it stays set for the rest of the session, because a retry that
+/// gives back its turn re-enters the final turn. Recomputing it from the turn
+/// counter pushed the budget prompt again on every such retry, so the model
+/// saw the same instruction stacked up once per rejected answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalTurn {
+    /// The session used up `max_turns`.
+    TurnBudget,
+}
+
+/// Sent once when a multi-turn session reaches its last turn.
+const TURN_BUDGET_PROMPT: &str = "TURN BUDGET EXHAUSTED: You have reached the maximum allowed investigation turns. Do NOT call any tools. Synthesize your final JSON verdict now based on the evidence gathered so far.";
+
+impl FinalTurn {
+    /// The message that announces this final turn, if any.
+    ///
+    /// A single-turn session is asked its one question without tools from the
+    /// start, so telling it that its budget ran out would only confuse it.
+    fn prompt(self, max_turns: usize) -> Option<&'static str> {
+        match self {
+            Self::TurnBudget => (max_turns > 1).then_some(TURN_BUDGET_PROMPT),
+        }
+    }
+}
+
 /// Fired around tool execution with the tool names, current turn, and turn cap.
 /// An empty name slice signals the tools finished.
 type ToolsCallback<'a> = dyn Fn(&[String], usize, usize) + Send + Sync + 'a;
@@ -340,6 +367,31 @@ impl<'a> SessionRunner<'a> {
         log_history.push(msg);
     }
 
+    /// Tells the model, in both histories, that it is on its final turn.
+    ///
+    /// The caller invokes this only when the session first enters its final
+    /// turn, so the prompt appears once however many retries follow.
+    fn announce_final_turn(
+        &self,
+        final_turn: FinalTurn,
+        history: &mut Vec<AiMessage>,
+        log_history: &mut Vec<AiMessage>,
+    ) {
+        let Some(prompt) = final_turn.prompt(self.max_turns) else {
+            return;
+        };
+        let msg = AiMessage {
+            role: AiRole::User,
+            content: Some(prompt.to_string()),
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            tool_call_id: None,
+        };
+        history.push(msg.clone());
+        self.push_log(log_history, msg);
+    }
+
     /// Configures a turn callback.
     pub fn with_turn_callback<F>(mut self, cb: F) -> Self
     where
@@ -383,13 +435,13 @@ impl<'a> SessionRunner<'a> {
         let mut rejected: Vec<AiRequest> = Vec::new();
         let mut transient_retries: usize = 0;
         let mut provider_error_retries = 0;
-        let mut pushed_final_turn_prompt = false;
         let mut total_prompt_tokens = 0;
         let mut total_completion_tokens = 0;
         let mut total_cached_tokens = 0;
         // Reuse one ID for all turns and retries so the provider can send
         // them to the same replica.
         let conversation_id = uuid::Uuid::new_v4();
+        let mut final_turn: Option<FinalTurn> = None;
 
         let make_failure = |message: String,
                             history: Vec<AiMessage>,
@@ -424,23 +476,11 @@ impl<'a> SessionRunner<'a> {
                 cb(turns, self.max_turns);
             }
 
-            let is_final_turn = turns == self.max_turns;
-            if is_final_turn && turns > 1 && !pushed_final_turn_prompt {
-                pushed_final_turn_prompt = true;
-                let final_prompt = AiMessage {
-                    role: AiRole::User,
-                    content: Some(
-                        "TURN BUDGET EXHAUSTED: You have reached the maximum allowed investigation turns. Do NOT call any tools. Synthesize your final JSON verdict now based on the evidence gathered so far."
-                            .to_string(),
-                    ),
-                    thought: None,
-                    thought_signature: None,
-                    tool_calls: None,
-                    tool_call_id: None,
-                };
-                history.push(final_prompt.clone());
-                self.push_log(&mut log_history, final_prompt);
+            if final_turn.is_none() && turns == self.max_turns {
+                final_turn = Some(FinalTurn::TurnBudget);
+                self.announce_final_turn(FinalTurn::TurnBudget, &mut history, &mut log_history);
             }
+            let is_final_turn = final_turn.is_some();
 
             let tools = if is_final_turn { None } else { session.tools() };
 
@@ -1258,13 +1298,13 @@ mod tests {
         );
     }
 
-    /// Answers from a script and records the messages of every request.
-    struct MessageRecordingProvider {
+    /// Answers from a script and keeps every request it was sent.
+    struct RequestRecordingProvider {
         responses: Mutex<VecDeque<AiResponse>>,
-        requests: Mutex<Vec<Vec<AiMessage>>>,
+        requests: Mutex<Vec<AiRequest>>,
     }
 
-    impl MessageRecordingProvider {
+    impl RequestRecordingProvider {
         fn new(responses: Vec<AiResponse>) -> Self {
             Self {
                 responses: Mutex::new(responses.into()),
@@ -1272,15 +1312,15 @@ mod tests {
             }
         }
 
-        fn requests(&self) -> Vec<Vec<AiMessage>> {
+        fn requests(&self) -> Vec<AiRequest> {
             self.requests.lock().unwrap().clone()
         }
     }
 
     #[async_trait]
-    impl AiProvider for MessageRecordingProvider {
+    impl AiProvider for RequestRecordingProvider {
         async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
-            self.requests.lock().unwrap().push(request.messages);
+            self.requests.lock().unwrap().push(request);
             self.responses
                 .lock()
                 .unwrap()
@@ -1290,7 +1330,7 @@ mod tests {
 
         fn get_capabilities(&self) -> ProviderCapabilities {
             ProviderCapabilities {
-                model_name: "message-recording".to_string(),
+                model_name: "request-recording".to_string(),
                 context_window_size: 4096,
             }
         }
@@ -1372,7 +1412,7 @@ mod tests {
     /// model.
     #[tokio::test]
     async fn a_final_turn_retry_sends_no_unanswered_tool_calls() {
-        let provider = MessageRecordingProvider::new(vec![
+        let provider = RequestRecordingProvider::new(vec![
             tool_call_response("call_1"),
             tool_call_response("call_2"),
             text_response("verdict"),
@@ -1387,13 +1427,14 @@ mod tests {
 
         let requests = provider.requests();
         assert_eq!(requests.len(), 3);
-        for (i, messages) in requests.iter().enumerate() {
+        for (i, request) in requests.iter().enumerate() {
             assert!(
-                unanswered_tool_calls(messages).is_empty(),
+                unanswered_tool_calls(&request.messages).is_empty(),
                 "request {i} carries a tool call with no result"
             );
         }
         let retried = requests[2]
+            .messages
             .iter()
             .rfind(|m| m.role == AiRole::Assistant)
             .unwrap();
@@ -1530,5 +1571,70 @@ mod tests {
             streamed.iter().filter(|m| m.role == AiRole::User).count() >= 3,
             "the prompt, the budget prompt and the validation feedback"
         );
+    }
+
+    fn budget_prompts(messages: &[AiMessage]) -> usize {
+        messages
+            .iter()
+            .filter(|m| m.content.as_deref() == Some(TURN_BUDGET_PROMPT))
+            .count()
+    }
+
+    /// A rejected answer on the final turn gives the turn back, which used to
+    /// re-enter the final-turn block and push the budget prompt once more for
+    /// every rejection.
+    #[tokio::test]
+    async fn a_validation_retry_on_the_final_turn_pushes_the_budget_prompt_once() {
+        let provider = RequestRecordingProvider::new(vec![
+            tool_call_response("call_1"),
+            text_response("first try"),
+            text_response("second try"),
+            text_response("third try"),
+        ]);
+        let runner = SessionRunner::new(&provider).with_max_turns(2);
+
+        let res = runner
+            .run(&mut RejectingToolSession { rejections: 2 })
+            .await
+            .unwrap();
+        assert_eq!(res.output, "third try");
+        assert_eq!(budget_prompts(&res.history), 1);
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].tools.is_some(), "turn 1 may still call tools");
+        for (i, req) in requests.iter().enumerate().skip(1) {
+            assert!(req.tools.is_none(), "final-turn request {i} offered tools");
+            assert_eq!(
+                budget_prompts(&req.messages),
+                1,
+                "final-turn request {i} must carry the budget prompt exactly once"
+            );
+        }
+    }
+
+    /// A single-turn stage is asked its one question without tools, and is
+    /// never told that a budget it never had has run out.
+    #[tokio::test]
+    async fn a_single_turn_session_gets_no_tools_and_no_budget_prompt() {
+        let provider = RequestRecordingProvider::new(vec![
+            text_response("rejected"),
+            text_response("verdict"),
+        ]);
+        let runner = SessionRunner::new(&provider).with_max_turns(1);
+
+        let res = runner
+            .run(&mut RejectingToolSession { rejections: 1 })
+            .await
+            .unwrap();
+        assert_eq!(res.output, "verdict");
+        assert_eq!(budget_prompts(&res.history), 0);
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        for req in &requests {
+            assert!(req.tools.is_none());
+            assert_eq!(budget_prompts(&req.messages), 0);
+        }
     }
 }
