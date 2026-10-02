@@ -66,10 +66,110 @@ pub struct Workflow<S: Send + Sync> {
     pub steps: Vec<WorkflowStep<S>>,
 }
 
+/// One stage of a workflow as [`Workflow::listed_stages`] lists it.
+#[cfg(test)]
+struct ListedStage {
+    name: &'static str,
+    interruptible: bool,
+    required: bool,
+    /// The policy of the parallel group it runs in, or `None` when it runs
+    /// on its own.
+    group: Option<ParallelPolicy>,
+}
+
 impl<S: Send + Sync + 'static> Workflow<S> {
     /// Creates a builder for a workflow with the specified name.
     pub fn builder(name: &'static str) -> WorkflowBuilder<S> {
         WorkflowBuilder::new(name)
+    }
+
+    /// Every stage the workflow can run for `state`, with whether the
+    /// review's deadline may stop it, in the order the steps list them.
+    ///
+    /// The fan-outs are resolved against `state`, so a state that selects
+    /// every stage lists every stage. Both arms of a branch are listed,
+    /// because either may run.
+    #[cfg(test)]
+    pub(crate) fn interruptible_stages(&self, state: &S) -> Vec<(&'static str, bool)> {
+        self.listed_stages(state)
+            .into_iter()
+            .map(|listed| (listed.name, listed.interruptible))
+            .collect()
+    }
+
+    /// The stages the review's deadline may stop although stopping them
+    /// would fail their group, and with it the review, instead of shortening
+    /// it: a required stage, or one of a `FailFast` group.
+    ///
+    /// Asked of every workflow, so a stage that opts in to being stopped
+    /// cannot sit where a stop costs the whole review.
+    #[cfg(test)]
+    pub(crate) fn stages_a_stop_would_fail(&self, state: &S) -> Vec<&'static str> {
+        self.listed_stages(state)
+            .into_iter()
+            .filter(|listed| {
+                listed.interruptible
+                    && (listed.required || listed.group == Some(ParallelPolicy::FailFast))
+            })
+            .map(|listed| listed.name)
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn listed_stages(&self, state: &S) -> Vec<ListedStage> {
+        let entry = |stage: &dyn ExecutableStage<S>, group: Option<ParallelPolicy>| ListedStage {
+            name: stage.name(),
+            interruptible: stage.interruptible(),
+            required: stage.is_required(),
+            group,
+        };
+        let mut stages = Vec::new();
+        for step in &self.steps {
+            match step {
+                WorkflowStep::Stage(stage) => stages.push(entry(stage.as_ref(), None)),
+                WorkflowStep::Parallel {
+                    stages: group,
+                    policy,
+                } => {
+                    stages.extend(
+                        group
+                            .iter()
+                            .map(|stage| entry(stage.as_ref(), Some(*policy))),
+                    );
+                }
+                WorkflowStep::DynamicParallel {
+                    planner,
+                    resolver,
+                    policy,
+                } => {
+                    stages.push(entry(planner.as_ref(), None));
+                    stages.extend(
+                        resolver(state)
+                            .iter()
+                            .map(|stage| entry(stage.as_ref(), Some(*policy))),
+                    );
+                }
+                WorkflowStep::ResolvedParallel { resolver, policy } => {
+                    stages.extend(
+                        resolver(state)
+                            .iter()
+                            .map(|stage| entry(stage.as_ref(), Some(*policy))),
+                    );
+                }
+                WorkflowStep::Branch {
+                    then_flow,
+                    else_flow,
+                    ..
+                } => {
+                    stages.extend(then_flow.listed_stages(state));
+                    if let Some(flow) = else_flow {
+                        stages.extend(flow.listed_stages(state));
+                    }
+                }
+                WorkflowStep::EarlyExitIf { .. } => {}
+            }
+        }
+        stages
     }
 }
 

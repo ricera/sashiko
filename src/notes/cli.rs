@@ -521,6 +521,7 @@ async fn llm_env<'a>(
         tools: Arc::new(tools),
         base_dir: prompts_dir,
         context_tag: None,
+        wind_down: None,
     })
 }
 

@@ -64,6 +64,19 @@ pub struct StagePolicy {
     pub recitation_policy: RecitationPolicy,
     /// Optional per-stage reasoning effort override.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Whether the review's deadline may stop this stage. Off unless the
+    /// stage opts in, through [`StagePolicy::analysis`].
+    ///
+    /// When a review runs out of time, a stage that gathers concerns is safe
+    /// to stop. Stopping one analysis stage keeps what its siblings found,
+    /// because the analysis stages run as a `BestEffort` fan-out, and
+    /// stopping planning loses nothing, because no concerns exist yet. Every
+    /// other stage runs on after the deadline: the consolidation stages turn
+    /// the gathered concerns into findings, and stopping a required or
+    /// `FailFast` stage would fail the review instead of shortening it. A
+    /// stage a workflow adds later is therefore left running until it opts
+    /// in.
+    pub interruptible: bool,
 }
 
 impl Default for StagePolicy {
@@ -81,6 +94,19 @@ impl Default for StagePolicy {
                     .to_string(),
             ),
             reasoning_effort: None,
+            interruptible: false,
+        }
+    }
+}
+
+impl StagePolicy {
+    /// The defaults for a stage that gathers concerns, or plans the stages
+    /// that do: the review's deadline may stop it (see
+    /// [`StagePolicy::interruptible`]).
+    pub fn analysis() -> Self {
+        Self {
+            interruptible: true,
+            ..Self::default()
         }
     }
 }

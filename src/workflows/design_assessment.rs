@@ -955,6 +955,7 @@ where
         tools: toolbox,
         base_dir: Path::new("."),
         context_tag: Some(context_tag),
+        wind_down: None,
     };
     let mut state = SingleStageState { vars, output: None };
     let wf_outcome = WorkflowEngine::execute(&workflow, &env, &mut state, event_cb).await?;
@@ -1132,6 +1133,7 @@ pub async fn run_design_assessment_pipeline(
                 tokens_in: 0,
                 tokens_out: 0,
                 tokens_cached: 0,
+                cut_short: false,
             });
         }
         Stage4VerificationOutput {

@@ -1373,6 +1373,7 @@ mod tests {
             tools: tools.clone(),
             base_dir: &prompts_dir,
             context_tag: None,
+            wind_down: None,
         };
         for stage in &v2_stages[..2] {
             let _ = stage
@@ -1410,6 +1411,7 @@ mod tests {
             tools,
             base_dir: &prompts_dir,
             context_tag: None,
+            wind_down: None,
         };
         let _ = v2_stages[2]
             .execute_isolated(&pf_env, &v2_state, None)

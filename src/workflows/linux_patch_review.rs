@@ -2510,7 +2510,7 @@ You MUST respond with ONLY a JSON object, no other text. Use the names exactly a
             max_turns: 1,
             temperature,
             reasoning_effort: effort.map(crate::ai::EffortMode::lightweight_stage_effort),
-            ..Default::default()
+            ..StagePolicy::analysis()
         })
         .skip_if(|s| s.cheap_mode || s.manual_stages.is_some())
         .reduce(move |state, out: PlanningOutput| {
@@ -2907,7 +2907,7 @@ fn analysis_stage(
                 max_turns,
                 temperature,
                 reasoning_effort,
-                ..Default::default()
+                ..StagePolicy::analysis()
             })
             .reduce(
                 move |state: &mut LinuxPatchReviewState, out: StageConcernsOutput| {
@@ -3032,7 +3032,7 @@ pub fn build_combined_analysis_stage(
                 max_turns,
                 temperature,
                 reasoning_effort,
-                ..Default::default()
+                ..StagePolicy::analysis()
             })
             .reduce(
                 move |state: &mut LinuxPatchReviewState, out: StageConcernsOutput| {
@@ -4459,6 +4459,70 @@ pub fn build_linux_patch_review_workflow_with_effort(
 mod tests {
     use super::*;
 
+    /// Which stages the review's deadline may stop decides what a salvage
+    /// keeps. Only the stages that gather concerns, and the planning that
+    /// picks them, opt in; everything else runs on past the deadline,
+    /// including any stage added later, until it opts in too.
+    #[test]
+    fn test_only_the_stages_that_gather_concerns_can_be_interrupted() {
+        // The default state resolves every analysis stage.
+        let state = LinuxPatchReviewState::default();
+        let workflow = build_linux_patch_review_workflow();
+        let stages = workflow.interruptible_stages(&state);
+
+        let mut interruptible: Vec<&str> = stages
+            .iter()
+            .filter(|(_, interruptible)| *interruptible)
+            .map(|(name, _)| *name)
+            .collect();
+        interruptible.sort_unstable();
+        let mut expected: Vec<&str> = ANALYSIS_STAGES.iter().map(|def| def.name).collect();
+        expected.push("planning");
+        expected.sort_unstable();
+        assert_eq!(interruptible, expected);
+        assert_eq!(
+            workflow.stages_a_stop_would_fail(&state),
+            Vec::<&str>::new()
+        );
+
+        // A cheap review runs the analysis as one combined stage instead.
+        let cheap = LinuxPatchReviewState {
+            cheap_mode: true,
+            ..Default::default()
+        };
+        assert!(
+            workflow
+                .interruptible_stages(&cheap)
+                .contains(&(COMBINED_ANALYSIS_STAGE_NAME, true)),
+            "{:?}",
+            workflow.interruptible_stages(&cheap)
+        );
+        assert_eq!(
+            workflow.stages_a_stop_would_fail(&cheap),
+            Vec::<&str>::new()
+        );
+
+        let names: Vec<&str> = stages.iter().map(|(name, _)| *name).collect();
+        // The post-verification entry is a placeholder for the fan-out below.
+        for def in CONSOLIDATION_STAGES
+            .iter()
+            .filter(|def| def.name != POST_VERIFICATION.name)
+        {
+            assert!(names.contains(&def.name), "{} is listed", def.name);
+        }
+        // The post-verification fan-out is resolved from hard cases, which the
+        // default state has none of, so the walk above never lists it. Each of
+        // its stages is checked as built instead: the deadline must not stop
+        // any of them, since they turn hard cases into findings.
+        for name in POST_VERIFICATION_STAGE_NAMES {
+            let stage = post_verification_stage(name, Vec::new(), 1, 0.0);
+            assert!(
+                !crate::workflow::stage::ExecutableStage::interruptible(&stage),
+                "{name} must run past the deadline"
+            );
+        }
+    }
+
     #[test]
     fn test_expand_keeps_per_item_concerns_when_a_cluster_is_split() {
         let clusters = vec![json!({
@@ -5538,6 +5602,7 @@ mod tests {
             tools,
             base_dir: prompts_dir,
             context_tag: None,
+            wind_down: None,
         };
 
         let wf = build_linux_patch_review_workflow_with_options(1, 1.0);
@@ -7086,6 +7151,7 @@ mod tests {
             tools: std::sync::Arc::new(crate::toolbox::ToolBox::new(temp.path().to_path_buf())),
             base_dir: std::path::Path::new("projects/linux/prompts"),
             context_tag: None,
+            wind_down: None,
         };
         let wf = crate::workflow::Workflow::builder("test_cheap")
             .dynamic_parallel(

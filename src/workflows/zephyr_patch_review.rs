@@ -1422,6 +1422,7 @@ mod tests {
             tools,
             base_dir: std::path::Path::new("projects/zephyr/prompts"),
             context_tag: None,
+            wind_down: None,
         };
 
         let wf = build_zephyr_patch_review_workflow_with_options(1, 0.0);
@@ -1563,6 +1564,7 @@ mod tests {
                 tools: std::sync::Arc::new(crate::toolbox::ToolBox::new(dir.path().to_path_buf())),
                 base_dir: std::path::Path::new("projects/zephyr/prompts"),
                 context_tag: None,
+                wind_down: None,
             };
             let workflow = build_zephyr_patch_review_workflow_with_options(1, 0.0);
             let mut state = ZephyrPatchReviewState {
@@ -1679,6 +1681,7 @@ mod tests {
             tools,
             base_dir: std::path::Path::new("projects/zephyr/prompts"),
             context_tag: None,
+            wind_down: None,
         };
         let wf = build_zephyr_patch_review_workflow_with_options(1, 0.0);
         let mut state = ZephyrPatchReviewState {

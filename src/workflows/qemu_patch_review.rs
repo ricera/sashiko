@@ -1479,6 +1479,7 @@ diff --git a/hw/net/virtio-net.c b/hw/net/virtio-net.c
             tools,
             base_dir: prompts_dir,
             context_tag: None,
+            wind_down: None,
         };
 
         let wf = build_qemu_patch_review_workflow_with_options(1, 1.0);
@@ -1562,6 +1563,7 @@ diff --git a/hw/net/virtio-net.c b/hw/net/virtio-net.c
             tools,
             base_dir: &prompts_dir,
             context_tag: None,
+            wind_down: None,
         };
 
         let mut state = QemuPatchReviewState {

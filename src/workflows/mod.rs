@@ -377,6 +377,53 @@ pub fn refine_planned_stages_with_post_verification(
 mod tests {
     use super::*;
 
+    /// In no workflow may the review's deadline stop a stage whose stop
+    /// would fail the review instead of shortening it: a required stage or
+    /// one of a FailFast group. Checked for every project, because a stage
+    /// builder one project opts in may be shared with another.
+    #[test]
+    fn test_no_workflow_lets_the_deadline_fail_a_review() {
+        use crate::workflows::linux_patch_review::LinuxPatchReviewState;
+
+        let state = LinuxPatchReviewState::default();
+        let cheap = LinuxPatchReviewState {
+            cheap_mode: true,
+            ..Default::default()
+        };
+        let workflows = [
+            (
+                "linux",
+                linux_patch_review::build_linux_patch_review_workflow(),
+            ),
+            (
+                "sashiko",
+                sashiko_patch_review::build_sashiko_patch_review_workflow(),
+            ),
+            ("gcc", gcc_patch_review::build_gcc_patch_review_workflow()),
+            (
+                "qemu",
+                qemu_patch_review::build_qemu_patch_review_workflow(),
+            ),
+            (
+                "zephyr",
+                zephyr_patch_review::build_zephyr_patch_review_workflow(),
+            ),
+            (
+                "e2fsprogs",
+                e2fsprogs_patch_review::build_e2fsprogs_patch_review_workflow(),
+            ),
+        ];
+        for (project, workflow) in &workflows {
+            for state in [&state, &cheap] {
+                assert_eq!(
+                    workflow.stages_a_stop_would_fail(state),
+                    Vec::<&str>::new(),
+                    "{project}"
+                );
+            }
+        }
+    }
+
     /// Display order comes from the tables, in the order the pipeline runs
     /// them, for each project separately.
     #[test]

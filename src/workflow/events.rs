@@ -75,6 +75,10 @@ pub enum WorkflowEvent {
         tokens_in: u32,
         tokens_out: u32,
         tokens_cached: u32,
+        /// The review ran out of time while the stage gathered evidence, so
+        /// its output came from a forced final turn and covers less than a
+        /// full run.
+        cut_short: bool,
     },
     /// A stage was skipped because its `skip_if` predicate returned true.
     StageSkipped { stage_name: &'static str },

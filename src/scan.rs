@@ -2436,6 +2436,7 @@ async fn scan_single_chunk(
         tools: shared_tools,
         base_dir: prompts_dir,
         context_tag: Some(format!("[scan:{chunk_id}] ")),
+        wind_down: None,
     };
 
     let chunk_id_for_cb = chunk_id.clone();
