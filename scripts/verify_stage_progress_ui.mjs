@@ -407,13 +407,16 @@ function storedLogChecks(fns) {
     let plain = '';
     try { plain = String(fns.renderInteractionLogEntries([{ role: 'user', content: 'x' }])); } catch (e) { plain = `THREW ${e}`; }
     expect('stored log: a worker log has no stage marks', !plain.includes('log-stage') && plain.includes('x'));
+    let oneStage = '';
+    try { oneStage = String(fns.renderInteractionLogEntries(log.slice(1, 3), '', false)); } catch (e) { oneStage = `THREW ${e}`; }
+    expect('stored log: a one-stage slice is not marked', !oneStage.includes('log-stage') && oneStage.includes('done'));
     return failed;
 }
 console.log('stored log stages');
 const storedFailures = storedLogChecks(ctx);
 check('every stored log check passes', storedFailures.length === 0, storedFailures.join(', '));
 const noStageMark = load({ ...sources, renderInteractionLogEntries:
-    sources.renderInteractionLogEntries.replace("if (entry.stage != null && entry.stage !== '')", 'if (false)') });
+    sources.renderInteractionLogEntries.replace("if (markStages && entry.stage != null && entry.stage !== '')", 'if (false)') });
 check('a log that drops its stage marks is caught', storedLogChecks(noStageMark).length > 0);
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL CHECKS PASSED');

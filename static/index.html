@@ -3571,7 +3571,9 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
             `;
         }
 
-        function renderInteractionLogEntries(logs, prefix = '') {
+        // `markStages` is false where every entry shown is of one stage, as
+        // under a stage's row of the Review Map, which names it already.
+        function renderInteractionLogEntries(logs, prefix = '', markStages = true) {
             if (!logs || !logs.length) return '<div style="padding:20px; text-align:center; color:var(--text-dim);">No logs recorded.</div>';
             let jsonCounter = 0;
             return logs.map(entry => {
@@ -3579,14 +3581,17 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
                 const parts = Array.isArray(entry.parts) ? entry.parts : [];
                 const rowClass = 'log-entry ' + (role === 'user' ? 'role-user' : (role === 'model' || role === 'assistant') ? 'role-model' : (role === 'tool' || role === 'function') ? 'role-tool' : 'role-system');
                 let label = (role === 'model' || role === 'assistant') ? 'LLM' : (role === 'tool' || role === 'function') ? 'TOOL' : role.toUpperCase();
-                // A live entry names its stage, and so does each entry of the
-                // streamed conversation a review that did not finish keeps as
-                // its log. Stages run concurrently, so the stream interleaves
-                // conversations a worker's finished log keeps apart, and
-                // without this a reader cannot tell which a message belongs
-                // to. A worker's finished log carries no stage and is drawn as
-                // before. Both the label and the name are worker data: escaped.
-                if (entry.stage != null && entry.stage !== '') {
+                // Every entry names its stage: a live one, and each entry of a
+                // stored log, whether the worker returned it or the daemon kept
+                // the conversation a review that did not finish streamed. Both
+                // store one shape. Stages run concurrently, so a stream
+                // interleaves their conversations, and without this a reader
+                // cannot tell which a message belongs to. Logs stored by older
+                // builds hold worker entries with no stage, which are drawn
+                // unmarked, and promoted entries with the stream's seq, which
+                // is ignored. Both the label and the name are worker data:
+                // escaped.
+                if (markStages && entry.stage != null && entry.stage !== '') {
                     const stageName = String(entry.stage);
                     const stageText = entry.stage_label ? String(entry.stage_label) : stageName;
                     label += `<div class="log-stage" title="${escapeHtml(stageName)}"`
@@ -3887,7 +3892,7 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
                 } else if (entries.length > shown) {
                     if (shown === 0) log.innerHTML = '';
                     const fresh = entries.slice(shown);
-                    log.insertAdjacentHTML('beforeend', renderInteractionLogEntries(fresh, `rm-live-${i}-${fresh[0].seq}-`));
+                    log.insertAdjacentHTML('beforeend', renderInteractionLogEntries(fresh, `rm-live-${i}-${fresh[0].seq}-`, false));
                 }
                 liveMap.paintedLog.set(r.stage, entries.length);
             });
@@ -4209,7 +4214,7 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
                     const end = typeof stage.log_end === 'number' ? stage.log_end : 0;
                     const slice = currentReviewMapState.logs.slice(start, end);
                     body.innerHTML = slice.length > 0
-                        ? renderInteractionLogEntries(slice, `rm-stage-${stageIdx}-`)
+                        ? renderInteractionLogEntries(slice, `rm-stage-${stageIdx}-`, false)
                         : '<div class="status-placeholder" style="padding:8px;">No transcript entries recorded for this stage.</div>';
                     body.dataset.rendered = '1';
                 }

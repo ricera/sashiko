@@ -901,6 +901,7 @@ fn salvage_explore(
     let text = messages
         .iter()
         .rev()
+        .map(|entry| &entry.message)
         .filter(|m| m.role == AiRole::Assistant)
         .find_map(|m| m.content.as_deref().filter(|c| !c.trim().is_empty()))?;
     let mut output: ExploreOutput = parse_json_from_text(text).ok()?;
@@ -1338,13 +1339,18 @@ mod tests {
             })
         };
         let answer = serde_json::json!({"facts": [fact("F1", "p"), fact("F2", "")]});
-        let message = |role: AiRole, content: &str| AiMessage {
-            role,
-            content: Some(content.to_string()),
-            thought: None,
-            thought_signature: None,
-            tool_calls: None,
-            tool_call_id: None,
+        let message = |role: AiRole, content: &str| {
+            crate::api::ReviewLogEntry::new(
+                Some("explore-2"),
+                AiMessage {
+                    role,
+                    content: Some(content.to_string()),
+                    thought: None,
+                    thought_signature: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+            )
         };
         let outcome = WorkflowOutcome {
             history: vec![
