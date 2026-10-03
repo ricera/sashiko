@@ -667,17 +667,16 @@ fn translate_response(response: ResponsesResponse) -> Result<AiResponse> {
                         .and_then(Value::as_str)
                         .ok_or_else(|| anyhow!("Responses function_call is missing {name}"))
                 };
+                // Arguments cut off by the output limit are kept as written.
                 let arguments = item
                     .get("arguments")
                     .and_then(Value::as_str)
-                    .map(|arguments| serde_json::from_str(arguments).unwrap_or(Value::Null))
-                    .unwrap_or(Value::Null);
-                tool_calls.push(ToolCall {
-                    id: field("call_id")?.to_string(),
-                    function_name: field("name")?.to_string(),
+                    .unwrap_or_default();
+                tool_calls.push(ToolCall::from_argument_text(
+                    field("call_id")?.to_string(),
+                    field("name")?.to_string(),
                     arguments,
-                    thought_signature: None,
-                });
+                ));
             }
             _ => {}
         }
@@ -794,6 +793,7 @@ mod tests {
             function_name: "read_file".into(),
             arguments: json!({"path": "a.c"}),
             thought_signature: None,
+            unparsed_arguments: None,
         }]);
         let mut tool = message(AiRole::Tool, Some("int x;"));
         tool.tool_call_id = Some("call_1".into());

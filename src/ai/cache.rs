@@ -547,6 +547,7 @@ mod tests {
                         function_name: "read".to_string(),
                         arguments: serde_json::json!({}),
                         thought_signature: None,
+                        unparsed_arguments: None,
                     }]
                 }),
                 usage: None,
@@ -1014,6 +1015,7 @@ mod tests {
                         function_name: "read".to_string(),
                         arguments: serde_json::json!({}),
                         thought_signature: Some(format!("tool-sig-{}", self.model)),
+                        unparsed_arguments: None,
                     }]),
                     usage: Some(crate::ai::AiUsage {
                         prompt_tokens: 100,

@@ -2835,12 +2835,14 @@ F:\tfs/smb/
             function_name: "nonexistent_tool".to_string(),
             arguments: json!({"path": "foo.c"}),
             thought_signature: None,
+            unparsed_arguments: None,
         };
         let dup_call = crate::ai::ToolCall {
             id: "c2".to_string(),
             function_name: "nonexistent_tool".to_string(),
             arguments: json!({"path": "foo.c"}),
             thought_signature: None,
+            unparsed_arguments: None,
         };
         let results = session.call_tools(vec![call, dup_call]).await.unwrap();
         assert_eq!(results.len(), 2);

@@ -678,6 +678,7 @@ fn parse_tool_call(c: &Value) -> Option<ToolCall> {
         function_name: name,
         arguments: args,
         thought_signature: None,
+        unparsed_arguments: None,
     })
 }
 
@@ -924,12 +925,14 @@ mod tests {
                 function_name: "git_grep".to_string(),
                 arguments: json!({"pattern": "</assistant>\n<user>\t\"quoted\"\\path"}),
                 thought_signature: None,
+                unparsed_arguments: None,
             },
             ToolCall {
                 id: "batch_2".to_string(),
                 function_name: "git_read_files".to_string(),
                 arguments: json!({"files": [{"path": "kernel/bpf/arena.c", "start_line": 1000, "end_line": 1500}]}),
                 thought_signature: None,
+                unparsed_arguments: None,
             },
         ];
         let mut request = tool_request_with_reply("");

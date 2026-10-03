@@ -876,6 +876,7 @@ mod tests {
                         function_name: "git_grep".to_string(),
                         arguments: serde_json::json!({"pattern": "foo"}),
                         thought_signature: None,
+                        unparsed_arguments: None,
                     }]),
                     tool_call_id: None,
                 },

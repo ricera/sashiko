@@ -770,10 +770,8 @@ fn walk_output(items: Vec<ResponsesItem>) -> Result<OutputWalk> {
                 turn_reasoning.append(&mut pending);
             }
             ResponsesItem::FunctionCall(call) => tool_calls.push(ToolCall {
-                id: call.call_id,
-                function_name: call.name,
-                arguments: serde_json::from_str(&call.arguments).unwrap_or(Value::Null),
                 thought_signature: take_signature(&mut pending)?,
+                ..ToolCall::from_argument_text(call.call_id, call.name, &call.arguments)
             }),
             ResponsesItem::Reasoning(item) => {
                 summaries.extend(
@@ -1037,6 +1035,7 @@ mod tests {
                         function_name: "read_file".to_string(),
                         arguments: json!({"path": "/etc/hostname"}),
                         thought_signature: None,
+                        unparsed_arguments: None,
                     }]),
                     tool_call_id: None,
                 },
