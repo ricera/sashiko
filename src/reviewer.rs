@@ -5847,22 +5847,11 @@ async fn run_review_tool_with_cmd_and_overrides(
                                             match resp_payload {
                                                 Ok(p) => {
                                                     let used = token_meter_clone.returned(p.usage.as_ref());
-                                                    if p.usage.is_some() {
-                                                        let current_total = used.budgeted();
-                                                        let current_output = used.output;
-                                                        let token_budget = settings_clone.review.max_total_tokens;
-                                                        if token_budget > 0 && current_total > token_budget {
-                                                            let err_msg = format!("Token budget exceeded: {} uncached input + output tokens used > {} limit", current_total, token_budget);
-                                                            let _ = abort_tx_clone.send(ReviewError::BudgetExceeded(err_msg).into()).await;
-                                                            return;
-                                                        }
-
-                                                        let output_budget = settings_clone.review.max_total_output_tokens;
-                                                        if output_budget > 0 && current_output > output_budget {
-                                                            let err_msg = format!("Output token budget exceeded: {} output tokens used > {} limit", current_output, output_budget);
-                                                            let _ = abort_tx_clone.send(ReviewError::BudgetExceeded(err_msg).into()).await;
-                                                            return;
-                                                        }
+                                                    if p.usage.is_some()
+                                                        && let Some(err_msg) = budget_overrun(&used, &settings_clone.review)
+                                                    {
+                                                        let _ = abort_tx_clone.send(ReviewError::BudgetExceeded(err_msg).into()).await;
+                                                        return;
                                                     }
 
                                                     record_tool_calls(
@@ -6465,6 +6454,30 @@ async fn write_wind_down(stdin: &tokio::sync::Mutex<tokio::process::ChildStdin>)
     let line = IpcEnvelope::line(IpcMessageType::WindDown, 0, &Value::Null)?;
     write_ipc_line(stdin, &line).await?;
     Ok(())
+}
+
+/// Why the tokens an attempt has used so far stop it, or `None` while they
+/// are within both of `review`'s limits. A limit of 0 is disabled.
+fn budget_overrun(
+    used: &AttemptTokens,
+    review: &crate::settings::ReviewSettings,
+) -> Option<String> {
+    let total = used.budgeted();
+    let limit = review.max_total_tokens;
+    if limit > 0 && total > limit {
+        return Some(format!(
+            "Token budget exceeded: {} uncached input + output tokens used > {} limit",
+            total, limit
+        ));
+    }
+    let limit = review.max_total_output_tokens;
+    if limit > 0 && used.output > limit {
+        return Some(format!(
+            "Output token budget exceeded: {} output tokens used > {} limit",
+            used.output, limit
+        ));
+    }
+    None
 }
 
 /// Writes one reply to a worker's stdin.
@@ -15306,6 +15319,103 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             Some("Failed")
         );
         Ok(())
+    }
+
+    /// A provider that holds the runtime's only thread for `hold` before
+    /// answering, as [`MockProviderWithUsage`] would. A `#[tokio::test]`
+    /// runtime has one thread, so while a call is held the I/O loop cannot
+    /// run, and what the worker writes meanwhile is waiting for it, together
+    /// with any stop queued by an earlier call, when it next runs.
+    struct ThreadHoldingProvider {
+        hold: std::time::Duration,
+        usage: MockProviderWithUsage,
+    }
+
+    #[async_trait]
+    impl AiProvider for ThreadHoldingProvider {
+        async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+            std::thread::sleep(self.hold);
+            self.usage.generate_content(request).await
+        }
+        fn get_capabilities(&self) -> ProviderCapabilities {
+            self.usage.get_capabilities()
+        }
+    }
+
+    /// A worker that writes its error output and exits as soon as it reads
+    /// a reply, after one of its calls went over the token budget, is still
+    /// stopped by the budget, and not retried. The worker sends two calls at
+    /// once: the first goes over the budget and queues the stop, and the
+    /// second holds the runtime, then is answered, and the worker writes its
+    /// output and exits, so the loop finds the stop, the error output and
+    /// the end of stream all waiting. The loop's `select!` takes a queued
+    /// stop first, and a stop queued after its last read is taken when the
+    /// stream ends; the race is run several times all the same, as it was
+    /// lost about half the time while the pick was random.
+    #[tokio::test]
+    async fn test_a_worker_that_exits_on_its_budget_reply_is_not_retried() -> Result<()> {
+        const ROUNDS: usize = 8;
+        let request = json!({"type": "ai_request", "payload": {"messages": [{"role": "user", "content": "go on"}]}});
+        let failed = error_output("Fatal: Token budget exceeded", None);
+        let script = format!(
+            "#!/bin/sh\nread -r _payload\nprintf '%s\\n%s\\n' '{request}' '{request}'\n\
+             read -r _reply\necho '{failed}'\nexit 1\n"
+        );
+        for round in 0..ROUNDS {
+            let provider = Arc::new(ThreadHoldingProvider {
+                hold: std::time::Duration::from_millis(300),
+                usage: MockProviderWithUsage {
+                    prompt_tokens: 1000,
+                    completion_tokens: 100,
+                    cached_tokens: 200,
+                },
+            });
+            let run = review_patch_with_provider(&script, provider, |s| {
+                s.review.max_total_tokens = 500;
+                s.review.max_retries = 2;
+            })
+            .await?;
+            assert!(matches!(run.result, PatchResult::ReviewFailed));
+            let reviews = review_rows(&run.db, run.patch_id).await?;
+            assert_eq!(
+                reviews[0]["attempt"], 1,
+                "round {round}: a second budget was spent: {reviews:?}"
+            );
+            assert!(
+                reviews[0]["result"]
+                    .as_str()
+                    .is_some_and(|r| r.starts_with("Tool error: Token budget exceeded")),
+                "round {round}: the attempt ended as a budget stop: {}",
+                reviews[0]
+            );
+            assert_eq!(
+                patch_status(&run.db, run.patch_id).await?.as_deref(),
+                Some("Failed")
+            );
+        }
+        Ok(())
+    }
+
+    /// Each limit stops the attempt only once it is passed, and a limit of
+    /// 0 never does.
+    #[test]
+    fn test_budget_overrun_names_the_limit_passed() {
+        let mut review = Settings::new().expect("default settings").review;
+        let used = AttemptTokens {
+            uncached_input: 800,
+            output: 300,
+            ..AttemptTokens::default()
+        };
+        review.max_total_tokens = 1100;
+        review.max_total_output_tokens = 300;
+        assert_eq!(budget_overrun(&used, &review), None);
+        review.max_total_tokens = 1099;
+        assert!(budget_overrun(&used, &review).is_some_and(|m| m.starts_with("Token budget")));
+        review.max_total_tokens = 0;
+        review.max_total_output_tokens = 299;
+        assert!(budget_overrun(&used, &review).is_some_and(|m| m.starts_with("Output token")));
+        review.max_total_output_tokens = 0;
+        assert_eq!(budget_overrun(&used, &review), None);
     }
 
     /// A patch stopped by its token budget is not reviewed again when its
