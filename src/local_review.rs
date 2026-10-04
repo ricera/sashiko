@@ -3922,6 +3922,7 @@ mod tests {
             let cut = crate::ai::OutputTruncated {
                 answer_chars: 0,
                 tool_arg_chars: 0,
+                tool_calls: 0,
             };
             Ok((
                 Err(anyhow::Error::new(cut).context("stage Resources failed")),
