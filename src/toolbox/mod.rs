@@ -181,7 +181,7 @@ impl ToolBox {
     pub async fn call(&self, name: &str, args: Value) -> Result<Value> {
         let name_normalized = name.trim().to_lowercase();
         if !self.registry.contains(&name_normalized) {
-            anyhow::bail!("Tool not found in registry: {}", name_normalized);
+            anyhow::bail!(self.registry.unknown_tool_error(&name_normalized));
         }
         let args = utils::normalize_json_numbers(args);
 
