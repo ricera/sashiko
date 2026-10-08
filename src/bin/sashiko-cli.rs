@@ -18,8 +18,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::Client;
 use sashiko::activity::{Phase, StageTiming, format_duration};
 use sashiko::api::{
-    ActivityEntry, ActivityResponse, PatchsetActivityResponse, PatchsetsResponse, SubmitRequest,
-    SubmitResponse,
+    ActivityEntry, ActivityResponse, PatchToolCalls, PatchsetActivityResponse, PatchsetsResponse,
+    SubmitRequest, SubmitResponse, ToolCallCounts,
 };
 use sashiko::auth::LocalToken;
 use sashiko::finding_view::{self, FindingLine};
@@ -1615,6 +1615,33 @@ struct PatchActivity {
     /// them. This side does not know the daemon's project, so it does not
     /// re-sort.
     by_patch: std::collections::HashMap<i64, Vec<ActivityEntry>>,
+    /// Tool calls of each patch the entries name, for the attempt its review
+    /// is on, by patch. Empty from a daemon that does not count them.
+    tool_calls: std::collections::HashMap<i64, PatchToolCalls>,
+}
+
+impl PatchActivity {
+    /// The activity response grouped by patch.
+    fn from_response(data: PatchsetActivityResponse) -> Self {
+        let mut by_patch: std::collections::HashMap<i64, Vec<ActivityEntry>> =
+            std::collections::HashMap::new();
+        for entry in data.entries {
+            // Entries with no patch describe the patchset as a whole and
+            // belong in the activity summary, not under any one patch.
+            if let Some(patch_id) = entry.patch_id {
+                by_patch.entry(patch_id).or_default().push(entry);
+            }
+        }
+        PatchActivity {
+            live: data.live,
+            by_patch,
+            tool_calls: data
+                .tool_calls
+                .into_iter()
+                .map(|calls| (calls.patch_id, calls))
+                .collect(),
+        }
+    }
 }
 
 async fn fetch_patchset_activity(
@@ -1636,19 +1663,7 @@ async fn fetch_patch_activity(
     patchset_id: &str,
 ) -> Option<PatchActivity> {
     let data = fetch_patchset_activity(client, base_url, patchset_id).await?;
-    let mut by_patch: std::collections::HashMap<i64, Vec<ActivityEntry>> =
-        std::collections::HashMap::new();
-    for entry in data.entries {
-        // Entries with no patch describe the patchset as a whole and belong in
-        // the activity summary, not under any one patch.
-        if let Some(patch_id) = entry.patch_id {
-            by_patch.entry(patch_id).or_default().push(entry);
-        }
-    }
-    Some(PatchActivity {
-        live: data.live,
-        by_patch,
-    })
+    Some(PatchActivity::from_response(data))
 }
 
 /// How many turns, for a table column.
@@ -1786,6 +1801,11 @@ fn stage_breakdown_note(stages: &[StageTiming]) -> String {
 /// Printed whatever the patchset's status. The recorded breakdown only exists
 /// once a review has finished, and the most interesting moment to ask what the
 /// stages are doing is while they are still doing it.
+///
+/// `reviews` are the reviews the command shows, which pick the review whose
+/// recorded table is printed. `all_reviews` are every review of the patchset,
+/// so that the tool calls of that review's run are summed in full even when
+/// `--since` hides the run's first attempts.
 fn print_patch_timings(patches: &[Value], reviews: &[&Value], activity: Option<&PatchActivity>) {
     if patches.is_empty() {
         return;
@@ -1799,42 +1819,119 @@ fn print_patch_timings(patches: &[Value], reviews: &[&Value], activity: Option<&
         let p_id = patch["id"].as_i64().unwrap_or(0);
         let subject = patch["subject"].as_str().unwrap_or("");
         println!("  Patch {}: {}", idx, subject);
-
-        let live_entries = activity
-            .and_then(|a| a.by_patch.get(&p_id))
-            .filter(|e| !e.is_empty());
-        // Stored by the daemon in pipeline order, which this side cannot
-        // reconstruct from the names.
-        let recorded: Option<Vec<StageTiming>> = find_best_review_for_patch_refs(p_id, reviews)
-            .and_then(|r| r.get("stage_durations"))
-            .and_then(|d| serde_json::from_value(d.clone()).ok())
-            .filter(|d: &Vec<StageTiming>| !d.is_empty());
-
-        match (live_entries, recorded) {
-            // Live wins: it is the current truth, and the recorded breakdown for
-            // an earlier attempt would contradict it.
-            (Some(entries), _) => {
-                let live = activity.map(|a| a.live).unwrap_or(true);
-                println!(
-                    "    {:<20} {:>10}  {:>12}  STATE",
-                    "STAGE", "ELAPSED", "TURNS"
-                );
-                for entry in entries {
-                    println!("{}", stage_row(entry, live));
-                }
-            }
-            (None, Some(stages)) => {
-                println!("    {:<20} {:>10}  {:>12}", "STAGE", "ELAPSED", "TURNS");
-                for st in &stages {
-                    println!("{}", recorded_stage_row(st));
-                }
-                println!("    ({})", stage_breakdown_note(&stages));
-            }
-            // Said plainly rather than left blank, which is indistinguishable
-            // from the flag not working.
-            (None, None) => println!("    no stage timings recorded"),
+        for line in patch_timing_lines(p_id, reviews, activity) {
+            println!("{}", line);
         }
     }
+}
+
+/// What `print_patch_timings` prints under one patch's heading: its stage
+/// table, then the tool calls of the review that table describes.
+fn patch_timing_lines(
+    p_id: i64,
+    reviews: &[&Value],
+    activity: Option<&PatchActivity>,
+) -> Vec<String> {
+    let live_entries = activity
+        .and_then(|a| a.by_patch.get(&p_id))
+        .filter(|e| !e.is_empty());
+    let best = find_best_review_for_patch_refs(p_id, reviews);
+
+    // Live wins: it is the current truth, and the recorded breakdown for an
+    // earlier attempt would contradict it. For the same reason a live table
+    // takes its tool calls only from the activity response, which counts the
+    // attempt the review is on; a finished review's figure under it would
+    // describe other work.
+    let (mut lines, tool_calls) = match live_entries {
+        Some(entries) => (
+            live_stage_table(entries, activity.is_none_or(|a| a.live)),
+            activity
+                .and_then(|a| a.tool_calls.get(&p_id))
+                .map(|t| (t.counts.clone(), t.attempt)),
+        ),
+        None => (
+            recorded_stage_table(best),
+            best.and_then(recorded_tool_calls),
+        ),
+    };
+    // Nothing is printed when no counts are known (an older daemon), rather
+    // than a zero that would claim the review made no call.
+    if let Some((counts, attempt)) = tool_calls {
+        lines.push(format!("    {}", tool_calls_line(&counts, attempt)));
+    }
+    lines
+}
+
+/// A patch's stage table from its live (or last persisted) activity entries.
+fn live_stage_table(entries: &[ActivityEntry], live: bool) -> Vec<String> {
+    std::iter::once(format!(
+        "    {:<20} {:>10}  {:>12}  STATE",
+        "STAGE", "ELAPSED", "TURNS"
+    ))
+    .chain(entries.iter().map(|entry| stage_row(entry, live)))
+    .collect()
+}
+
+/// A patch's stage table from the review that stands for it.
+fn recorded_stage_table(review: Option<&Value>) -> Vec<String> {
+    // Stored by the daemon in pipeline order, which this side cannot
+    // reconstruct from the names.
+    let recorded: Option<Vec<StageTiming>> = review
+        .and_then(|r| r.get("stage_durations"))
+        .and_then(|d| serde_json::from_value(d.clone()).ok())
+        .filter(|d: &Vec<StageTiming>| !d.is_empty());
+    let Some(stages) = recorded else {
+        // Said plainly rather than left blank, which is indistinguishable
+        // from the flag not working.
+        return vec!["    no stage timings recorded".to_string()];
+    };
+    std::iter::once(format!(
+        "    {:<20} {:>10}  {:>12}",
+        "STAGE", "ELAPSED", "TURNS"
+    ))
+    .chain(stages.iter().map(recorded_stage_row))
+    .chain(std::iter::once(format!(
+        "    ({})",
+        stage_breakdown_note(&stages)
+    )))
+    .collect()
+}
+
+/// The tool calls of a review, and the attempt its row ended on, from the
+/// review the daemon served.
+///
+/// A retry reuses its review's row and clears the calls of the attempt it
+/// replaces, so the counts are of the attempt the row ended on, which the
+/// line names when it was a retry. `None` when the review carries no counts,
+/// from an older daemon or a daemon that could not count them. An attempt
+/// that does not fit a u32 cannot have been written by the retry loop, and
+/// reads as no attempt, as the daemon reads it.
+fn recorded_tool_calls(review: &Value) -> Option<(ToolCallCounts, Option<u32>)> {
+    let counts = serde_json::from_value(review.get("tool_calls")?.clone()).ok()?;
+    let attempt = review
+        .get("attempt")
+        .and_then(Value::as_u64)
+        .and_then(|a| u32::try_from(a).ok());
+    Some((counts, attempt))
+}
+
+/// The "Tool calls:" line under a patch's stage table, without its indent,
+/// such as "Tool calls: 120 on attempt 2 (30 to kernel, 0 to rdma-core)".
+///
+/// The attempt is named only for a retry, whose count restarted with it, so
+/// a reader can tell why the figure can be lower than the work the earlier
+/// attempts did.
+fn tool_calls_line(counts: &ToolCallCounts, attempt: Option<u32>) -> String {
+    let mut line = format!("Tool calls: {}", counts.total);
+    if let Some(attempt) = attempt.filter(|&a| a > 1) {
+        line.push_str(&format!(" on attempt {}", attempt));
+    }
+    let breakdown = counts.breakdown();
+    if !breakdown.is_empty() {
+        line.push(' ');
+        line.push_str(&breakdown);
+    }
+    line
 }
 
 /// One-line summary of everything a patchset is currently doing.
@@ -3478,6 +3575,128 @@ mod tests {
             rows.push(review(99, 8, "Reviewed", false));
             assert_eq!(id_of_best(&rows), expected, "{statuses:?}");
         }
+    }
+
+    /// A review row of patch 7 as the daemon serves it, with the attempt it
+    /// was for, its tool calls (`total` and the kernel reference's share),
+    /// and one recorded stage named `stage`.
+    fn attempt_row(id: i64, attempt: u64, status: &str, calls: (u64, u64), stage: &str) -> Value {
+        let mut row = review(id, 7, status, false);
+        row["attempt"] = json!(attempt);
+        row["tool_calls"] = json!({
+            "total": calls.0,
+            "by_reference": {
+                "references": [{ "name": "kernel", "calls": calls.1 }],
+                "unattached": 0,
+            },
+        });
+        row["stage_durations"] = json!([{ "stage": stage, "seconds": 60, "turns": 4 }]);
+        row
+    }
+
+    /// With no live entries, the tool calls printed under a patch's recorded
+    /// stage table are those of the review that table comes from, named by
+    /// attempt when it was a retry; a newer review that failed and does not
+    /// stand for the patch is not mixed in.
+    #[test]
+    fn test_tool_calls_line_follows_the_chosen_review() {
+        let lines = |shown: &[&Value]| patch_timing_lines(7, shown, None);
+
+        let retried = attempt_row(1, 3, "Reviewed", (120, 30), "only");
+        assert_eq!(
+            lines(&[&retried]).last().map(String::as_str),
+            Some("    Tool calls: 120 on attempt 3 (30 to kernel)")
+        );
+        let first = attempt_row(2, 1, "Reviewed", (50, 0), "earlier");
+        assert_eq!(
+            lines(&[&first]).last().map(String::as_str),
+            Some("    Tool calls: 50 (0 to kernel)")
+        );
+
+        let rows = [
+            attempt_row(10, 1, "Reviewed", (50, 0), "earlier"),
+            attempt_row(12, 2, "Failed", (9, 9), "newer"),
+        ];
+        let shown: Vec<&Value> = rows.iter().collect();
+        let printed = lines(&shown);
+        assert!(printed.iter().any(|l| l.contains("earlier")), "{printed:?}");
+        assert!(!printed.iter().any(|l| l.contains("newer")), "{printed:?}");
+        assert_eq!(
+            printed.last().map(String::as_str),
+            Some("    Tool calls: 50 (0 to kernel)")
+        );
+    }
+
+    /// A review whose split is not known prints its total, and nothing at
+    /// all when it carries no counts.
+    #[test]
+    fn test_tool_calls_line_needs_counts() {
+        let mut row = attempt_row(1, 1, "Reviewed", (0, 0), "only");
+        let tail = |row: &Value| patch_timing_lines(7, &[row], None).pop();
+        // References attached and no call made: no per-reference zero.
+        assert_eq!(tail(&row).as_deref(), Some("    Tool calls: 0"));
+        row["tool_calls"] = json!({ "total": 4 });
+        assert_eq!(tail(&row).as_deref(), Some("    Tool calls: 4"));
+        // A review served without counts leaves the stage table last.
+        row["tool_calls"] = Value::Null;
+        let note = format!("    (1 stage, {})", format_duration(60));
+        assert_eq!(tail(&row), Some(note.clone()));
+        // So does one from a daemon that does not count them at all.
+        if let Some(row) = row.as_object_mut() {
+            row.remove("tool_calls");
+        }
+        assert_eq!(tail(&row), Some(note));
+    }
+
+    /// A live table takes its tool calls from the activity response, the
+    /// attempt the review is on, and never from a recorded review, which
+    /// would describe other work.
+    #[test]
+    fn test_live_tool_calls_come_from_the_activity_response() {
+        let rows = [attempt_row(1, 1, "Reviewed", (50, 5), "earlier")];
+        let shown: Vec<&Value> = rows.iter().collect();
+        let activity = |tool_calls: Value| {
+            let data: PatchsetActivityResponse = serde_json::from_value(json!({
+                "live": true,
+                "entries": [{
+                    "key": "patchset:1/patch:7", "phase": null,
+                    "description": "reviewing", "patch_id": 7, "stage": null,
+                    "stage_label": null, "order": null, "age_seconds": 3,
+                    "idle_seconds": 1, "updated_at": null,
+                }],
+                "tool_calls": tool_calls,
+            }))
+            .expect("a well-formed activity response");
+            PatchActivity::from_response(data)
+        };
+
+        let counted = activity(json!([{
+            "patch_id": 7, "attempt": 2, "total": 47,
+            "by_reference": {
+                "references": [{ "name": "kernel", "calls": 3 },
+                               { "name": "rdma-core", "calls": 0 }],
+                "unattached": 1,
+            },
+        }]));
+        let printed = patch_timing_lines(7, &shown, Some(&counted));
+        assert!(
+            !printed.iter().any(|l| l.contains("earlier")),
+            "{printed:?}"
+        );
+        assert_eq!(
+            printed.last().map(String::as_str),
+            Some(
+                "    Tool calls: 47 on attempt 2 \
+                 (3 to kernel, 0 to rdma-core; 1 to an unattached repository)"
+            )
+        );
+
+        let uncounted = activity(json!([]));
+        let printed = patch_timing_lines(7, &shown, Some(&uncounted));
+        assert!(
+            !printed.iter().any(|l| l.contains("Tool calls")),
+            "{printed:?}"
+        );
     }
 
     /// `show --summary` counts a patch by the same review every other view
