@@ -82,6 +82,7 @@ pub mod settings;
 pub(crate) mod test_support;
 pub mod threat_model;
 pub mod toolbox;
+pub mod tree_index;
 pub mod utils;
 pub mod worker;
 pub mod workflow;

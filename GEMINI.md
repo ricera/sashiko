@@ -67,6 +67,7 @@ Sashiko reviews changes to its own repository using the `--project sashiko` prof
 - `reviewer.rs`: Patchset review worker orchestration.
 - `local_review.rs` & `scan.rs`: Local review execution (`sashiko review`) and active codebase scanning (`sashiko scan`).
 - `location_repo.rs`: The repository a finding's location names (`LocationRepo`: the code under review or an attached reference), parsed against the patch's references, and the normalization of a `<repo>:<path>` prefix in a location's `file`.
+- `tree_index.rs`: The per-patch index of the trees a location can name (`TreeIndex`): every path of the code under review and of each attached reference, and, with a kernel reference attached, the names the code under review defines; built by the worker before the review runs so synchronous stage validators can check locations.
 - `finding_view.rs`: Typed one-line view of a review finding (severity, title, tags, location), shared by both CLIs.
 - `git_cmd.rs` & `git_ops.rs`: Safe git process spawning and repository operations.
 - `repo_sync.rs`: Provisioning of the tree a daemon reviews (`sashiko repo sync`) and the daemon's startup check for it.
