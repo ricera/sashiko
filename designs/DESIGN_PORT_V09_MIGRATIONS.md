@@ -111,7 +111,11 @@ indexes. The Rust that applied fork 2's columns and forks 4 to 6
    14 to 22.
 
 Fork migrations run after upstream's because they alter upstream tables
-(`reviews`, `patchsets`, `findings`), which must exist first.
+(`reviews`, `patchsets`, `findings`), which must exist first. Upstream's
+first migration creates all of them and `meta`, so only a hand-built
+partial schema lacks one; some upstream tests build such schemas and rely
+on upstream's steps skipping what they cannot alter. `migrate_fork()`
+skips as a whole, with a warning, when any of the four is missing.
 
 ### 5.4 The bridge
 

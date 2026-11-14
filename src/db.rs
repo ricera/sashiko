@@ -34,6 +34,8 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 #[cfg(feature = "server")]
+mod fork_migrations;
+#[cfg(feature = "server")]
 mod patch_lineage;
 #[cfg(feature = "server")]
 mod pipeline_stats;
@@ -3725,6 +3727,8 @@ impl Database {
             (),
         )
         .await?;
+
+        self.migrate_fork().await?;
 
         debug!("Database schema is up to date at version 23.");
 
