@@ -1,0 +1,251 @@
+# Fork Migrations on Upstream 0.9: A Separate Counter and a Bridge
+
+## 1. Problem Statement
+
+The fork's deployed databases were migrated by the 0.6 port. That port
+numbered its own migrations after upstream's 0.6 chain, so they took
+`PRAGMA user_version` 14 to 19:
+
+| user_version | Fork (deployed) | Upstream 0.9 |
+|---|---|---|
+| 14 | `reviews.reference_repos` | patchset version lineage |
+| 15 | `patchset_activity`; review attempt and timing columns | index on `reviews(patchset_id, patch_id, status)` |
+| 16 | `review_log_entries` | `fetch_queue` |
+| 17 | `patchsets.mr_body`, `idx_patchsets_mr_url` | `forge_comments`, `prior_feedback_resolutions`, six `findings` columns |
+| 18 | `findings.prior` | `bug_upstream_sections`, `patchset_upstream_sections` |
+| 19 | `patchsets.b4_cover_letter` | `preexisting_disclosures` |
+| 20 | (none) | `patchsets.priority` |
+| 21 | (none) | bug security evaluation columns, trigger, backfill |
+| 22 | (none) | review reuse columns |
+
+Upstream's `Database::migrate` runs each step `if current_version < N`. A
+0.9-based fork binary that kept the fork's migrations at 14 to 19, or
+renumbered them after upstream's, would open a deployed database at 19 and
+run only upstream 20 to 22. Upstream's 14 to 19 would never run, so the
+lineage columns, `fetch_queue`, `forge_comments`, the attribution columns,
+the upstream sections and the disclosure tables would be missing. The
+daemon would then fail at runtime with "no such table" or "no such column",
+while the migration log looked normal.
+
+Renumbering the fork's migrations after upstream's does not hold either:
+upstream added 022 after the comparison was written, and every later
+upstream migration would collide again.
+
+## 2. Goals
+
+- Upstream's migrations keep `PRAGMA user_version` and their numbers, so
+  upstream migrations can be merged on every rebase without renumbering.
+- The fork's migrations have their own counter, which upstream never
+  touches.
+- A database migrated by the 0.6 port, at any of its versions 14 to 19,
+  ends up with every upstream table and column and every fork table and
+  column, with no row lost.
+- A fresh database and an upstream-only database end up with the same
+  schema as a migrated fork database.
+- Every step is transactional, idempotent and safe against a second process
+  migrating at the same time, as upstream's steps already are.
+- A binary refuses to start on a database newer than it knows.
+
+## 3. Non-Goals
+
+- Changing upstream's migrations or their files.
+- Porting the fork features that use the fork's columns. They arrive in
+  later port steps; this step only puts their schema in place.
+- Retiring fork columns that upstream supersedes, such as `findings.prior`.
+  That is decided with the earlier-revision history (decision D5), later.
+- Migrating fork data into upstream's new columns, for example old
+  earlier-finding links into upstream's attribution columns.
+
+## 4. Anti-Goals
+
+- **No editing of landed migrations.** The six fork migrations are already
+  applied on the deployed databases, so their SQL is carried over byte for
+  byte. Only their file names and numbering change.
+- **No dropping or rewriting tables.** The bridge changes two counters and
+  nothing else.
+
+## 5. Design
+
+### 5.1 Two counters
+
+- **Upstream:** `PRAGMA user_version`, unchanged, owned by upstream's
+  steps.
+- **Fork:** the `meta` row `fork_schema_version` (the `meta` table is
+  upstream migration 008). An absent row means 0.
+- `meta` rather than SQLite's other header integer, `application_id`,
+  because `application_id` identifies a file format to tools such as
+  `file(1)` and should not change with the schema.
+
+### 5.2 Fork migration files
+
+The six fork migrations move to `src/migrations/fork/`, numbered from 1 in
+the order the deployed databases applied them:
+
+| Fork version | File | Was |
+|---|---|---|
+| 1 | `fork/001_review_reference_repos.sql` | 014 |
+| 2 | `fork/002_review_activity_and_timing.sql` | 015 |
+| 3 | `fork/003_review_log_entries.sql` | 016 |
+| 4 | `fork/004_patchsets_mr_body.sql` | 017 |
+| 5 | `fork/005_findings_prior.sql` | 018 |
+| 6 | `fork/006_patchsets_b4_cover_letter.sql` | 019 |
+
+All six land in this step, in this order, even though the features that use
+them are ported later. The deployed databases applied them in this order,
+so the numbering must match for the bridge to map one onto the other. Any
+later fork migration is fork 7 and up.
+
+Each keeps the guard it has on `port/v0.6.1`: a `PRAGMA table_info` check
+before `ALTER TABLE ... ADD COLUMN`, and `IF NOT EXISTS` on tables and
+indexes. The Rust that applied fork 2's columns and forks 4 to 6
+(`migrate_text_column`) moves with them.
+
+### 5.3 Order inside `migrate()`
+
+1. The bridge (5.4).
+2. Upstream's chain, unchanged.
+3. `migrate_fork()`: for each fork version N not yet applied, in its own
+   `BEGIN IMMEDIATE` transaction, re-read `fork_schema_version` under the
+   lock, skip if it is already at N or later, otherwise apply the guarded
+   DDL, set the row to N and commit. This mirrors upstream's locked steps
+   14 to 22.
+
+Fork migrations run after upstream's because they alter upstream tables
+(`reviews`, `patchsets`, `findings`), which must exist first.
+
+### 5.4 The bridge
+
+A database migrated by the 0.6 port is recognized by three facts, read in
+one `BEGIN IMMEDIATE` transaction:
+
+- `user_version` is between 14 and 19;
+- the fork marker `reviews.reference_repos` exists (fork 1, the first fork
+  migration, so every fork database at 14 or later has it);
+- upstream's marker `patchsets.previous_patchset_id` is absent (upstream
+  14, so every upstream database at 14 or later has it).
+
+When all three hold, the bridge sets `fork_schema_version` to
+`user_version - 13` (the fork migrations the database has applied, 1 to 6)
+and `user_version` to 13, then commits. Upstream's 14 to 22 then run as on
+any database at 13. Each is guarded, and none of their names exist on a
+fork database, so they add their columns and tables. The fork steps then
+find the counter where the bridge left it and apply only what is missing.
+
+Other cases:
+
+| State | Action |
+|---|---|
+| `user_version` at most 13, no counter | None. Upstream 14 to 22, then fork 1 to 6, all run. |
+| Fork marker and upstream marker both present | Refuse to start: the database matches neither history, so guessing could skip a migration. |
+| Counter already present | None. The bridge has already run. |
+| `user_version` above 19 with the fork marker but no upstream marker | Refuse to start, for the same reason. |
+
+The bridge is idempotent: after it runs, either `user_version` is 13 with
+the counter present, or upstream 14 has run and added the upstream marker.
+Neither satisfies its condition again. A crash between the bridge and
+upstream 14 leaves a database at 13 with the counter set, which the next
+start migrates normally.
+
+### 5.5 Refusing a newer database
+
+Upstream's `migrate()` silently runs on a database newer than the binary.
+A rollback to an older release would then run on a schema it does not
+know. Before the bridge, `migrate()` returns an error when `user_version`
+is above the newest upstream step the binary knows, or
+`fork_schema_version` is above the newest fork step.
+
+Releases before this one lack the check. `upgrade.sh` already restores the
+database backup when it rolls back across a migration, which covers them.
+
+### 5.6 Fresh databases
+
+A fresh database runs upstream 1 to 22, then fork 1 to 6, and ends at
+`user_version` 22 with `fork_schema_version` 6. Test 3 (section 6) holds a
+fresh database to the same tables and columns as a migrated fork database.
+
+## 6. Tests
+
+All are unit tests in `src/db.rs`, against temporary databases:
+
+1. **Fork database at 19.** A fixture holding the schema of a database
+   migrated by `v0.6.1-ricera.2` (`sqlite3 .schema`, committed under
+   `tests/fixtures/`), with a few rows in `patchsets`, `reviews` and
+   `findings`. After `migrate()`: `user_version` 22, counter 6, every
+   upstream and fork table and column present, every row still there.
+2. **Fork databases at 14 to 18.** The same fixture cut back to each
+   version: the counter ends at 6 and each missing fork migration applies.
+3. **Fresh database.** Ends at 22 and 6 with the same table and column set
+   as test 1 (compared by `PRAGMA table_info` over every table).
+4. **Upstream-only database at 22.** Built by upstream's chain alone: fork
+   1 to 6 apply, and the result matches test 3.
+5. **Bridge twice.** `migrate()` run twice on the fork fixture leaves the
+   same counters and schema.
+6. **Concurrent migrators.** Two `migrate()` calls on one file at once,
+   both on the fork fixture: both succeed and the counters end at 22 and
+   6. Upstream has no such test; its steps rely on re-reading the version
+   under the write lock, which the bridge and fork runner copy, and this
+   test checks the copy.
+7. **Ambiguous database.** Both markers present: `migrate()` errors and
+   changes nothing.
+8. **Newer database.** `user_version` 23, or counter 7: `migrate()` errors.
+
+## 7. Rehearsal on the deployed databases
+
+Before any deployment, on copies of the three deployed databases (88 to
+128 MB each, taken from the host's latest upgrade backup):
+
+1. Run the new binary against each copy on a scratch port.
+2. Check `PRAGMA integrity_check`, both counters, and row counts in
+   `patchsets`, `patches`, `reviews` and `findings`, before and after. Run
+   `scripts/check_invariants.sh` on each migrated copy.
+3. Load the patchset list, a patchset page and a review page.
+
+A check on 2026-11-13 found that none of the three has a table or column
+that upstream 14 to 22 adds, and that all three carry the fork marker.
+
+## 8. Deployment
+
+`upgrade.sh` decides whether an upgrade migrates by reading
+`const SCHEMA_VERSION` from `src/db.rs`. Upstream 0.9 has no such constant,
+and one number cannot describe two counters. The binary gains a
+`--schema-versions` flag that prints the two versions it knows, for
+example `upstream=22 fork=6`. `upgrade.sh` compares them with each
+database's `user_version` and `fork_schema_version`, and refuses a database
+newer than the release on either counter. That change is in the deploy kit,
+not this repository.
+
+The first upgrade of a deployed instance to a 0.9-based release is a
+migrating upgrade, so `upgrade.sh` backs up every database first and allows
+15 minutes for the instances to come up.
+
+## 9. Risks
+
+| Risk | Mitigation |
+|---|---|
+| A future upstream migration adds a column or table with a fork name | The fork's guards make its own step a no-op, and upstream's guards do the same for theirs. Each rebase checks new upstream migrations for fork names. |
+| The fork fixture drifts from the real deployed schema | It is generated from a database migrated by `v0.6.1-ricera.2`, and the rehearsal (section 7) runs on the real databases. |
+| A later upstream change rewrites the shape of `migrate()` | The bridge and fork runner are separate functions called before and after upstream's chain, so a rebase only touches the two calls. |
+| Upstream gains its own newer-database check | Ours then becomes redundant for `user_version` and is dropped, keeping the fork counter part. |
+
+## 10. Alternatives Considered
+
+- **Renumber the fork's migrations after upstream's.** Simpler code, but it
+  collides with every new upstream migration, as 022 just did.
+- **One `meta` row per fork migration, by name.** Removes the ordering
+  constraint in 5.2, at the cost of a different runner shape from
+  upstream's and a bridge that has to work out which named migrations a
+  numbered database applied. The six existing migrations already have a
+  fixed order, so a counter is enough.
+
+## 11. Implementation Plan
+
+Each step is one commit on `port/v0.9`:
+
+1. This document.
+2. The fork migration files and `migrate_fork()`, with tests 3 and 4.
+3. The bridge, the fork fixture, and tests 1, 2, 5, 6 and 7.
+4. The newer-database check and test 8.
+5. `--schema-versions`.
+
+The rehearsal (section 7) and the `upgrade.sh` change follow once the
+branch reaches its first deployable state.
