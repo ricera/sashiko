@@ -3036,6 +3036,8 @@ impl Database {
     }
 
     pub async fn migrate(&self) -> Result<()> {
+        self.bridge_zero_six_port().await?;
+
         let current_version: u32 = {
             let mut rows = self.read_conn().query("PRAGMA user_version", ()).await?;
             if let Some(row) = rows.next().await? {

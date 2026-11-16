@@ -23,7 +23,7 @@
 //! comments still use those numbers.
 
 use super::Database;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use tracing::{debug, info, warn};
 
 /// The `meta` key holding the number of fork migrations a database has
@@ -159,7 +159,88 @@ impl ForkMigration {
     }
 }
 
+/// The newest user_version the 0.6 port gave a database: its fork
+/// migrations ran as 14 to this, one per step, on top of upstream's 13.
+const ZERO_SIX_PORT_NEWEST: u32 = 19;
+
+/// Which migration history a database's markers show.
+#[derive(Debug, PartialEq, Eq)]
+enum Lineage {
+    /// Fresh, upstream's, already bridged, or from before the 0.6 port's
+    /// numbered migrations: upstream's chain and the fork runner apply
+    /// whatever it lacks.
+    Current,
+    /// Migrated by the 0.6 port, whose fork migrations took user_version 14
+    /// onward: `fork_version` of them have run, and none of upstream's 14
+    /// and later.
+    ZeroSixPort { fork_version: u32 },
+}
+
+/// Reads `conn`'s markers. A database is the 0.6 port's when it has the
+/// first fork migration's column, lacks the first upstream migration
+/// after 13's column, and sits where the 0.6 port left its databases.
+/// One with the fork marker and no upstream marker anywhere else above 13
+/// matches neither history, and guessing could skip a migration, so it is
+/// an error.
+async fn lineage(conn: &libsql::Connection) -> Result<Lineage> {
+    if table_has_column(conn, "patchsets", "previous_patchset_id").await?
+        || !table_has_column(conn, "reviews", "reference_repos").await?
+    {
+        return Ok(Lineage::Current);
+    }
+    let version = user_version(conn).await?;
+    match version {
+        0..=13 => Ok(Lineage::Current),
+        14..=ZERO_SIX_PORT_NEWEST => {
+            let fork_version = fork_schema_version(conn).await?;
+            if fork_version > 0 {
+                bail!(
+                    "database at user_version {version} without upstream's migration 14 already \
+                     has {FORK_SCHEMA_VERSION_KEY} {fork_version}; it matches neither upstream's \
+                     history nor the 0.6 port's"
+                );
+            }
+            Ok(Lineage::ZeroSixPort {
+                fork_version: version - 13,
+            })
+        }
+        _ => bail!(
+            "database at user_version {version} has the fork's reviews.reference_repos but not \
+             upstream's patchsets.previous_patchset_id; it matches neither upstream's history \
+             nor the 0.6 port's"
+        ),
+    }
+}
+
 impl Database {
+    /// Moves a database migrated by the 0.6 port onto the two counters: its
+    /// fork migrations into [`FORK_SCHEMA_VERSION_KEY`], and user_version
+    /// back to 13 so upstream's 14 and later run on it. Runs before
+    /// upstream's chain reads user_version. Every upstream step from 14 is
+    /// guarded, and none of their names exists in the 0.6 port's schema,
+    /// so they apply in full.
+    pub(super) async fn bridge_zero_six_port(&self) -> Result<()> {
+        if lineage(self.read_conn()).await? == Lineage::Current {
+            return Ok(());
+        }
+        let tx = self.begin_immediate_transaction().await?;
+        // Another process may have bridged or migrated the database since
+        // the read above; decide again under the write lock.
+        let Lineage::ZeroSixPort { fork_version } = lineage(&tx).await? else {
+            tx.rollback().await?;
+            return Ok(());
+        };
+        info!(
+            "Bridging a database migrated by the 0.6 port: fork migrations 1 to {fork_version} \
+             recorded in {FORK_SCHEMA_VERSION_KEY}, user_version rewound from {} to 13.",
+            fork_version + 13
+        );
+        set_fork_schema_version(&tx, fork_version).await?;
+        tx.execute("PRAGMA user_version = 13", ()).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Applies the fork migrations the database lacks, each in its own
     /// IMMEDIATE transaction, after upstream's chain has run.
     pub(super) async fn migrate_fork(&self) -> Result<()> {
@@ -198,6 +279,15 @@ impl Database {
         debug!("Fork database schema is up to date at version {FORK_SCHEMA_VERSION}.");
         Ok(())
     }
+}
+
+async fn user_version(conn: &libsql::Connection) -> Result<u32> {
+    let mut rows = conn.query("PRAGMA user_version", ()).await?;
+    Ok(rows
+        .next()
+        .await?
+        .context("PRAGMA user_version row")?
+        .get(0)?)
 }
 
 /// The fork migrations `conn`'s database has applied.
@@ -241,11 +331,7 @@ async fn table_exists(conn: &libsql::Connection, table: &str) -> Result<bool> {
 }
 
 /// Whether `table` has a column named `column`.
-async fn table_has_column(
-    conn: &libsql::Connection,
-    table: &str,
-    column: &str,
-) -> Result<bool> {
+async fn table_has_column(conn: &libsql::Connection, table: &str, column: &str) -> Result<bool> {
     let mut rows = conn
         .query(
             "SELECT 1 FROM pragma_table_info(?) WHERE name = ?",
@@ -301,6 +387,7 @@ mod tests {
     /// handle and would hide a read made outside the write lock.
     struct FileDb {
         db: Database,
+        url: String,
         _dir: tempfile::TempDir,
     }
 
@@ -312,19 +399,22 @@ mod tests {
         }
     }
 
-    async fn file_db() -> Result<FileDb> {
-        let dir = tempfile::tempdir()?;
-        let db = Database::new(&DatabaseSettings {
-            url: dir.path().join("sashiko.db").to_string_lossy().into_owned(),
+    async fn open(url: &str) -> Result<Database> {
+        Database::new(&DatabaseSettings {
+            url: url.to_string(),
             token: String::new(),
         })
-        .await?;
-        Ok(FileDb { db, _dir: dir })
+        .await
     }
 
-    async fn user_version(conn: &libsql::Connection) -> Result<u32> {
-        let mut rows = conn.query("PRAGMA user_version", ()).await?;
-        Ok(rows.next().await?.context("user_version row")?.get(0)?)
+    async fn file_db() -> Result<FileDb> {
+        let dir = tempfile::tempdir()?;
+        let url = dir.path().join("sashiko.db").to_string_lossy().into_owned();
+        Ok(FileDb {
+            db: open(&url).await?,
+            url,
+            _dir: dir,
+        })
     }
 
     /// Every table's columns (name, type, NOT NULL, default, key position),
@@ -370,23 +460,53 @@ mod tests {
         Ok(signature)
     }
 
-    /// The tables, columns and indexes the fork migrations add.
-    const FORK_COLUMNS: &[(&str, &str)] = &[
-        ("reviews", "reference_repos"),
-        ("reviews", "stage_failures"),
-        ("reviews", "attempt"),
-        ("reviews", "duration_seconds"),
-        ("reviews", "stage_durations"),
-        ("patchsets", "review_duration_seconds"),
-        ("patchsets", "mr_body"),
-        ("findings", "prior"),
-        ("patchsets", "b4_cover_letter"),
+    /// One schema object a fork migration adds.
+    enum Added {
+        Column(&'static str, &'static str),
+        Table(&'static str),
+        Index(&'static str),
+    }
+
+    /// What each fork migration adds, by position in [`FORK_MIGRATIONS`].
+    /// Within a migration, indexes come before the table or column they are
+    /// on, so dropping in this order always succeeds.
+    const ADDED_BY: [&[Added]; 6] = [
+        &[Added::Column("reviews", "reference_repos")],
+        &[
+            Added::Index("idx_patchset_activity_patchset"),
+            Added::Table("patchset_activity"),
+            Added::Column("reviews", "stage_failures"),
+            Added::Column("reviews", "attempt"),
+            Added::Column("reviews", "duration_seconds"),
+            Added::Column("reviews", "stage_durations"),
+            Added::Column("patchsets", "review_duration_seconds"),
+        ],
+        &[
+            Added::Index("idx_review_log_entries_review"),
+            Added::Table("review_log_entries"),
+        ],
+        &[
+            Added::Index("idx_patchsets_mr_url"),
+            Added::Column("patchsets", "mr_body"),
+        ],
+        &[Added::Column("findings", "prior")],
+        &[Added::Column("patchsets", "b4_cover_letter")],
     ];
-    const FORK_TABLES: &[&str] = &["patchset_activity", "review_log_entries"];
-    const FORK_INDEXES: &[&str] = &[
-        "idx_patchset_activity_patchset",
-        "idx_review_log_entries_review",
-        "idx_patchsets_mr_url",
+
+    /// Upstream's objects from its migrations 14 to 24, one per migration.
+    const UPSTREAM_SINCE_13: &[Added] = &[
+        Added::Column("patchsets", "previous_patchset_id"),
+        Added::Index("idx_reviews_patchset_patch_status"),
+        Added::Table("fetch_queue"),
+        Added::Table("forge_comments"),
+        Added::Column("findings", "prior_attribution"),
+        Added::Table("patchset_upstream_sections"),
+        Added::Table("preexisting_disclosures"),
+        Added::Column("patchsets", "priority"),
+        Added::Column("bugs", "security_class"),
+        Added::Column("reviews", "inherited_from_review_id"),
+        Added::Column("email_outbox", "patchset_id"),
+        Added::Table("stats_rollups"),
     ];
 
     async fn has_object(conn: &libsql::Connection, kind: &str, name: &str) -> Result<bool> {
@@ -399,20 +519,99 @@ mod tests {
         Ok(rows.next().await?.is_some())
     }
 
-    async fn assert_fork_schema(conn: &libsql::Connection) -> Result<()> {
-        for (table, column) in FORK_COLUMNS {
-            assert!(
-                table_has_column(conn, table, column).await?,
-                "missing {table}.{column}"
-            );
-        }
-        for table in FORK_TABLES {
-            assert!(has_object(conn, "table", table).await?, "missing {table}");
-        }
-        for index in FORK_INDEXES {
-            assert!(has_object(conn, "index", index).await?, "missing {index}");
+    async fn assert_present(conn: &libsql::Connection, objects: &[Added]) -> Result<()> {
+        for object in objects {
+            match *object {
+                Added::Column(table, column) => assert!(
+                    table_has_column(conn, table, column).await?,
+                    "missing {table}.{column}"
+                ),
+                Added::Table(table) => {
+                    assert!(has_object(conn, "table", table).await?, "missing {table}")
+                }
+                Added::Index(index) => {
+                    assert!(has_object(conn, "index", index).await?, "missing {index}")
+                }
+            }
         }
         Ok(())
+    }
+
+    async fn assert_fork_schema(conn: &libsql::Connection) -> Result<()> {
+        for objects in ADDED_BY {
+            assert_present(conn, objects).await?;
+        }
+        Ok(())
+    }
+
+    /// Drops what fork migrations `kept + 1` onward added, newest first.
+    ///
+    /// Runs in a write transaction, as the migrations do. Another
+    /// connection's copy of the schema can predate them, and ALTER TABLE
+    /// DROP COLUMN looks its column up in that copy before SQLite notices
+    /// the schema changed.
+    async fn strip_fork_migrations_after(db: &Database, kept: u32) -> Result<()> {
+        let tx = db.begin_immediate_transaction().await?;
+        for objects in ADDED_BY.iter().skip(kept as usize).rev() {
+            for object in *objects {
+                let statement = match *object {
+                    Added::Column(table, column) => {
+                        format!("ALTER TABLE {table} DROP COLUMN {column}")
+                    }
+                    Added::Table(table) => format!("DROP TABLE IF EXISTS {table}"),
+                    Added::Index(index) => format!("DROP INDEX IF EXISTS {index}"),
+                };
+                tx.execute(&statement, ())
+                    .await
+                    .with_context(|| statement.clone())?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Removes every fork table, column, index and the counter, leaving the
+    /// database upstream's chain alone would have built.
+    async fn strip_fork_schema(db: &Database) -> Result<()> {
+        strip_fork_migrations_after(db, 0).await?;
+        db.conn
+            .execute(
+                "DELETE FROM meta WHERE key = ?",
+                libsql::params![FORK_SCHEMA_VERSION_KEY],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The schema of a deployed database migrated by the 0.6 port to 19.
+    const FORK_V19_SCHEMA: &str = include_str!("testdata/fork_v19_schema.sql");
+
+    /// A database the 0.6 port migrated to `version`, 14 to 19, with one row
+    /// in each table whose rows the bridge must keep.
+    async fn zero_six_port_db(version: u32) -> Result<FileDb> {
+        let db = file_db().await?;
+        db.conn.execute_batch(FORK_V19_SCHEMA).await?;
+        strip_fork_migrations_after(&db, version - 13).await?;
+        db.conn
+            .execute(&format!("PRAGMA user_version = {version}"), ())
+            .await?;
+        db.conn
+            .execute_batch(
+                "INSERT INTO messages (message_id) VALUES ('<p1@example>');
+                 INSERT INTO patchsets (id) VALUES (1);
+                 INSERT INTO patches (id, patchset_id, message_id) VALUES (1, 1, '<p1@example>');
+                 INSERT INTO reviews (id, patchset_id) VALUES (1, 1);
+                 INSERT INTO findings (id, review_id, severity) VALUES (1, 1, 3);",
+            )
+            .await?;
+        Ok(db)
+    }
+
+    async fn count(conn: &libsql::Connection, table: &str) -> Result<i64> {
+        let mut rows = conn
+            .query(&format!("SELECT COUNT(*) FROM {table}"), ())
+            .await?;
+        Ok(rows.next().await?.context("count row")?.get(0)?)
     }
 
     /// A fresh database ends at upstream's newest version with every fork
@@ -424,8 +623,9 @@ mod tests {
 
         assert_eq!(user_version(&db.conn).await?, 22);
         assert_eq!(fork_schema_version(&db.conn).await?, FORK_SCHEMA_VERSION);
-        assert_eq!(FORK_SCHEMA_VERSION, 6);
+        assert_eq!(FORK_SCHEMA_VERSION as usize, ADDED_BY.len());
         assert_fork_schema(&db.conn).await?;
+        assert_present(&db.conn, UPSTREAM_SINCE_13).await?;
         Ok(())
     }
 
@@ -439,7 +639,7 @@ mod tests {
 
         let db = file_db().await?;
         db.migrate().await?;
-        strip_fork_schema(&db.conn).await?;
+        strip_fork_schema(&db).await?;
         assert_eq!(fork_schema_version(&db.conn).await?, 0);
 
         db.migrate().await?;
@@ -462,6 +662,162 @@ mod tests {
 
         assert_eq!(fork_schema_version(&db.conn).await?, FORK_SCHEMA_VERSION);
         assert_eq!(schema_signature(&db.conn).await?, before);
+        Ok(())
+    }
+
+    /// A deployed database at 19 gains every upstream migration from 14 and
+    /// keeps its fork schema, its rows and their fork values.
+    #[tokio::test]
+    async fn zero_six_port_database_gains_upstream_schema() -> Result<()> {
+        let db = zero_six_port_db(19).await?;
+        db.conn
+            .execute_batch(
+                "UPDATE reviews SET reference_repos = '[\"kernel\"]', attempt = 2;
+                 UPDATE patchsets SET mr_body = 'description', b4_cover_letter = 'cover';
+                 UPDATE findings SET prior = '{\"finding\":7}';",
+            )
+            .await?;
+
+        db.migrate().await?;
+
+        assert_eq!(user_version(&db.conn).await?, 22);
+        assert_eq!(fork_schema_version(&db.conn).await?, FORK_SCHEMA_VERSION);
+        assert_present(&db.conn, UPSTREAM_SINCE_13).await?;
+        assert_fork_schema(&db.conn).await?;
+        for table in ["patchsets", "patches", "reviews", "findings"] {
+            assert_eq!(count(&db.conn, table).await?, 1, "{table} rows");
+        }
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT r.reference_repos, r.attempt, p.mr_body, p.b4_cover_letter, f.prior
+                 FROM reviews r JOIN patchsets p ON p.id = r.patchset_id
+                 JOIN findings f ON f.review_id = r.id",
+                (),
+            )
+            .await?;
+        let row = rows.next().await?.context("joined row")?;
+        assert_eq!(row.get::<String>(0)?, "[\"kernel\"]");
+        assert_eq!(row.get::<i64>(1)?, 2);
+        assert_eq!(row.get::<String>(2)?, "description");
+        assert_eq!(row.get::<String>(3)?, "cover");
+        assert_eq!(row.get::<String>(4)?, "{\"finding\":7}");
+        Ok(())
+    }
+
+    /// The migrated deployed database has every table, column, index and
+    /// trigger a fresh database has.
+    #[tokio::test]
+    async fn zero_six_port_database_has_the_fresh_schema() -> Result<()> {
+        let fresh = file_db().await?;
+        fresh.migrate().await?;
+        let db = zero_six_port_db(19).await?;
+        db.migrate().await?;
+
+        let migrated = schema_signature(&db.conn).await?;
+        let missing: Vec<_> = schema_signature(&fresh.conn)
+            .await?
+            .difference(&migrated)
+            .cloned()
+            .collect();
+        assert!(missing.is_empty(), "missing after the bridge: {missing:#?}");
+        Ok(())
+    }
+
+    /// A database the 0.6 port left partway, at 14 to 18, is bridged with
+    /// the fork migrations it had and gains the rest.
+    #[tokio::test]
+    async fn partway_zero_six_port_databases_are_bridged() -> Result<()> {
+        for version in 14..ZERO_SIX_PORT_NEWEST {
+            let db = zero_six_port_db(version).await?;
+            assert_eq!(
+                lineage(&db.conn).await?,
+                Lineage::ZeroSixPort {
+                    fork_version: version - 13
+                }
+            );
+
+            db.migrate().await?;
+
+            assert_eq!(user_version(&db.conn).await?, 22, "from {version}");
+            assert_eq!(fork_schema_version(&db.conn).await?, FORK_SCHEMA_VERSION);
+            assert_fork_schema(&db.conn).await?;
+            assert_present(&db.conn, UPSTREAM_SINCE_13).await?;
+        }
+        Ok(())
+    }
+
+    /// A start that stops after the bridge, before upstream's 14, leaves a
+    /// database the next start migrates in full.
+    #[tokio::test]
+    async fn bridge_alone_leaves_a_database_the_next_start_finishes() -> Result<()> {
+        let db = zero_six_port_db(19).await?;
+
+        db.bridge_zero_six_port().await?;
+        assert_eq!(user_version(&db.conn).await?, 13);
+        assert_eq!(fork_schema_version(&db.conn).await?, 6);
+        assert_eq!(lineage(&db.conn).await?, Lineage::Current);
+
+        db.migrate().await?;
+        assert_eq!(user_version(&db.conn).await?, 22);
+        assert_present(&db.conn, UPSTREAM_SINCE_13).await?;
+        Ok(())
+    }
+
+    /// Migrating a bridged database again changes nothing.
+    #[tokio::test]
+    async fn bridged_database_migrates_again_unchanged() -> Result<()> {
+        let db = zero_six_port_db(19).await?;
+        db.migrate().await?;
+        let before = schema_signature(&db.conn).await?;
+
+        db.migrate().await?;
+
+        assert_eq!(user_version(&db.conn).await?, 22);
+        assert_eq!(fork_schema_version(&db.conn).await?, FORK_SCHEMA_VERSION);
+        assert_eq!(schema_signature(&db.conn).await?, before);
+        Ok(())
+    }
+
+    /// Two processes starting on one deployed database at once both succeed
+    /// and leave it migrated once.
+    #[tokio::test]
+    async fn concurrent_starts_bridge_once() -> Result<()> {
+        let db = zero_six_port_db(19).await?;
+        let other = open(&db.url).await?;
+
+        let (first, second) = tokio::join!(db.migrate(), other.migrate());
+        first?;
+        second?;
+
+        assert_eq!(user_version(&db.conn).await?, 22);
+        assert_eq!(fork_schema_version(&db.conn).await?, FORK_SCHEMA_VERSION);
+        assert_present(&db.conn, UPSTREAM_SINCE_13).await?;
+        assert_eq!(count(&db.conn, "reviews").await?, 1);
+        Ok(())
+    }
+
+    /// A database with the fork marker and no upstream marker that the 0.6
+    /// port could not have left is refused, and left as it was.
+    #[tokio::test]
+    async fn unknown_lineage_is_refused() -> Result<()> {
+        // A fork counter where the 0.6 port never wrote one.
+        let db = zero_six_port_db(19).await?;
+        set_fork_schema_version(&db.conn, 6).await?;
+        let err = db.migrate().await.expect_err("counter in bridge range");
+        assert!(format!("{err:#}").contains("neither"), "{err:#}");
+        assert_eq!(user_version(&db.conn).await?, 19);
+
+        // A version the 0.6 port never reached.
+        let db = zero_six_port_db(19).await?;
+        db.conn.execute("PRAGMA user_version = 20", ()).await?;
+        let err = db
+            .migrate()
+            .await
+            .expect_err("version above the 0.6 port's");
+        assert!(format!("{err:#}").contains("neither"), "{err:#}");
+        assert_eq!(user_version(&db.conn).await?, 20);
+        assert!(!table_has_column(&db.conn, "patchsets", "previous_patchset_id").await?);
         Ok(())
     }
 
@@ -491,12 +847,7 @@ mod tests {
             .await?;
         set_fork_schema_version(&db.conn, 2).await?;
         db.migrate().await?;
-        let mut rows = db
-            .conn
-            .query("SELECT COUNT(*) FROM review_log_entries", ())
-            .await?;
-        let count: i64 = rows.next().await?.context("count row")?.get(0)?;
-        assert_eq!(count, 1);
+        assert_eq!(count(&db.conn, "review_log_entries").await?, 1);
         Ok(())
     }
 
@@ -533,29 +884,6 @@ mod tests {
             .await?;
         let err = db.migrate().await.expect_err("malformed counter");
         assert!(format!("{err:#}").contains(FORK_SCHEMA_VERSION_KEY));
-        Ok(())
-    }
-
-    /// Removes every fork table, column, index and the counter, leaving the
-    /// database upstream's chain alone would have built.
-    async fn strip_fork_schema(conn: &libsql::Connection) -> Result<()> {
-        for index in FORK_INDEXES {
-            conn.execute(&format!("DROP INDEX IF EXISTS {index}"), ())
-                .await?;
-        }
-        for table in FORK_TABLES {
-            conn.execute(&format!("DROP TABLE IF EXISTS {table}"), ())
-                .await?;
-        }
-        for (table, column) in FORK_COLUMNS {
-            conn.execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), ())
-                .await?;
-        }
-        conn.execute(
-            "DELETE FROM meta WHERE key = ?",
-            libsql::params![FORK_SCHEMA_VERSION_KEY],
-        )
-        .await?;
         Ok(())
     }
 }

@@ -119,8 +119,9 @@ skips as a whole, with a warning, when any of the four is missing.
 
 ### 5.4 The bridge
 
-A database migrated by the 0.6 port is recognized by three facts, read in
-one `BEGIN IMMEDIATE` transaction:
+A database migrated by the 0.6 port is recognized by three facts. They are
+read once on a read connection, and again inside a `BEGIN IMMEDIATE`
+transaction before anything is written:
 
 - `user_version` is between 14 and 19;
 - the fork marker `reviews.reference_repos` exists (fork 1, the first fork
@@ -139,10 +140,14 @@ Other cases:
 
 | State | Action |
 |---|---|
-| `user_version` at most 13, no counter | None. Upstream 14 to 22, then fork 1 to 6, all run. |
-| Fork marker and upstream marker both present | Refuse to start: the database matches neither history, so guessing could skip a migration. |
-| Counter already present | None. The bridge has already run. |
-| `user_version` above 19 with the fork marker but no upstream marker | Refuse to start, for the same reason. |
+| Upstream marker present | None, whatever else holds. Every database this binary has migrated has both markers, and upstream's own tests rewind a fully migrated database to an older `user_version`. |
+| No fork marker | None: fresh, or upstream's. |
+| Fork marker, no upstream marker, `user_version` at most 13 | None. It is a database bridged but not yet migrated, or one from before the 0.6 port's numbered migrations, whose fork columns came from unversioned startup changes. Upstream 14 to 22 run, then the fork migrations it lacks. |
+| Fork marker, no upstream marker, `user_version` 14 to 19, counter present | Refuse to start: the 0.6 port never wrote the counter, so the database matches neither history, and guessing could skip a migration. |
+| Fork marker, no upstream marker, `user_version` above 19 | Refuse to start, for the same reason. |
+
+Refusing returns an error from `migrate()` before any write, so the daemon
+does not start and the database is unchanged.
 
 The bridge is idempotent: after it runs, either `user_version` is 13 with
 the counter present, or upstream 14 has run and added the upstream marker.
@@ -169,29 +174,43 @@ fresh database to the same tables and columns as a migrated fork database.
 
 ## 6. Tests
 
-All are unit tests in `src/db.rs`, against temporary databases:
+All are unit tests in `src/db/fork_migrations.rs`, on temporary database
+files rather than in-memory databases: an in-memory database shares one
+handle between the write and read connections, which would hide a read
+made outside the write lock.
 
-1. **Fork database at 19.** A fixture holding the schema of a database
-   migrated by `v0.6.1-ricera.2` (`sqlite3 .schema`, committed under
-   `tests/fixtures/`), with a few rows in `patchsets`, `reviews` and
-   `findings`. After `migrate()`: `user_version` 22, counter 6, every
-   upstream and fork table and column present, every row still there.
+1. **Fork database at 19.** A fixture holding the schema of a deployed
+   database migrated by `v0.6.1-ricera.2` (`sqlite3 .schema`, committed as
+   `src/db/testdata/fork_v19_schema.sql`), with a row in `messages`,
+   `patchsets`, `patches`, `reviews` and `findings` and values in the fork
+   columns. After `migrate()`: `user_version` 22, counter 6, every upstream
+   and fork object present, every row and fork value still there, and every
+   table, column (with its type, `NOT NULL` and default), index and trigger
+   of a fresh database present.
 2. **Fork databases at 14 to 18.** The same fixture cut back to each
-   version: the counter ends at 6 and each missing fork migration applies.
-3. **Fresh database.** Ends at 22 and 6 with the same table and column set
-   as test 1 (compared by `PRAGMA table_info` over every table).
-4. **Upstream-only database at 22.** Built by upstream's chain alone: fork
-   1 to 6 apply, and the result matches test 3.
-5. **Bridge twice.** `migrate()` run twice on the fork fixture leaves the
-   same counters and schema.
-6. **Concurrent migrators.** Two `migrate()` calls on one file at once,
-   both on the fork fixture: both succeed and the counters end at 22 and
-   6. Upstream has no such test; its steps rely on re-reading the version
+   version: the bridge records the fork migrations it had, and the counter
+   ends at 6.
+3. **Fresh database.** Ends at 22 and 6 with every fork and upstream
+   object.
+4. **Upstream-only database at 22.** A migrated database with every fork
+   object and the counter removed: fork 1 to 6 apply, and the schema then
+   matches a fresh database's exactly.
+5. **Twice.** `migrate()` run again on a migrated fork database, or with
+   the counter reset on a fresh one, changes nothing. A start that stops
+   after the bridge, before upstream 14, leaves a database the next start
+   migrates in full.
+6. **Concurrent migrators.** Two handles on one fork database file run
+   `migrate()` at once: both succeed and the counters end at 22 and 6.
+   Upstream has no such test; its steps rely on re-reading the version
    under the write lock, which the bridge and fork runner copy, and this
    test checks the copy.
-7. **Ambiguous database.** Both markers present: `migrate()` errors and
+7. **Unknown lineage.** The counter present in the bridge range, or the
+   fork marker without the upstream marker above 19: `migrate()` errors and
    changes nothing.
 8. **Newer database.** `user_version` 23, or counter 7: `migrate()` errors.
+
+The fork runner also has tests for the old shape of `review_log_entries`,
+a malformed counter, and a hand-built partial schema.
 
 ## 7. Rehearsal on the deployed databases
 
