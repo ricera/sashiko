@@ -113,16 +113,80 @@ pub struct ReviewInput {
     pub candidate_bugs: Vec<Value>,
 }
 
+/// The kernel tree a review's code notes and threat model are read from.
+///
+/// An in-tree review's kernel is the repository under review at the patch's
+/// baseline. An out-of-tree review's is its kind "kernel" reference at that
+/// reference's pin: the repository under review is a driver, with neither the
+/// kernel history code notes are chosen by nor the Documentation/ that holds
+/// the threat model, so reading it would quietly find nothing.
+#[derive(Debug)]
+struct KernelTree<'a> {
+    repo: &'a std::path::Path,
+    /// The commit code notes are chosen by.
+    commit: &'a str,
+    /// The kind "kernel" reference this tree is, for an out-of-tree review.
+    reference: Option<&'a crate::toolbox::ReferenceRepo>,
+}
+
+impl<'a> KernelTree<'a> {
+    fn for_review(
+        worktree: &'a std::path::Path,
+        baseline: &'a str,
+        references: &'a [crate::toolbox::ReferenceRepo],
+    ) -> Self {
+        match references
+            .iter()
+            .find(|r| r.kind == crate::settings::ReferenceKind::Kernel)
+        {
+            Some(kernel) => Self {
+                repo: &kernel.path,
+                commit: &kernel.commit,
+                reference: Some(kernel),
+            },
+            None => Self {
+                repo: worktree,
+                commit: baseline,
+                reference: None,
+            },
+        }
+    }
+
+    /// Whether the patch's paths are this kernel's own. A driver's are not,
+    /// so its notes are chosen by the symbols it uses, not by file.
+    fn is_reviewed_tree(&self) -> bool {
+        self.reference.is_none()
+    }
+
+    /// Loads the kernel threat model: from an out-of-tree review's reference
+    /// at its pin, or from the repository under review's mainline ref.
+    async fn threat_model(&self) -> Option<crate::threat_model::KernelThreatModel> {
+        match self.reference {
+            Some(kernel) => {
+                crate::threat_model::KernelThreatModel::load_from_ref(
+                    &kernel.path,
+                    &crate::threat_model::MainlineRef {
+                        git_ref: kernel.revision.clone(),
+                        commit: kernel.commit.clone(),
+                    },
+                )
+                .await
+            }
+            None => crate::threat_model::KernelThreatModel::load(self.repo).await,
+        }
+    }
+}
+
 /// Selects the code notes for a review and renders their prompt block.
 /// Notes are an aid, not a requirement: any failure is logged and the
 /// review proceeds without them.
 async fn select_code_notes(
-    repo: &std::path::Path,
+    kernel: &KernelTree<'_>,
     prompts_dir: &std::path::Path,
-    baseline: &str,
     diff: &str,
     scope: CodeNotesScope,
 ) -> String {
+    let (repo, baseline) = (kernel.repo, kernel.commit);
     let sets = crate::notes::select::load_sets(prompts_dir);
     if sets.is_empty() {
         return String::new();
@@ -141,7 +205,13 @@ async fn select_code_notes(
         CodeNotesScope::Unit => None,
         CodeNotesScope::Touched => Some(&specific),
     };
-    let mut notes = crate::notes::select::select_notes(set, &files, identifiers);
+    // File notes are keyed by the kernel's paths, which a driver's patch
+    // does not touch, so an out-of-tree review takes symbol notes alone.
+    let mut notes = if kernel.is_reviewed_tree() {
+        crate::notes::select::select_notes(set, &files, identifiers)
+    } else {
+        Vec::new()
+    };
     let symbol_notes = crate::notes::select::select_symbol_notes(set, &specific, &notes);
     notes.extend(symbol_notes);
     tracing::debug!(
@@ -449,11 +519,12 @@ impl Worker {
             ),
         };
 
+        let kernel_tree =
+            KernelTree::for_review(worktree_path, &baseline_sha, self.tools.references());
         let code_notes = if self.use_code_notes {
             select_code_notes(
-                worktree_path,
+                &kernel_tree,
                 &self.prompts.base_dir,
-                &baseline_sha,
                 &target_commit_diff_only,
                 self.code_notes_scope,
             )
@@ -464,7 +535,7 @@ impl Worker {
         let maintainer_notes =
             select_maintainer_notes(&self.prompts.base_dir, &target_commit_diff_only);
         let kernel_threat_model = if self.project == ProjectId::Linux {
-            crate::threat_model::KernelThreatModel::load(worktree_path).await
+            kernel_tree.threat_model().await
         } else {
             None
         };
@@ -2256,5 +2327,105 @@ mod tests {
             "the resumed review asks only what the interrupted one did not get answered"
         );
         assert_eq!(resumed, whole);
+    }
+
+    fn reference(
+        name: &str,
+        kind: crate::settings::ReferenceKind,
+        path: &std::path::Path,
+        commit: &str,
+    ) -> crate::toolbox::ReferenceRepo {
+        crate::toolbox::ReferenceRepo {
+            name: name.to_string(),
+            kind,
+            path: path.to_path_buf(),
+            revision: "v6.18".to_string(),
+            commit: commit.to_string(),
+            description: None,
+            applies_to: None,
+        }
+    }
+
+    /// An out-of-tree review reads its kernel knowledge from its kind "kernel"
+    /// reference at the reference's pin, and only by symbol; any other review,
+    /// including one with only a source reference, reads it from the
+    /// repository under review at the baseline.
+    #[test]
+    fn kernel_tree_is_the_kernel_reference_when_one_is_attached() {
+        use crate::settings::ReferenceKind;
+        let worktree = std::path::Path::new("/srv/driver");
+        let rdma = reference(
+            "rdma-core",
+            ReferenceKind::Source,
+            std::path::Path::new("/srv/rdma"),
+            "b",
+        );
+        let kernel = reference(
+            "kernel",
+            ReferenceKind::Kernel,
+            std::path::Path::new("/srv/linux"),
+            "k",
+        );
+
+        let refs = [rdma.clone(), kernel];
+        let tree = KernelTree::for_review(worktree, "base", &refs);
+        assert_eq!(tree.repo, std::path::Path::new("/srv/linux"));
+        assert_eq!(tree.commit, "k");
+        assert!(!tree.is_reviewed_tree());
+
+        for refs in [vec![], vec![rdma]] {
+            let tree = KernelTree::for_review(worktree, "base", &refs);
+            assert_eq!(tree.repo, worktree);
+            assert_eq!(tree.commit, "base");
+            assert!(tree.is_reviewed_tree());
+        }
+    }
+
+    /// The threat model of an out-of-tree review comes from the kernel
+    /// reference at its pin; the driver tree under review has none.
+    #[tokio::test]
+    async fn threat_model_is_read_from_the_kernel_reference() {
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = crate::git_cmd::in_dir(dir).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let init = |dir: &std::path::Path| {
+            git(dir, &["init", "-q"]);
+            git(dir, &["config", "user.email", "t@example.com"]);
+            git(dir, &["config", "user.name", "T"]);
+        };
+        let kernel_dir = tempfile::tempdir().unwrap();
+        init(kernel_dir.path());
+        let doc = kernel_dir.path().join("Documentation/process");
+        std::fs::create_dir_all(&doc).unwrap();
+        std::fs::write(doc.join("threat-model.rst"), "Kernel threat model\n").unwrap();
+        git(kernel_dir.path(), &["add", "."]);
+        git(
+            kernel_dir.path(),
+            &["commit", "-q", "--no-gpg-sign", "-m", "doc"],
+        );
+        let pin = git(kernel_dir.path(), &["rev-parse", "HEAD"]);
+
+        let driver_dir = tempfile::tempdir().unwrap();
+        init(driver_dir.path());
+
+        let refs = [reference(
+            "kernel",
+            crate::settings::ReferenceKind::Kernel,
+            kernel_dir.path(),
+            &pin,
+        )];
+        let tree = KernelTree::for_review(driver_dir.path(), "base", &refs);
+        let model = tree
+            .threat_model()
+            .await
+            .expect("the kernel reference holds the threat model");
+        assert!(model.text.contains("Kernel threat model"), "{}", model.text);
+        assert_eq!(model.commit, pin);
+        assert_eq!(model.git_ref, "v6.18");
+
+        let in_tree = KernelTree::for_review(driver_dir.path(), "base", &[]);
+        assert!(in_tree.threat_model().await.is_none());
     }
 }

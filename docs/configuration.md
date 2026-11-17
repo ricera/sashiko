@@ -448,6 +448,11 @@ This does several things:
   in-tree conventions that do not apply -- `Fixes:` tags, lore threads, and
   treating compat `#ifdef`s as needless complexity. A configuration with only
   `"source"` references, such as rdma-core alone, does not get this block.
+- When a `kind = "kernel"` reference is attached, the review's kernel knowledge
+  comes from it rather than from the repository under review, which has
+  neither: code notes are chosen by the reference's pinned commit, keeping only
+  the notes for symbols the patch uses, since file notes follow the kernel's
+  paths; and the kernel threat model is read from the reference at its pin.
 - Every tool result read from a reference carries `repo_read`, the reference's
   name, and `revision_read`, the revision actually served, with `HEAD` reported
   as the commit SHA it was served.
