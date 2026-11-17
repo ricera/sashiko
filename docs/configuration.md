@@ -453,9 +453,16 @@ This does several things:
   neither: code notes are chosen by the reference's pinned commit, keeping only
   the notes for symbols the patch uses, since file notes follow the kernel's
   paths; and the kernel threat model is read from the reference at its pin.
-- Every tool result read from a reference carries `repo_read`, the reference's
-  name, and `revision_read`, the revision actually served, with `HEAD` reported
-  as the commit SHA it was served.
+- Every tool result read from a reference names the reference and the revision
+  actually served, with `HEAD` reported as the commit SHA it was served: a text
+  result starts with a line such as `[repo kernel @ 1a2b3c4d...]`, and a JSON
+  one carries `repo_read` and `revision_read`.
+- **Leave `review.skip_unchanged_clean` off while any reference is
+  configured.** A clean verdict is reused when the diff, model and prompts
+  match, without regard to which references the earlier review had or the
+  commits they were pinned to, so a verdict reached without the kernel
+  reference, or against an older pin, could be inherited by a review that has
+  it.
 - The list is validated before any review runs, at daemon startup and again
   each time a review worker starts, because a reference that does not resolve
   otherwise surfaces as tool errors the model works around, leaving a review
