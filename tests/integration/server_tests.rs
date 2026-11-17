@@ -243,7 +243,7 @@ async fn test_patchset_activity_reports_live_fetch_as_live() {
 
     let server = spawn_test_server(false).await;
     let sha = "0123456789abcdef0123456789abcdef01234567";
-    let id = server
+    server
         .db
         .create_fetching_patchset(
             &format!("{sha}@sashiko.local"),
@@ -264,13 +264,16 @@ async fn test_patchset_activity_reports_live_fetch_as_live() {
         },
     );
 
-    let body: serde_json::Value =
-        reqwest::get(format!("{}/api/patchset/activity?id={id}", server.base_url))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+    // By its placeholder message-id: anonymous callers may not look a
+    // patchset up by number.
+    let resp = reqwest::get(format!(
+        "{}/api/patchset/activity?id={sha}%40sashiko.local",
+        server.base_url
+    ))
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["live"], true, "{body}");
     assert_eq!(body["entries"][0]["key"], format!("commit:{sha}"));
     assert_eq!(body["entries"][0]["phase"]["kind"], "git_op");

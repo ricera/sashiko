@@ -2197,9 +2197,37 @@ async fn get_activity(State(state): State<Arc<AppState>>) -> Json<crate::api::Ac
 /// served are cleared at the same startup.
 const UNFINISHED_PATCHSET_STATUSES: &[&str] = &["Fetching", "Pending", "Incomplete", "In Review"];
 
+/// Resolves a patchset reference the way `/api/patch` does: a slug, a
+/// message-id, or a number. A number is sequential and so enumerable, and
+/// upstream refuses it to anyone but an authenticated reader; a route that
+/// accepted it from anyone would undo that.
+async fn resolve_patchset_ref(
+    state: &Arc<AppState>,
+    headers: &axum::http::HeaderMap,
+    auth: Option<&crate::auth::AuthUser>,
+    reference: &str,
+) -> Result<Option<i64>, StatusCode> {
+    let found = if let Ok(id) = reference.parse::<i64>() {
+        if !is_authenticated_reader(state, headers, auth) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        return Ok(Some(id));
+    } else if reference.contains('-') && !reference.contains('@') {
+        state.db.find_patchset_id_by_slug(reference).await
+    } else {
+        state.db.find_patchset_id_by_msgid(reference).await
+    };
+    found.map_err(|e| {
+        info!("Database error: {}", e);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
 /// What one patchset is doing now, or failing that what it was doing when the
 /// daemon last stopped.
 async fn get_patchset_activity(
+    auth: crate::auth::OptionalAuthUser,
+    headers: axum::http::HeaderMap,
     State(state): State<Arc<AppState>>,
     Query(query): Query<crate::api::PatchsetActivityQuery>,
 ) -> Result<Json<crate::api::PatchsetActivityResponse>, StatusCode> {
@@ -2208,10 +2236,13 @@ async fn get_patchset_activity(
         StatusCode::INTERNAL_SERVER_ERROR
     };
     let project = state.settings.project.kind.unwrap_or_default();
+    let patchset_id = resolve_patchset_ref(&state, &headers, auth.0.as_ref(), &query.id)
+        .await?
+        .ok_or(StatusCode::NOT_FOUND)?;
 
     let mut entries: Vec<crate::api::ActivityEntry> = state
         .activity
-        .patchset_snapshot(query.id)
+        .patchset_snapshot(patchset_id)
         .into_iter()
         .map(Into::into)
         .collect();
@@ -2220,7 +2251,7 @@ async fn get_patchset_activity(
     // Without this a patchset that is fetching right now read as stopped.
     if let Some(commit) = state
         .db
-        .get_patchset_fetch_commit(query.id)
+        .get_patchset_fetch_commit(patchset_id)
         .await
         .map_err(db_error)?
         && let Some(fetch) = state
@@ -2234,14 +2265,14 @@ async fn get_patchset_activity(
     if !live {
         let status = state
             .db
-            .get_patchset_status(query.id)
+            .get_patchset_status(patchset_id)
             .await
             .map_err(db_error)?
             .ok_or(StatusCode::NOT_FOUND)?;
         if UNFINISHED_PATCHSET_STATUSES.contains(&status.as_str()) {
             entries = state
                 .db
-                .get_patchset_activity(query.id)
+                .get_patchset_activity(patchset_id)
                 .await
                 .map_err(db_error)?;
         }
@@ -4933,10 +4964,11 @@ mod tests {
     }
 
     /// Serves a router with `activity` behind it, read-only so that nothing
-    /// mutating could be what lets a request through.
+    /// mutating could be what lets a request through. Returns the secret of
+    /// its local token, which makes a caller an authenticated reader.
     async fn serve_activity(
         activity: Arc<crate::activity::ActivityRegistry>,
-    ) -> (SocketAddr, Arc<Database>) {
+    ) -> (SocketAddr, Arc<Database>, String) {
         let db_settings = crate::settings::DatabaseSettings {
             url: ":memory:".to_string(),
             token: String::new(),
@@ -4946,6 +4978,8 @@ mod tests {
         let mut settings = crate::settings::Settings::new().unwrap();
         settings.server.testing_mode = false;
         settings.server.read_only = true;
+        let local_token = crate::auth::LocalToken::generate().unwrap();
+        let secret = local_token.secret().to_string();
         let (event_tx, _event_rx) = mpsc::channel(10);
         let (fetch_tx, _fetch_rx) = mpsc::channel(10);
         let app = build_router(
@@ -4955,6 +4989,7 @@ mod tests {
             fetch_tx,
             ServerOptions {
                 activity,
+                local_token: Some(local_token),
                 ..Default::default()
             },
         );
@@ -4968,11 +5003,20 @@ mod tests {
             .await
             .unwrap();
         });
-        (addr, db)
+        (addr, db, secret)
     }
 
-    async fn patchset_activity(addr: SocketAddr, id: i64) -> crate::api::PatchsetActivityResponse {
-        let resp = reqwest::get(format!("http://{addr}/api/patchset/activity?id={id}"))
+    /// The activity of patchset `id`, asked for by number as an authenticated
+    /// reader.
+    async fn patchset_activity(
+        addr: SocketAddr,
+        token: &str,
+        id: i64,
+    ) -> crate::api::PatchsetActivityResponse {
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/api/patchset/activity?id={id}"))
+            .bearer_auth(token)
+            .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -4990,7 +5034,7 @@ mod tests {
             ActivityKey::Patchset(3),
             Phase::ReviewingPatches { patches: 2 },
         );
-        let (addr, _db) = serve_activity(activity).await;
+        let (addr, _db, token) = serve_activity(activity).await;
 
         let resp = reqwest::get(format!("http://{addr}/api/activity"))
             .await
@@ -5002,7 +5046,23 @@ mod tests {
         assert!(all.entries[0].idle_seconds.is_some());
 
         // A patchset the database has never heard of, with nothing live.
+        let resp = reqwest::get(format!(
+            "http://{addr}/api/patchset/activity?id=%3Cunknown%40example.com%3E"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // A number is sequential and so enumerable: refused without
+        // credentials, as the patchset pages refuse it, and looked up with.
         let resp = reqwest::get(format!("http://{addr}/api/patchset/activity?id=999"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/api/patchset/activity?id=999"))
+            .bearer_auth(&token)
+            .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
@@ -5015,7 +5075,7 @@ mod tests {
         use crate::activity::{ActivityKey, ActivityRegistry, Phase};
 
         let activity = ActivityRegistry::new();
-        let (addr, db) = serve_activity(activity.clone()).await;
+        let (addr, db, token) = serve_activity(activity.clone()).await;
         let id = db
             .create_fetching_patchset(
                 "mr-4-aaa..bbb@sashiko.local",
@@ -5037,11 +5097,22 @@ mod tests {
             },
         );
 
-        let resp = patchset_activity(addr, id).await;
+        let resp = patchset_activity(addr, &token, id).await;
         assert!(resp.live, "a fetch running now is live");
         assert_eq!(resp.entries.len(), 1);
         assert_eq!(resp.entries[0].key, "commit:aaa..bbb");
         assert!(resp.entries[0].age_seconds.is_some());
+
+        // Anyone may ask by message-id, as for the patchset page itself.
+        let resp = reqwest::get(format!(
+            "http://{addr}/api/patchset/activity?id=mr-4-aaa..bbb%40sashiko.local"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let by_msgid: crate::api::PatchsetActivityResponse = resp.json().await.unwrap();
+        assert_eq!(by_msgid.entries.len(), 1);
+        assert_eq!(by_msgid.entries[0].key, "commit:aaa..bbb");
     }
 
     /// Persisted activity explains a patchset the daemon stopped in the middle
@@ -5051,7 +5122,7 @@ mod tests {
     async fn test_last_known_activity_is_shown_only_for_unfinished_work() {
         use crate::activity::{ActivityKey, ActivityRegistry, Phase};
 
-        let (addr, db) = serve_activity(ActivityRegistry::new()).await;
+        let (addr, db, token) = serve_activity(ActivityRegistry::new()).await;
         let thread_id = db.create_thread("act", "Subject", 1000).await.unwrap();
         let id = db
             .create_patchset(
@@ -5099,7 +5170,7 @@ mod tests {
             .unwrap();
         }
 
-        let resp = patchset_activity(addr, id).await;
+        let resp = patchset_activity(addr, &token, id).await;
         assert!(!resp.live);
         let keys: Vec<&str> = resp.entries.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(
@@ -5118,7 +5189,7 @@ mod tests {
 
         // Finished, the same rows explain nothing.
         db.update_patchset_status(id, "Reviewed").await.unwrap();
-        let resp = patchset_activity(addr, id).await;
+        let resp = patchset_activity(addr, &token, id).await;
         assert!(!resp.live);
         assert!(resp.entries.is_empty());
     }

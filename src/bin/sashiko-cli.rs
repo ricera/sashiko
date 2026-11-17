@@ -1962,8 +1962,7 @@ async fn handle_show(
                     // for terminal statuses. Timings asked for while a review is
                     // running are the ones worth having.
                     if opts.timings {
-                        let numeric_id = details["id"].to_string();
-                        let activity = fetch_patch_activity(client, base_url, &numeric_id).await;
+                        let activity = fetch_patch_activity(client, base_url, &id).await;
                         print_patch_timings(&patches, &reviews_filtered, activity.as_ref());
                     }
 

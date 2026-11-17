@@ -485,7 +485,9 @@ pub struct PatchsetActivityResponse {
 /// Query for `/api/patchset/activity`.
 #[derive(Debug, Deserialize)]
 pub struct PatchsetActivityQuery {
-    pub id: i64,
+    /// The patchset as `/api/patch` takes it: a slug, a message-id, or, for
+    /// an authenticated reader, its number.
+    pub id: String,
 }
 
 #[cfg(test)]

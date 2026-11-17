@@ -12881,6 +12881,21 @@ impl Database {
         Ok(out)
     }
 
+    /// The patchset whose slug is `slug`.
+    pub async fn find_patchset_id_by_slug(&self, slug: &str) -> Result<Option<i64>> {
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT id FROM patchsets WHERE slug = ?",
+                libsql::params![slug],
+            )
+            .await?;
+        Ok(match rows.next().await? {
+            Some(row) => Some(row.get(0)?),
+            None => None,
+        })
+    }
+
     /// The commit or range a fetch-created patchset is waiting on, if it is one.
     ///
     /// Fetch activity is keyed by what was asked to be fetched, and the only
