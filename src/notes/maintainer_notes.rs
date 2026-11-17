@@ -369,4 +369,24 @@ mod tests {
             );
         }
     }
+
+    /// The RDMA user-ABI note loads for an in-tree RDMA patch and for an
+    /// out-of-tree driver's patch that touches the udata helpers, whose paths
+    /// follow no mainline layout, and not for an Ethernet-only patch.
+    #[test]
+    fn test_rdma_note_loads_for_user_abi_changes() {
+        let prompts = Path::new(env!("CARGO_MANIFEST_DIR")).join("projects/linux/prompts");
+        let notes = load_maintainer_notes(&prompts);
+        let rdma = notes
+            .iter()
+            .find(|n| n.name == "rdma")
+            .expect("the RDMA note ships with the Linux prompts");
+        let none = HashSet::new();
+
+        assert!(rdma.applies(&["drivers/infiniband/hw/foo/verbs.c".to_string()], &none));
+        assert!(rdma.applies(&["include/uapi/rdma/foo-abi.h".to_string()], &none));
+        let udata = diff_identifiers_all("+\terr = ib_copy_to_udata(udata, &resp, len);\n");
+        assert!(rdma.applies(&["drv/rdma/main.c".to_string()], &udata));
+        assert!(!rdma.applies(&["drivers/net/ethernet/foo/main.c".to_string()], &none));
+    }
 }
