@@ -55,6 +55,17 @@ symbols = [
   should include `get_log_prefix()` so warnings remain attributable to a patch
   and stage.
 
+## Session Runner Final Turn
+
+- On the final turn `SessionRunner` sends no tools and ignores any tool call the
+  model makes. The copy of that answer pushed to `history` must have its
+  `tool_calls` removed (`reply_for_history`), with `IGNORED_TOOL_CALLS_NOTE` as
+  its content when it has no text; `log_history` keeps the original. A
+  `tool_use` without a `tool_result` makes Claude and OpenAI reject the next
+  request, and an assistant message with no content is rejected by Claude and
+  fails to build in Bedrock, so either mistake turns a validation retry on the
+  final turn into a provider error.
+
 ## Token Budgeting and Subprocess Providers
 
 - Sashiko deliberately uses the `TokenBudget::BYTES_PER_TOKEN` byte heuristic

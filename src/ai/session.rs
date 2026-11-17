@@ -184,6 +184,35 @@ pub(crate) fn malformed_tool_call_feedback(has_tools: bool) -> String {
     }
 }
 
+/// Stands in for a final-turn answer that held nothing but ignored tool calls.
+const IGNORED_TOOL_CALLS_NOTE: &str =
+    "[Tool calls omitted: no tools are run on the final turn, so none were made.]";
+
+/// The copy of an assistant answer that is sent back to the model.
+///
+/// Tool calls made on the final turn are ignored, so they never get a result.
+/// Claude rejects a request whose `tool_use` has no matching `tool_result`
+/// (OpenAI does the same), so a validation retry after such an answer failed
+/// on the provider instead of reaching the model. The copy therefore drops the
+/// calls; the conversation log keeps them. An answer left with no text gets a
+/// short note instead, because Claude and Bedrock also reject an assistant
+/// message with no content.
+fn reply_for_history(answer: &AiMessage, is_final_turn: bool) -> AiMessage {
+    let has_tool_calls = answer.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
+    if !is_final_turn || !has_tool_calls {
+        return answer.clone();
+    }
+    let content = match answer.content.as_deref() {
+        Some(text) if !text.is_empty() => text.to_string(),
+        _ => IGNORED_TOOL_CALLS_NOTE.to_string(),
+    };
+    AiMessage {
+        content: Some(content),
+        tool_calls: None,
+        ..answer.clone()
+    }
+}
+
 /// Orchestrates the execution of an [`LlmSession`].
 pub struct SessionRunner<'a> {
     provider: &'a dyn AiProvider,
@@ -464,7 +493,7 @@ impl<'a> SessionRunner<'a> {
                 tool_calls: resp.tool_calls.clone(),
                 tool_call_id: None,
             };
-            history.push(assistant_msg.clone());
+            history.push(reply_for_history(&assistant_msg, is_final_turn));
             log_history.push(assistant_msg);
 
             // Handle Tool Calls
@@ -1068,5 +1097,181 @@ mod tests {
             feedback_has_no_tools,
             "final-turn retry after tools are stripped must instruct model not to call tools"
         );
+    }
+
+    /// Answers from a script and records the messages of every request.
+    struct MessageRecordingProvider {
+        responses: Mutex<VecDeque<AiResponse>>,
+        requests: Mutex<Vec<Vec<AiMessage>>>,
+    }
+
+    impl MessageRecordingProvider {
+        fn new(responses: Vec<AiResponse>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<Vec<AiMessage>> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl AiProvider for MessageRecordingProvider {
+        async fn generate_content(&self, request: AiRequest) -> Result<AiResponse> {
+            self.requests.lock().unwrap().push(request.messages);
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| anyhow::anyhow!("No more scripted responses"))
+        }
+
+        fn get_capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                model_name: "message-recording".to_string(),
+                context_window_size: 4096,
+            }
+        }
+    }
+
+    fn tool_call_response(id: &str) -> AiResponse {
+        AiResponse {
+            tool_calls: Some(vec![ToolCall {
+                id: id.to_string(),
+                function_name: "ok_tool".to_string(),
+                arguments: serde_json::json!({}),
+                thought_signature: None,
+            }]),
+            ..text_response("")
+        }
+    }
+
+    /// Offers one tool and rejects its first `rejections` answers.
+    struct RejectingToolSession {
+        rejections: usize,
+    }
+
+    #[async_trait]
+    impl LlmSession for RejectingToolSession {
+        type Output = String;
+
+        fn system_prompt(&self) -> String {
+            "system".to_string()
+        }
+
+        fn initial_user_prompt(&self) -> String {
+            "initial prompt".to_string()
+        }
+
+        fn tools(&self) -> Option<Vec<AiTool>> {
+            Some(vec![AiTool {
+                name: "ok_tool".to_string(),
+                description: "ok".to_string(),
+                parameters: serde_json::json!({"type": "object", "properties": {}}),
+            }])
+        }
+
+        async fn call_tool(&mut self, _name: &str, _args: Value) -> Result<Value> {
+            Ok(serde_json::json!({"result": "success"}))
+        }
+
+        fn validate(&mut self, response: &AiResponse) -> Result<Self::Output, ValidationError> {
+            if self.rejections > 0 {
+                self.rejections -= 1;
+                return Err(ValidationError::FormatViolation("not yet".to_string()));
+            }
+            Ok(response.content.clone().unwrap_or_default())
+        }
+    }
+
+    /// The ids of tool calls in `messages` that no later tool message answers.
+    fn unanswered_tool_calls(messages: &[AiMessage]) -> Vec<String> {
+        messages
+            .iter()
+            .enumerate()
+            .flat_map(|(i, m)| {
+                m.tool_calls
+                    .iter()
+                    .flatten()
+                    .map(move |call| (i, call.id.clone()))
+            })
+            .filter(|(i, id)| {
+                !messages[i + 1..]
+                    .iter()
+                    .any(|m| m.role == AiRole::Tool && m.tool_call_id.as_deref() == Some(id))
+            })
+            .map(|(_, id)| id)
+            .collect()
+    }
+
+    /// Tool calls on the final turn are ignored and never answered. Sending
+    /// them back on a validation retry gave the provider a `tool_use` with no
+    /// `tool_result`, which Claude rejects, so the retry never reached the
+    /// model.
+    #[tokio::test]
+    async fn a_final_turn_retry_sends_no_unanswered_tool_calls() {
+        let provider = MessageRecordingProvider::new(vec![
+            tool_call_response("call_1"),
+            tool_call_response("call_2"),
+            text_response("verdict"),
+        ]);
+        let runner = SessionRunner::new(&provider).with_max_turns(2);
+
+        let res = runner
+            .run(&mut RejectingToolSession { rejections: 1 })
+            .await
+            .unwrap();
+        assert_eq!(res.output, "verdict");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        for (i, messages) in requests.iter().enumerate() {
+            assert!(
+                unanswered_tool_calls(messages).is_empty(),
+                "request {i} carries a tool call with no result"
+            );
+        }
+        let retried = requests[2]
+            .iter()
+            .rfind(|m| m.role == AiRole::Assistant)
+            .unwrap();
+        assert_eq!(
+            retried.content.as_deref(),
+            Some(IGNORED_TOOL_CALLS_NOTE),
+            "an answer left empty must still have content for the provider"
+        );
+        assert_eq!(
+            unanswered_tool_calls(&res.history),
+            vec!["call_2".to_string()],
+            "the log keeps the ignored call"
+        );
+    }
+
+    /// Text that came with ignored final-turn tool calls is what the model
+    /// said, so its copy in the history keeps it; only the calls go.
+    #[test]
+    fn a_final_turn_reply_keeps_its_text_and_drops_its_tool_calls() {
+        let answer = AiMessage {
+            role: AiRole::Assistant,
+            content: Some("partial verdict".to_string()),
+            thought: Some("thinking".to_string()),
+            thought_signature: Some("sig".to_string()),
+            tool_calls: tool_call_response("call_1").tool_calls,
+            tool_call_id: None,
+        };
+
+        let copy = reply_for_history(&answer, true);
+        assert_eq!(copy.content.as_deref(), Some("partial verdict"));
+        assert_eq!(copy.tool_calls, None);
+        assert_eq!(copy.thought, answer.thought);
+        assert_eq!(copy.thought_signature, answer.thought_signature);
+
+        // Before the final turn the calls are run and answered, so they stay.
+        let earlier = reply_for_history(&answer, false);
+        assert_eq!(earlier.content, answer.content);
+        assert_eq!(earlier.tool_calls, answer.tool_calls);
     }
 }
