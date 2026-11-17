@@ -163,6 +163,13 @@ know. Before the bridge, `migrate()` returns an error when `user_version`
 is above the newest upstream step the binary knows, or
 `fork_schema_version` is above the newest fork step.
 
+Upstream has no constant for its newest step, so the fork keeps one,
+`UPSTREAM_SCHEMA_VERSION`, beside its own count. A rebase that brings an
+upstream migration must bump it; until it does, the fresh-database test
+fails, because a fresh database ends past the constant. Without that test
+a stale constant would make the build refuse its own databases at their
+second start.
+
 Releases before this one lack the check. `upgrade.sh` already restores the
 database backup when it rolls back across a migration, which covers them.
 

@@ -212,14 +212,51 @@ async fn lineage(conn: &libsql::Connection) -> Result<Lineage> {
     }
 }
 
+/// The newest upstream migration this build knows: the last user_version
+/// upstream's chain in [`Database::migrate`] sets. Upstream has no constant
+/// of its own, so a rebase that brings a new upstream migration bumps this;
+/// the fresh-database test fails until it does.
+const UPSTREAM_SCHEMA_VERSION: u32 = 24;
+
+/// Refuses a database a later release has migrated past what this build
+/// knows. Upstream's chain would skip every step and run on a schema it
+/// does not know, as a rollback without the database backup would.
+async fn refuse_newer_schema(conn: &libsql::Connection) -> Result<()> {
+    let version = user_version(conn).await?;
+    if version > UPSTREAM_SCHEMA_VERSION {
+        bail!(
+            "database is at user_version {version}, newer than the {UPSTREAM_SCHEMA_VERSION} this \
+             build knows; run the release that migrated it, or restore the backup taken before"
+        );
+    }
+    if table_exists(conn, "meta").await? {
+        let fork_version = fork_schema_version(conn).await?;
+        if fork_version > FORK_SCHEMA_VERSION {
+            bail!(
+                "database is at {FORK_SCHEMA_VERSION_KEY} {fork_version}, newer than the \
+                 {FORK_SCHEMA_VERSION} this build knows; run the release that migrated it, or \
+                 restore the backup taken before"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Database {
+    /// The fork's work before upstream's chain reads user_version: refuse a
+    /// database newer than this build, then bridge one the 0.6 port
+    /// migrated.
+    pub(super) async fn migrate_fork_before_upstream(&self) -> Result<()> {
+        refuse_newer_schema(self.read_conn()).await?;
+        self.bridge_zero_six_port().await
+    }
+
     /// Moves a database migrated by the 0.6 port onto the two counters: its
     /// fork migrations into [`FORK_SCHEMA_VERSION_KEY`], and user_version
-    /// back to 13 so upstream's 14 and later run on it. Runs before
-    /// upstream's chain reads user_version. Every upstream step from 14 is
-    /// guarded, and none of their names exists in the 0.6 port's schema,
-    /// so they apply in full.
-    pub(super) async fn bridge_zero_six_port(&self) -> Result<()> {
+    /// back to 13 so upstream's 14 and later run on it. Every upstream step
+    /// from 14 is guarded, and none of their names exists in the 0.6 port's
+    /// schema, so they apply in full.
+    async fn bridge_zero_six_port(&self) -> Result<()> {
         if lineage(self.read_conn()).await? == Lineage::Current {
             return Ok(());
         }
@@ -615,13 +652,15 @@ mod tests {
     }
 
     /// A fresh database ends at upstream's newest version with every fork
-    /// migration applied.
+    /// migration applied. This is also what fails when a rebase brings an
+    /// upstream migration without bumping [`UPSTREAM_SCHEMA_VERSION`], which
+    /// would otherwise refuse the build's own databases at the next start.
     #[tokio::test]
     async fn fresh_database_gets_upstream_and_fork_schema() -> Result<()> {
         let db = file_db().await?;
         db.migrate().await?;
 
-        assert_eq!(user_version(&db.conn).await?, 22);
+        assert_eq!(user_version(&db.conn).await?, UPSTREAM_SCHEMA_VERSION);
         assert_eq!(fork_schema_version(&db.conn).await?, FORK_SCHEMA_VERSION);
         assert_eq!(FORK_SCHEMA_VERSION as usize, ADDED_BY.len());
         assert_fork_schema(&db.conn).await?;
@@ -644,7 +683,7 @@ mod tests {
 
         db.migrate().await?;
 
-        assert_eq!(user_version(&db.conn).await?, 22);
+        assert_eq!(user_version(&db.conn).await?, UPSTREAM_SCHEMA_VERSION);
         assert_eq!(fork_schema_version(&db.conn).await?, FORK_SCHEMA_VERSION);
         assert_eq!(schema_signature(&db.conn).await?, expected);
         Ok(())
@@ -680,7 +719,7 @@ mod tests {
 
         db.migrate().await?;
 
-        assert_eq!(user_version(&db.conn).await?, 22);
+        assert_eq!(user_version(&db.conn).await?, UPSTREAM_SCHEMA_VERSION);
         assert_eq!(fork_schema_version(&db.conn).await?, FORK_SCHEMA_VERSION);
         assert_present(&db.conn, UPSTREAM_SINCE_13).await?;
         assert_fork_schema(&db.conn).await?;
@@ -739,7 +778,11 @@ mod tests {
 
             db.migrate().await?;
 
-            assert_eq!(user_version(&db.conn).await?, 22, "from {version}");
+            assert_eq!(
+                user_version(&db.conn).await?,
+                UPSTREAM_SCHEMA_VERSION,
+                "from {version}"
+            );
             assert_eq!(fork_schema_version(&db.conn).await?, FORK_SCHEMA_VERSION);
             assert_fork_schema(&db.conn).await?;
             assert_present(&db.conn, UPSTREAM_SINCE_13).await?;
@@ -759,7 +802,7 @@ mod tests {
         assert_eq!(lineage(&db.conn).await?, Lineage::Current);
 
         db.migrate().await?;
-        assert_eq!(user_version(&db.conn).await?, 22);
+        assert_eq!(user_version(&db.conn).await?, UPSTREAM_SCHEMA_VERSION);
         assert_present(&db.conn, UPSTREAM_SINCE_13).await?;
         Ok(())
     }
@@ -773,7 +816,7 @@ mod tests {
 
         db.migrate().await?;
 
-        assert_eq!(user_version(&db.conn).await?, 22);
+        assert_eq!(user_version(&db.conn).await?, UPSTREAM_SCHEMA_VERSION);
         assert_eq!(fork_schema_version(&db.conn).await?, FORK_SCHEMA_VERSION);
         assert_eq!(schema_signature(&db.conn).await?, before);
         Ok(())
@@ -790,7 +833,7 @@ mod tests {
         first?;
         second?;
 
-        assert_eq!(user_version(&db.conn).await?, 22);
+        assert_eq!(user_version(&db.conn).await?, UPSTREAM_SCHEMA_VERSION);
         assert_eq!(fork_schema_version(&db.conn).await?, FORK_SCHEMA_VERSION);
         assert_present(&db.conn, UPSTREAM_SINCE_13).await?;
         assert_eq!(count(&db.conn, "reviews").await?, 1);
@@ -818,6 +861,42 @@ mod tests {
         assert!(format!("{err:#}").contains("neither"), "{err:#}");
         assert_eq!(user_version(&db.conn).await?, 20);
         assert!(!table_has_column(&db.conn, "patchsets", "previous_patchset_id").await?);
+        Ok(())
+    }
+
+    /// A database a later release migrated is refused before anything is
+    /// written, on either counter.
+    #[tokio::test]
+    async fn newer_database_is_refused() -> Result<()> {
+        let db = file_db().await?;
+        db.migrate().await?;
+        let before = schema_signature(&db.conn).await?;
+
+        let newer = UPSTREAM_SCHEMA_VERSION + 1;
+        db.conn
+            .execute(&format!("PRAGMA user_version = {newer}"), ())
+            .await?;
+        let err = db.migrate().await.expect_err("newer upstream version");
+        assert!(format!("{err:#}").contains("newer than"), "{err:#}");
+        assert_eq!(user_version(&db.conn).await?, newer);
+
+        db.conn
+            .execute(
+                &format!("PRAGMA user_version = {UPSTREAM_SCHEMA_VERSION}"),
+                (),
+            )
+            .await?;
+        set_fork_schema_version(&db.conn, FORK_SCHEMA_VERSION + 1).await?;
+        let err = db.migrate().await.expect_err("newer fork version");
+        assert!(
+            format!("{err:#}").contains(FORK_SCHEMA_VERSION_KEY),
+            "{err:#}"
+        );
+        assert_eq!(
+            fork_schema_version(&db.conn).await?,
+            FORK_SCHEMA_VERSION + 1
+        );
+        assert_eq!(schema_signature(&db.conn).await?, before);
         Ok(())
     }
 
