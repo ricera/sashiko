@@ -2130,3 +2130,75 @@ handful of tokens, so treating it as written at worst gives the
 shorter-answer feedback to a response that mostly reasoned, which still
 asks the model to keep reasoning to its conclusions; the opposite mistake
 fails a stage that was making progress.
+
+## 9. Port to upstream 0.9
+
+This design was written for the fork on upstream 0.4/0.6 and carried onto
+upstream 0.9 commit by commit. Upstream had moved under several parts of it;
+where the port differs from the sections above, this section is what holds.
+Four decisions were taken again for 0.9 (2026-11-17).
+
+**Retry model (one row per patch).** Upstream reuses one review row for
+every attempt at a patch: a retry keeps the row In Review and clears what
+the last attempt recorded, only the last attempt writes Failed, and every
+completion is fenced by the patchset claim. The port keeps that rather than
+the fork's row per attempt (§3.8, §3.9), so:
+- `AttemptEnd` decides how an attempt ended as before, and
+  `conclude_attempt` turns it into a verdict: final, retry, or give up
+  (timeout, budget stop, any failure after the wind-down). A retried
+  attempt writes nothing final; the attempt that ends the patch writes the
+  row, with the patch outcome its failure carries (`Failed` or `TimedOut`).
+- What a replaced attempt did is kept in `reviews.earlier_attempts` (fork
+  migration 7): its number, reason, duration and unfinished stages.
+  Reclaiming the row for a new run clears it. The card lists them.
+- Stage timings, stopped stages and the promoted conversation are written
+  per attempt as before; the next attempt's reuse clears them.
+- The success path is upstream's, moved into helpers: related pre-existing
+  bug reservations, finding provenance, prior feedback resolutions, the
+  composed inline review, embargo-aware notifications and the pre-existing
+  bug hand-off, each superseded-row aware.
+
+**Interruptible is opt-in.** `StagePolicy::interruptible` defaults to
+false (§3.6 had true). Planning and the analysis stages of the Linux and
+Sashiko workflows, and the shared combined analysis stage, opt in through
+`StagePolicy::analysis`. Upstream's newer stages (deduplication,
+verification shards, prior attribution and feedback, related pre-existing,
+and four more projects' workflows) would otherwise have been interruptible,
+and stopping a required or FailFast stage fails the review. A test walks
+all six workflows and fails if an interruptible stage is required or in a
+FailFast group.
+
+**A final cut-off answer is not retried.** A cut-off answer that outlasts
+its per-turn retries ends with `OutputTruncated` as its root cause, which is
+Fatal, so local review stops instead of rerunning the patch.
+
+**A Partial patchset's PR comment.** Upstream posts a summary comment on
+the pull request when a patchset finishes, Failed ones included. A Partial
+patchset gets one too (§3.11 and D6 withheld it): a banner names the
+commits whose reviews ran out of time, each is shown with the findings of
+the stages that finished under a line saying so, and the comment never
+reads clean.
+
+**Other differences.**
+- The response cache's truncation rules sit in upstream's lookup, so a
+  resumed run's cross-model candidates skip a truncated entry too.
+- `DeadlineBudget` keeps upstream's activity tracker, which credits a
+  quota-gate wait only while no sibling request is in flight; it moves the
+  `ReviewDeadline`'s soft limit, and the I/O loop reads both limits through
+  the budget so a wait still running is credited first.
+- Upstream sends the worker no reply when a review exceeds its token
+  budget; the fork's fatal reply is not restored. Upstream's I/O loop takes
+  a queued stop first and again when the stream ends, so the budget race the
+  fork fixed with `stream_outcome` does not arise; the end-to-end test
+  remains.
+- `update_patch_status` stays a string, since upstream also writes
+  in-flight statuses through it; the reviewer writes final outcomes through
+  `set_patch_outcome(PatchOutcome)`, under the same guards.
+- A rerun or resubmission sets `Partial`, `TimedOut` and `Failed` patches
+  back to `Pending` in upstream's shared reset, rather than to NULL.
+- Upstream's lists of finished statuses gain `Partial` (and `TimedOut` for
+  patches): the cancel shield, the outbox claim check, the author demotion
+  rule, the embargo release queries, the release's email gate, and panic
+  containment, which keeps a salvaged review as it keeps a completed one.
+- The stored stages of a finished review are a list on its card; the live
+  stages are in the Review Map.
