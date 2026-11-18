@@ -2958,6 +2958,27 @@
                 + `<ul style="margin:6px 0 0; padding-left:20px;">${items}</ul></details>`;
         }
 
+        // The attempts a retry replaced, which the review row keeps because a
+        // retry reuses the row and clears what the attempt recorded on it:
+        // why each failed, how long it ran and the stages it left unfinished.
+        function renderEarlierAttempts(r) {
+            const attempts = Array.isArray(r.earlier_attempts) ? r.earlier_attempts : [];
+            if (attempts.length === 0) return '';
+            const items = attempts.map(a => {
+                const stopped = (Array.isArray(a && a.stopped) ? a.stopped : [])
+                    .map(st => `${String(st && st.stage != null ? st.stage : '?')} (${stageStopLabel(stageStopCause(st || {}))})`);
+                const ran = typeof (a && a.seconds) === 'number' ? ` after ${formatDuration(a.seconds)}` : '';
+                return `<li><strong>Attempt ${escapeHtml(String(Number(a && a.attempt) || '?'))}</strong>`
+                    + ` failed${escapeHtml(ran)}: <span title="${escapeHtml(String((a && a.reason) || ''))}">`
+                    + `${escapeHtml(summarizeReason((a && a.reason) || ''))}</span>`
+                    + (stopped.length ? `<div style="color:var(--text-muted);">Unfinished: ${escapeHtml(stopped.join(', '))}</div>` : '')
+                    + `</li>`;
+            }).join('');
+            return `<details class="earlier-attempts" style="margin:6px 0; font-size:0.9em;">`
+                + `<summary style="cursor:pointer; color:var(--text-muted);">Earlier attempts (${attempts.length})</summary>`
+                + `<ul style="margin:6px 0 0; padding-left:20px;">${items}</ul></details>`;
+        }
+
         function renderReviewCard(r, emailHtml = '') {
             const uniqueId = Math.random().toString(36).substr(2, 9);
             let displayResult = '';
@@ -3070,6 +3091,7 @@
                     </div>${referencesHtml}
                     ${showDetails ? `
                     ${runNotesHtml}
+                    ${renderEarlierAttempts(r)}
                     ${coverageHtml}
                     ${summaryHtml}
                     ${inlineHtml}

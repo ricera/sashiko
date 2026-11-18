@@ -53,6 +53,7 @@ const NAMES = [
     // Partial and timed-out reviews: the per-patch summary, the card's run
     // notes and its list of the stages that did not complete.
     'renderFindingsBadges', 'patchSummaryStatus', 'reviewRunNotes', 'renderStoppedStages',
+    'renderEarlierAttempts',
 ];
 
 // Defines the named functions in a scope of their own and returns them, so a
@@ -494,6 +495,40 @@ check('a summary that ignores Partial reviews is caught', partialChecks(ignoresP
 const cleanPartial = load({ ...sources, renderReviewCard:
     sources.renderReviewCard.replace("const partial = String(r.status || '').toLowerCase() === 'partial';", 'const partial = false;') });
 check('a card that calls a Partial review clean is caught', partialChecks(cleanPartial).length > 0);
+
+// ---- earlier attempts ------------------------------------------------------
+// A retry reuses the review row, so the attempts it replaced are kept as a
+// list on the row, and the card shows each: why it failed, how long it ran
+// and what it left unfinished.
+function earlierChecks(fns) {
+    const failed = [];
+    const expect = (name, cond) => { if (!cond) failed.push(name); };
+    const guard = f => { try { return String(f()); } catch (e) { return `THREW ${e}`; } };
+    const text = html => html.replace(/<[^>]*>/g, '').replaceAll('&amp;', '&');
+    const evil = '<img src=x onerror=alert(1)>';
+    const r = { id: 9, patch_id: 1, status: 'Reviewed', attempt: 3, earlier_attempts: [
+        { attempt: 1, reason: 'Tool error: worker exited\nmore', seconds: 125,
+          stopped: [{ stage: 'security', cause: 'error' }, { stage: 'locking', cause: 'interrupted' }] },
+        { attempt: 2, reason: evil, seconds: 5, stopped: [{ stage: evil, cause: 'cancelled' }] }] };
+    const list = guard(() => fns.renderEarlierAttempts(r));
+    expect('earlier: counts them', text(list).includes('Earlier attempts (2)'));
+    expect('earlier: each with its time and the first line of its reason',
+        text(list).includes('Attempt 1 failed after 2m 5s: Tool error: worker exited')
+        && !text(list).includes('more'));
+    expect('earlier: names what each stage stopped on',
+        text(list).includes('security (failed), locking (still running when the review stopped)'));
+    expect('earlier: escaped', !list.includes('<img') && list.includes('&lt;img'));
+    expect('earlier: nothing without any', guard(() => fns.renderEarlierAttempts({})) === '');
+    const card = guard(() => fns.renderReviewCard(r));
+    expect('earlier: on the card', text(card).includes('Earlier attempts (2)'));
+    return failed;
+}
+console.log('earlier attempts');
+const earlierFailures = earlierChecks(ctx);
+check('every earlier-attempt check passes', earlierFailures.length === 0, earlierFailures.join(', '));
+const noEarlier = load({ ...sources, renderReviewCard:
+    sources.renderReviewCard.replace('${renderEarlierAttempts(r)}', '') });
+check('a card that drops its earlier attempts is caught', earlierChecks(noEarlier).length > 0);
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL CHECKS PASSED');
 process.exit(failures ? 1 : 0);
