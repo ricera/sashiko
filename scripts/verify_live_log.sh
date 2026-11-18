@@ -61,22 +61,36 @@ PYEOF
 }
 
 # ------------------------------------------------------- stub OpenAI-ish model
-# Answers slowly so the review stays in flight long enough to observe, and
-# eventually returns the JSON shape a stage expects.
+# Answers slowly so the review stays in flight long enough to observe, with
+# the JSON shape each kind of stage expects, told apart by the field its
+# prompt asks for: the planner has to plan, or no stage would ever run.
 cat > "$WORKDIR/sashiko-stubai.py" <<'PYEOF'
 import json, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+PLAN = {
+    "relevant_stages": ["locking", "security"],
+    "stage_efforts": {s: "medium" for s in
+                      ["goal", "implementation", "execution-flow", "locking", "security"]},
+}
+
+def answer(request: bytes) -> dict:
+    if b"relevant_stages" in request:
+        return PLAN
+    if b"selected_prompts" in request:
+        return {"selected_prompts": []}
+    return {"concerns": [], "dismissed_concerns": []}
+
 class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("content-length", 0))
-        self.rfile.read(n)
+        request = self.rfile.read(n)
         time.sleep(3)                      # keep the review visibly running
         body = json.dumps({
             "id": "stub", "object": "chat.completion", "model": "stub",
             "choices": [{"index": 0, "finish_reason": "stop", "message": {
                 "role": "assistant",
-                "content": json.dumps({"concerns": [], "dismissed_concerns": []}),
+                "content": json.dumps(answer(request)),
             }}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         }).encode()
@@ -181,9 +195,32 @@ print(len(live))
 PYEOF
 }
 
+# What the live Review Map reads, exit 2 while not there yet: the review names
+# its patchset and patch, and the patch's activity entry carries the planned
+# stages, each with the label and rank its own row will have.
+check_map_contract() {
+    python3 - "$1" "$2" <<'PYEOF'
+import json, sys
+review = json.load(open(sys.argv[1]))
+activity = json.load(open(sys.argv[2]))
+if not review.get("patchset_ref") or not isinstance(review.get("patch_id"), int):
+    sys.exit(f"review lacks patchset_ref or patch_id: {review.get('patchset_ref')!r} {review.get('patch_id')!r}")
+mine = [e for e in activity.get("entries", []) if e.get("patch_id") == review["patch_id"]]
+patch = [e for e in mine if e.get("stage") is None]
+planned = patch[0].get("planned") if patch else None
+if not planned:
+    sys.exit(2)                                   # not planned yet
+for p in planned:
+    if not isinstance(p.get("stage"), str) or not isinstance(p.get("order"), int) or not p.get("stage_label"):
+        sys.exit(f"planned stage without a name, rank or label: {p}")
+print(len(planned))
+PYEOF
+}
+
 # ------------------------------------------- watch entries appear while running
 PEAK=0
 LIVE_SEEN=0
+MAP_SEEN=0
 STATUS=""
 for _ in $(seq 1 120); do
     COUNT=$(query "SELECT COUNT(*) FROM review_log_entries")
@@ -196,7 +233,7 @@ for _ in $(seq 1 120); do
         case "$KINDS" in ''|text) ;; *) fail "stage stored as $KINDS, not text" ;; esac
     fi
 
-    if [ "$COUNT" -gt 0 ] && [ "$LIVE_SEEN" -eq 0 ]; then
+    if [ "$COUNT" -gt 0 ] && { [ "$LIVE_SEEN" -eq 0 ] || [ "$MAP_SEEN" -eq 0 ]; }; then
         RID=$(query "SELECT review_id FROM review_log_entries ORDER BY id DESC LIMIT 1")
         PSID=$(query "SELECT patchset_id FROM reviews WHERE id = $RID")
         # By slug or message-id: the daemon refuses a patchset's number to an
@@ -206,12 +243,26 @@ for _ in $(seq 1 120); do
         if [ -n "$RID" ] && [ -n "$PSID" ] && [ -n "$PSREF" ] \
             && curl -fsS --max-time 4 "http://127.0.0.1:$PORT/api/review?id=$RID" > "$WORKDIR/review.json" \
             && curl -fsS --max-time 4 "http://127.0.0.1:$PORT/api/patchset/activity?id=$PSREF" > "$WORKDIR/activity.json"; then
-            N=$(check_live "$WORKDIR/review.json" "$WORKDIR/activity.json" 2>&1)
-            RC=$?
+            if [ "$LIVE_SEEN" -eq 0 ]; then
+                N=$(check_live "$WORKDIR/review.json" "$WORKDIR/activity.json" 2>&1)
+                RC=$?
+            else
+                RC=3                              # already seen; nothing to report
+            fi
+            if [ "$MAP_SEEN" -eq 0 ]; then
+                P=$(check_map_contract "$WORKDIR/review.json" "$WORKDIR/activity.json" 2>&1)
+                MRC=$?
+                if [ "$MRC" -eq 0 ]; then
+                    MAP_SEEN=1
+                    echo "PASS: the live map's inputs are served ($P planned stages, labelled and ranked)"
+                elif [ "$MRC" -ne 2 ]; then
+                    fail "live map contract: $P"
+                fi
+            fi
             if [ "$RC" -eq 0 ]; then
                 LIVE_SEEN=1
                 echo "PASS: /api/review served $N live_log entries shaped as messages, none in the activity route"
-            elif [ "$RC" -ne 2 ]; then
+            elif [ "$RC" -ne 2 ] && [ "$RC" -ne 3 ]; then
                 fail "live_log check: $N"
             fi
         fi
@@ -225,6 +276,7 @@ echo "peak live entries: $PEAK, final status: ${STATUS:-unknown}"
 [ "$PEAK" -gt 0 ] || fail "no log entries were streamed while the review ran"
 echo "PASS: conversation was streamed during the review, stages stored as text"
 [ "$LIVE_SEEN" -eq 1 ] || fail "review finished before live_log could be sampled"
+[ "$MAP_SEEN" -eq 1 ] || fail "the live map's planned stages were never served"
 
 # ----------------------------------------------------- cleared once it finishes
 sleep 3

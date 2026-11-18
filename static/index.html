@@ -1180,6 +1180,7 @@
         }
 
         async function router() {
+            viewGeneration++;
             const route = parseHash();
             const oldView = state.view;
             state.view = route.view;
@@ -2539,7 +2540,7 @@
                 }
                 if (errors.length > 0) return `<span class="text-error-bold">${escapeHtml(errors[0])}</span>`;
                 if (hasSkipped && !hasInProgress) return `<span style="color:var(--text-dim)" title="${escapeHtml(skippedReason)}">Skipped</span>`;
-                return '<span style="color:var(--text-dim)">In progress...</span>';
+                return liveStatusPlaceholder(patch);
             };
 
             const generalReviews = reviewsByPatch.get(null) || [];
@@ -2788,6 +2789,8 @@
                     }
                 }, 100);
             }
+            // Patches whose review is running get a live status line.
+            startPatchStatusPolling(id);
         }
 
         async function releasePatchsetEmbargo(id, btn) {
@@ -2942,6 +2945,11 @@
             const showDetails = s === 'reviewed' || s === 'finished' || s === 'failed' || s === 'skipped';
             // Outside the details block: a review still running, or one that was
             // cancelled, already has the record its worker sent early.
+            // A running review says what it is doing now, filled in by
+            // startPatchStatusPolling, and links to its live map.
+            const runningHtml = (r.status === 'Pending' || r.status === 'In Review') && r.id
+                ? ` ${liveStatusPlaceholder({ id: r.patch_id })} <a href="#/map/${encodeURIComponent(r.id)}" style="font-weight:600; margin-left:8px;">Live map →</a>`
+                : '';
             const referencesHtml = renderReviewReferences(r.reference_repos);
 
             return `
@@ -2955,7 +2963,7 @@
                         </div>
                         ` : `
                         <div class="review-meta-label">Status:</div>
-                        <div><span class="status-badge status-${statusRaw.replace(/ /g, '')}">${escapeHtml(statusRaw)}</span></div>
+                        <div><span class="status-badge status-${statusRaw.replace(/ /g, '')}">${escapeHtml(statusRaw)}</span>${runningHtml}</div>
                         `}
                     </div>${referencesHtml}
                     ${showDetails ? `
@@ -3631,6 +3639,364 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
         }
 
         // =====================================================================
+        // LIVE REVIEW PROGRESS
+        // =====================================================================
+        // A running review's stages, from the daemon's activity and live log:
+        // in full in the Review Map, and as one line per patch on the patchset
+        // page. Everything the worker names (stages, waits, reasons, messages)
+        // is data, and only ever reaches the page as escaped text.
+
+        // Bumped by the router on every navigation. A poll started by one page
+        // checks it before painting or rescheduling, so it never paints over
+        // the page the reader moved to, and stops instead of leaking a timer.
+        let viewGeneration = 0;
+        const LIVE_POLL_MS = 3000;
+
+        // Mirrors activity::format_duration on the server. Past roughly two
+        // minutes a bare second count stops being readable at a glance.
+        function formatDuration(seconds) {
+            const s = Math.max(0, Math.floor(Number(seconds) || 0));
+            if (s < 120) return `${s}s`;
+            if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+            return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m ${s % 60}s`;
+        }
+
+        // Mirrors activity::StageWait::describe on the server, switching on
+        // the same `on` tags. Falls back to the server's own description, so an
+        // unrecognised wait degrades to coarser wording rather than an empty
+        // cell. Returns plain text: callers escape it.
+        function describeStageWait(waiting, fallback) {
+            if (!waiting) return fallback || '';
+            switch (waiting.on) {
+                case 'model': return 'awaiting model';
+                case 'queued': return 'queued for a model slot';
+                case 'rate_limited':
+                    return `rate limited, retrying in ${Number(waiting.retry_in_seconds) || 0}s`;
+                case 'tools':
+                    return Array.isArray(waiting.names) && waiting.names.length
+                        ? `running ${waiting.names.join(', ')}`
+                        : 'running tools';
+                default: return fallback || '';
+            }
+        }
+
+        // Mirrors activity::summarize_reason on the server: the first line of
+        // an error chain carries the identifying part.
+        function summarizeReason(reason) {
+            const first = String(reason || '').split('\n')[0].trim();
+            if (!first) return 'no reason given';
+            return first.length > 140 ? first.slice(0, 140) + '…' : first;
+        }
+
+        // Orders stage rows by the pipeline rank the server sent as `order`,
+        // unranked (null) last. Compared with < and >, never by subtraction: a
+        // missing rank would give NaN, and a comparator returning NaN leaves
+        // rows in arrival order while looking as if it sorted them.
+        function compareStageRows(a, b) {
+            const rank = r => (typeof r.order === 'number' && Number.isFinite(r.order)) ? r.order : null;
+            const oa = rank(a);
+            const ob = rank(b);
+            if (oa === null && ob === null) return 0;
+            if (oa === null) return 1;
+            if (ob === null) return -1;
+            return oa < ob ? -1 : oa > ob ? 1 : 0;
+        }
+
+        // One patch's live state from the patchset's activity entries: its own
+        // entry (`patch`, what it is doing as a whole) and one row per stage,
+        // sorted. A stage the plan holds but that has not started is a
+        // `pending` row, so the table shows what is still to come.
+        function stageRowsFromActivity(entries, patchId) {
+            const mine = (Array.isArray(entries) ? entries : [])
+                .filter(e => e && (patchId == null || e.patch_id === patchId));
+            const patch = mine.find(e => e.stage == null && e.patch_id != null) || null;
+            const rows = mine.filter(e => e.stage != null).map(entry => {
+                const phase = entry.phase || {};
+                const base = { stage: entry.stage, order: entry.order, stage_label: entry.stage_label };
+                if (phase.kind === 'stage_done') {
+                    return { ...base, state: 'done', seconds: phase.seconds || 0, turns: phase.turns || 0 };
+                }
+                if (phase.kind === 'stage_failed') {
+                    return { ...base, state: 'stopped', reason: phase.reason || '', cancelled: !!phase.cancelled, age: entry.age_seconds || 0 };
+                }
+                return {
+                    ...base, state: 'running', age: entry.age_seconds || 0, idle: entry.idle_seconds || 0,
+                    turn: phase.turn || 0, max_turns: phase.max_turns || 0,
+                    waiting: phase.waiting, description: entry.description,
+                };
+            });
+            const seen = new Set(rows.map(r => r.stage));
+            for (const p of (patch && Array.isArray(patch.planned) ? patch.planned : [])) {
+                if (p && p.stage != null && !seen.has(p.stage)) {
+                    seen.add(p.stage);
+                    rows.push({ stage: p.stage, order: p.order, stage_label: p.stage_label, state: 'pending' });
+                }
+            }
+            return { patch, rows: rows.sort(compareStageRows) };
+        }
+
+        function liveStageLabel(row) {
+            return String(row.stage_label || row.stage || '?');
+        }
+
+        // The status, turns and time cells of one live row, as plain text.
+        function liveStageCells(row) {
+            switch (row.state) {
+                case 'done':
+                    return { status: 'done', turns: row.turns ? String(row.turns) : '—', time: formatDuration(row.seconds) };
+                case 'stopped':
+                    return {
+                        status: `${row.cancelled ? 'stopped' : 'failed'}: ${summarizeReason(row.reason)}`,
+                        turns: '—', time: row.age ? `${formatDuration(row.age)} ago` : '—',
+                    };
+                case 'pending':
+                    return { status: 'pending', turns: '—', time: '—' };
+                default: {
+                    const turns = row.max_turns ? `${row.turn || 0}/${row.max_turns}` : 'starting';
+                    let status = `running · ${describeStageWait(row.waiting, row.description)}`;
+                    // Age is how long the stage has run; idle, how long since it
+                    // last moved. Only the second can reveal a wedge.
+                    if ((row.idle || 0) > 300) status += ` · no progress for ${formatDuration(row.idle)}`;
+                    return { status, turns, time: formatDuration(row.age) };
+                }
+            }
+        }
+
+        // One summary row of the live stage table. `idx` is the row's position,
+        // the only thing written into a handler: a stage name never is.
+        function renderLiveStageRow(row, idx, expanded) {
+            const cells = liveStageCells(row);
+            const opens = row.state !== 'pending';
+            const colour = row.state === 'stopped' && !row.cancelled ? 'var(--status-failed)'
+                : row.state === 'pending' || row.state === 'done' ? 'var(--text-dim)' : 'inherit';
+            return `<tr id="rm-live-row-${idx}"${opens ? ` onclick="toggleLiveMapStage(${idx})" style="cursor:pointer;"` : ''}>`
+                + `<td><span id="rm-live-chevron-${idx}">${opens ? (expanded ? '▾' : '▸') : ''}</span> `
+                + `<span title="${escapeHtml(String(row.stage))}">${escapeHtml(liveStageLabel(row))}</span></td>`
+                + `<td style="color:${colour};">${escapeHtml(cells.status)}</td>`
+                + `<td style="text-align:right;">${escapeHtml(cells.turns)}</td>`
+                + `<td style="text-align:right;">${escapeHtml(cells.time)}</td></tr>`;
+        }
+
+        // Whether a review is still running: the daemon serves `live_log` only
+        // while a review has no final log.
+        function isReviewRunning(data) {
+            return !!data && (Array.isArray(data.live_log) || data.status === 'Pending' || data.status === 'In Review');
+        }
+
+        // The run a live log response belongs to: the lowest seq the daemon
+        // holds for the review. A rerun of the row numbers past the old run's
+        // seqs, so this changes when a new run starts.
+        function liveLogRunOf(data) {
+            const first = data ? data.live_log_first_seq : null;
+            return (typeof first === 'number' && Number.isFinite(first)) ? first : null;
+        }
+
+        // The highest numeric `seq` among `entries`, or -1.
+        function lastSeqOf(entries) {
+            return (Array.isArray(entries) ? entries : []).reduce(
+                (max, e) => (e && typeof e.seq === 'number' && Number.isFinite(e.seq) && e.seq > max ? e.seq : max),
+                -1);
+        }
+
+        // The live map's state, for the one review it shows.
+        let liveMap = null;
+
+        function toggleLiveMapStage(idx) {
+            if (!liveMap || !liveMap.rows[idx]) return;
+            const stage = liveMap.rows[idx].stage;
+            if (liveMap.expanded.has(stage)) liveMap.expanded.delete(stage);
+            else liveMap.expanded.add(stage);
+            paintLiveMap();
+        }
+
+        // Redraws the live map from `liveMap`. A stage's log is drawn once and
+        // then only appended to, so an entry the reader has opened stays open.
+        function paintLiveMap() {
+            const body = document.getElementById('rm-live-body');
+            if (!liveMap || !body) return;
+            const status = document.getElementById('rm-live-status');
+            if (status) {
+                const what = liveMap.patch && liveMap.patch.description ? liveMap.patch.description : 'waiting to start';
+                status.textContent = `${what} · updated ${new Date(liveMap.updated).toLocaleTimeString()}`;
+            }
+            const names = liveMap.rows.map(r => r.stage).join('\n');
+            if (names !== liveMap.paintedNames) {
+                liveMap.paintedNames = names;
+                liveMap.paintedLog = new Map();
+                body.innerHTML = liveMap.rows.length === 0
+                    ? '<div class="status-placeholder" style="padding:12px;">No stages yet: the review is screening or planning the patch.</div>'
+                    : `<table class="data-table" style="width:100%;"><thead><tr><th>Stage</th><th>Status</th><th style="text-align:right;">Turns</th><th style="text-align:right;">Time</th></tr></thead>`
+                      + liveMap.rows.map((r, i) => `<tbody id="rm-live-stage-${i}">${renderLiveStageRow(r, i, liveMap.expanded.has(r.stage))}`
+                          + `<tr id="rm-live-detail-${i}" style="display:${liveMap.expanded.has(r.stage) ? 'table-row' : 'none'};"><td colspan="4"><div id="rm-live-log-${i}"></div></td></tr></tbody>`).join('')
+                      + '</table>';
+            }
+            liveMap.rows.forEach((r, i) => {
+                const row = document.getElementById(`rm-live-row-${i}`);
+                if (row) row.outerHTML = renderLiveStageRow(r, i, liveMap.expanded.has(r.stage));
+                const detail = document.getElementById(`rm-live-detail-${i}`);
+                const open = liveMap.expanded.has(r.stage);
+                if (detail) detail.style.display = open ? 'table-row' : 'none';
+                const log = document.getElementById(`rm-live-log-${i}`);
+                if (!open || !log) return;
+                const entries = liveMap.log.filter(e => e && e.stage === r.stage);
+                const shown = liveMap.paintedLog.get(r.stage) || 0;
+                if (entries.length === 0 && shown === 0) {
+                    log.innerHTML = '<div class="status-placeholder" style="padding:8px;">No messages yet.</div>';
+                } else if (entries.length > shown) {
+                    if (shown === 0) log.innerHTML = '';
+                    const fresh = entries.slice(shown);
+                    log.insertAdjacentHTML('beforeend', renderInteractionLogEntries(fresh, `rm-live-${i}-${fresh[0].seq}-`));
+                }
+                liveMap.paintedLog.set(r.stage, entries.length);
+            });
+        }
+
+        // Polls the review and its patchset's activity while the review runs,
+        // and swaps in the finished map once it ends.
+        async function refreshLiveMap(generation) {
+            if (!liveMap || liveMap.generation !== generation || generation !== viewGeneration) return;
+            let finished = false;
+            try {
+                const res = await fetch(`/api/review?id=${encodeURIComponent(liveMap.id)}&after_seq=${liveMap.lastSeq}`);
+                if (generation !== viewGeneration) return;
+                if (res.ok) {
+                    const data = await res.json();
+                    if (!isReviewRunning(data)) {
+                        finished = true;
+                    } else {
+                        const fresh = Array.isArray(data.live_log) ? data.live_log : [];
+                        const run = liveLogRunOf(data);
+                        if (run !== liveMap.firstSeq) {
+                            // A new run: its entries are numbered past the old
+                            // run's, so this response holds all of them.
+                            liveMap.firstSeq = run;
+                            liveMap.log = fresh;
+                            liveMap.paintedNames = null;
+                        } else {
+                            liveMap.log = liveMap.log.concat(fresh);
+                        }
+                        liveMap.lastSeq = Math.max(liveMap.lastSeq, lastSeqOf(fresh));
+                    }
+                }
+                if (!finished && liveMap.patchsetRef) {
+                    const act = await fetch(`/api/patchset/activity?id=${encodeURIComponent(liveMap.patchsetRef)}`);
+                    if (generation !== viewGeneration) return;
+                    if (act.ok) {
+                        const { patch, rows } = stageRowsFromActivity((await act.json()).entries, liveMap.patchId);
+                        liveMap.patch = patch;
+                        liveMap.rows = rows;
+                    }
+                }
+            } catch (e) {
+                console.error('Live review map refresh failed', e);
+            }
+            if (generation !== viewGeneration) return;
+            if (finished) {
+                await renderReviewMapView(liveMap.id);
+                return;
+            }
+            liveMap.updated = Date.now();
+            paintLiveMap();
+            setTimeout(() => refreshLiveMap(generation), LIVE_POLL_MS);
+        }
+
+        // The Review Map of a review that is still running: its stages as they
+        // run, each opening onto its conversation so far, in place of the
+        // finished map, which replaces it when the review ends.
+        async function renderLiveReviewMap(id, data) {
+            const generation = viewGeneration;
+            const log = Array.isArray(data.live_log) ? data.live_log : [];
+            liveMap = {
+                id, generation,
+                patchsetRef: data.patchset_ref || null,
+                patchId: data.patch_id != null ? data.patch_id : null,
+                log, firstSeq: liveLogRunOf(data), lastSeq: lastSeqOf(log),
+                expanded: new Set(), rows: [], patch: null,
+                paintedNames: null, paintedLog: new Map(), updated: Date.now(),
+            };
+            document.getElementById('app').innerHTML = `
+                <div class="nav" style="display:flex; justify-content:space-between; align-items:center;">
+                    <a href="#/" onclick="event.preventDefault(); goBack();">← Back</a>
+                    <a href="#/log/${encodeURIComponent(id)}" style="font-weight:600; color:var(--text-dim);">View Raw Log →</a>
+                </div>
+                <h2>Review Map <span class="tag">running</span></h2>
+                <div style="margin-bottom:8px;">${escapeHtml(String(data.subject || ''))}</div>
+                <div id="rm-live-status" class="text-muted-sm" style="margin-bottom:12px;">waiting to start</div>
+                <div id="rm-live-body"><div class="loading">Loading...</div></div>
+                <p class="text-muted-sm" style="margin-top:16px;">Concern threads, verification and notes appear when the review finishes.</p>`;
+            await refreshLiveMap(generation);
+        }
+
+        // One line saying what a patch's review is doing now, from its live
+        // rows, or '' when the activity says nothing about it.
+        function patchLiveSummary(patch, rows) {
+            const all = Array.isArray(rows) ? rows : [];
+            const running = all.filter(r => r.state === 'running');
+            const done = all.filter(r => r.state === 'done').length;
+            const progress = all.length ? ` · ${done}/${all.length} stages done` : '';
+            if (running.length === 1) {
+                const r = running[0];
+                const turns = r.max_turns ? `turn ${r.turn || 0}/${r.max_turns}` : 'starting';
+                return `${liveStageLabel(r)} · ${turns} · ${describeStageWait(r.waiting, r.description)}${progress}`;
+            }
+            if (running.length > 1) {
+                const names = running.slice(0, 3)
+                    .map(r => liveStageLabel(r) + (r.max_turns ? ` ${r.turn || 0}/${r.max_turns}` : ''))
+                    .join(', ');
+                const more = running.length > 3 ? ` +${running.length - 3}` : '';
+                return `${running.length} stages running: ${names}${more}${progress}`;
+            }
+            if (patch && patch.description) return String(patch.description) + progress;
+            return '';
+        }
+
+        // The status cell of a patch whose review is running, filled in by
+        // startPatchStatusPolling. Carries the patch's id, a number.
+        function liveStatusPlaceholder(patch) {
+            const id = patch && Number.isFinite(Number(patch.id)) ? ` data-patch-id="${Number(patch.id)}"` : '';
+            return `<span class="live-patch-status"${id} style="color:var(--text-dim)">In progress...</span>`;
+        }
+
+        // Fills each running patch's status line on the patchset page from the
+        // patchset's activity until the patchset finishes, then redraws the
+        // page once so the results replace the lines.
+        let patchStatusReloadedFor = null;
+        function startPatchStatusPolling(patchsetRef) {
+            const generation = viewGeneration;
+            const tick = async () => {
+                if (generation !== viewGeneration) return;
+                const spans = document.querySelectorAll('.live-patch-status[data-patch-id]');
+                if (spans.length === 0) return;
+                let finished = false;
+                try {
+                    const res = await fetch(`/api/patchset/activity?id=${encodeURIComponent(patchsetRef)}`);
+                    if (generation !== viewGeneration) return;
+                    if (res.ok) {
+                        const act = await res.json();
+                        finished = !!act.finished;
+                        spans.forEach(span => {
+                            const { patch, rows } = stageRowsFromActivity(act.entries, Number(span.dataset.patchId));
+                            const text = patchLiveSummary(patch, rows);
+                            if (text) span.textContent = text;
+                        });
+                    }
+                } catch (e) {
+                    console.error('Patch status refresh failed', e);
+                }
+                if (generation !== viewGeneration) return;
+                if (finished) {
+                    if (patchStatusReloadedFor !== patchsetRef) {
+                        patchStatusReloadedFor = patchsetRef;
+                        router();
+                    }
+                    return;
+                }
+                setTimeout(tick, LIVE_POLL_MS);
+            };
+            tick();
+        }
+
+        // =====================================================================
         // REVIEW MAP VIEW (#/map/<id>)
         // =====================================================================
         let currentReviewMapState = {
@@ -3857,6 +4223,7 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
             const res = await fetch(`/api/review?id=${encodeURIComponent(id)}`);
             if (!res.ok) throw new Error('Review not found');
             const data = await res.json();
+            if (isReviewRunning(data)) return renderLiveReviewMap(id, data);
 
             let logs = [];
             if (Array.isArray(data.logs)) logs = data.logs;

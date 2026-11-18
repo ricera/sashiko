@@ -1,5 +1,5 @@
-// Checks the review card in the web UI and the line naming the reference
-// repositories each review had. More checks -- the live stage table, activity
+// Checks the review card in the web UI, the line naming the reference
+// repositories each review had, and the live progress of a running review. More checks -- the live stage table, activity
 // routing, the findings table -- come back as the features they cover are
 // ported.
 //
@@ -43,6 +43,10 @@ function grab(name) {
 const NAMES = [
     'escapeHtml', 'formatTokenCount', 'renderReviewReferences', 'renderReviewCard',
     'countFindingsBySeverity', 'renderCollapsibleBlock', 'toggleCollapsible', 'copyToClipboard',
+    // Live review progress, in the Review Map and on the patchset page.
+    'formatDuration', 'describeStageWait', 'summarizeReason', 'compareStageRows',
+    'stageRowsFromActivity', 'liveStageLabel', 'liveStageCells', 'renderLiveStageRow',
+    'isReviewRunning', 'liveLogRunOf', 'lastSeqOf', 'patchLiveSummary', 'liveStatusPlaceholder',
 ];
 
 // Defines the named functions in a scope of their own and returns them, so a
@@ -90,6 +94,9 @@ const noId = ctx.renderReviewCard({ status: 'Reviewed', patch_id: 10 });
 check('no link when there is no review to link to', !noId.includes('#/log/'), noId.slice(0, 300));
 const running = ctx.renderReviewCard({ id: 42, status: 'In Review', patch_id: 10 });
 check('a running review shows no token count', !running.includes('Tokens used'));
+check('a running review shows its live status line and map link',
+    running.includes('data-patch-id="10"') && running.includes('#/map/42'), running.slice(0, 600));
+check('a finished review has no live status line', !done.includes('live-patch-status'));
 check('empty findings read as no regressions',
     ctx.renderReviewCard({ id: 7, status: 'Reviewed', patch_id: 3,
         output: JSON.stringify({ findings: [] }) }).includes('No regressions'));
@@ -214,6 +221,118 @@ const unwired = load({ ...sources,
 check('a renderer that does not escape is caught', referenceChecks(unescaped).length > 0);
 check('a renderer that returns nothing is caught', referenceChecks(empty).length > 0);
 check('a card that drops the line is caught', referenceChecks(unwired).length > 0);
+
+// ---- live review progress -------------------------------------------------
+// One patch's activity as the server sends it: its own entry carrying the
+// plan, and a stage in each state.
+const activity = [
+    { key: 'patchset:7/patch:70', patch_id: 70, stage: null, description: 'running review stages',
+      phase: { kind: 'reviewing', attempt: 1, max_attempts: 3 },
+      planned: [
+          { stage: 'goal', stage_label: 'Goal', order: 0 },
+          { stage: 'locking', stage_label: 'Locking', order: 3 },
+          { stage: 'resource', stage_label: 'Resource Mgmt', order: 4 },
+          { stage: 'report', stage_label: 'Report', order: 12 },
+      ] },
+    { key: 'x', patch_id: 70, stage: 'locking', stage_label: 'Locking', order: 3, age_seconds: 130,
+      idle_seconds: 4, description: 'turn 6/20',
+      phase: { kind: 'stage', stage: 'locking', turn: 6, max_turns: 20, waiting: { on: 'model' } } },
+    { key: 'y', patch_id: 70, stage: 'goal', stage_label: 'Goal', order: 0,
+      phase: { kind: 'stage_done', stage: 'goal', seconds: 252, turns: 11 } },
+    { key: 'z', patch_id: 70, stage: 'odd', stage_label: null, order: null,
+      phase: { kind: 'stage_failed', stage: 'odd', reason: 'boom\nmore detail', cancelled: false },
+      age_seconds: 30 },
+    // Another patch of the same patchset, which must not leak into patch 70.
+    { key: 'w', patch_id: 71, stage: 'security', stage_label: 'Security', order: 5,
+      phase: { kind: 'stage', stage: 'security', turn: 1, max_turns: 20 } },
+];
+
+function liveChecks(fns) {
+    const failed = [];
+    const expect = (name, cond) => { if (!cond) failed.push(name); };
+    const safe = f => { try { return f(); } catch (e) { return { threw: String(e) }; } };
+
+    const { patch, rows } = safe(() => fns.stageRowsFromActivity(activity, 70)) || {};
+    const list = Array.isArray(rows) ? rows : [];
+    const byStage = new Map(list.map(r => [r.stage, r]));
+    expect('rows: only this patch', !byStage.has('security'));
+    expect('rows: the patch entry is kept apart', patch && patch.description === 'running review stages');
+    expect('rows: done', byStage.get('goal') && byStage.get('goal').state === 'done');
+    expect('rows: running', byStage.get('locking') && byStage.get('locking').state === 'running');
+    expect('rows: failed', byStage.get('odd') && byStage.get('odd').state === 'stopped');
+    expect('rows: a planned stage not started is pending',
+        byStage.get('resource') && byStage.get('resource').state === 'pending'
+        && byStage.get('report') && byStage.get('report').state === 'pending');
+    expect('rows: a started stage is not also pending',
+        list.filter(r => r.stage === 'locking').length === 1);
+    expect('rows: ordered by rank, unknown last',
+        list.map(r => r.stage).join(',') === 'goal,locking,resource,report,odd');
+    expect('rows: nothing for a patch with no activity',
+        (safe(() => fns.stageRowsFromActivity(activity, 99)) || {}).rows?.length === 0);
+
+    const cells = r => safe(() => fns.liveStageCells(r)) || {};
+    const run = cells(byStage.get('locking') || {});
+    expect('cells: running says turn and wait',
+        run.turns === '6/20' && /running · awaiting model/.test(run.status || '') && run.time === '2m 10s');
+    expect('cells: a stalled stage says so', /no progress for 6m 40s/.test(
+        cells({ state: 'running', idle: 400, max_turns: 0 }).status || ''));
+    expect('cells: done', cells(byStage.get('goal') || {}).status === 'done'
+        && cells(byStage.get('goal') || {}).time === '4m 12s');
+    expect('cells: failed shows the first line of the reason',
+        cells(byStage.get('odd') || {}).status === 'failed: boom');
+    expect('cells: pending', cells({ state: 'pending' }).status === 'pending');
+
+    const evil = '<img src=x onerror=alert(1)>';
+    const row = safe(() => fns.renderLiveStageRow({ stage: evil, stage_label: evil, state: 'stopped',
+        reason: evil, cancelled: false, age: 1 }, 3, false));
+    expect('row: escaped', typeof row === 'string' && !row.includes('<img') && row.includes('&lt;img'));
+    expect('row: only the index reaches a handler', typeof row === 'string'
+        && row.includes('toggleLiveMapStage(3)') && !/onclick="[^"]*img/.test(row));
+    const pending = safe(() => fns.renderLiveStageRow({ stage: 'report', stage_label: 'Report',
+        state: 'pending' }, 4, false));
+    expect('row: a pending stage has nothing to open',
+        typeof pending === 'string' && !pending.includes('onclick') && pending.includes('pending'));
+
+    const summary = safe(() => fns.patchLiveSummary(patch, list));
+    expect('summary: the running stage, its turn and wait, and progress',
+        summary === 'Locking · turn 6/20 · awaiting model · 1/5 stages done');
+    const many = ['a', 'b', 'c', 'd'].map((n, i) => ({ stage: n, stage_label: n.toUpperCase(),
+        state: 'running', turn: i + 1, max_turns: 9 }));
+    expect('summary: several running are listed, capped',
+        safe(() => fns.patchLiveSummary(null, many)) === '4 stages running: A 1/9, B 2/9, C 3/9 +1 · 0/4 stages done');
+    expect('summary: before any stage, the patch says what it is doing',
+        safe(() => fns.patchLiveSummary({ description: 'planning stages' }, [])) === 'planning stages');
+    expect('summary: nothing known, nothing said', safe(() => fns.patchLiveSummary(null, [])) === '');
+
+    expect('running: a live log means running', safe(() => fns.isReviewRunning({ status: 'Reviewed', live_log: [] })) === true);
+    expect('running: in review', safe(() => fns.isReviewRunning({ status: 'In Review' })) === true);
+    expect('running: a finished review is not', safe(() => fns.isReviewRunning({ status: 'Reviewed', logs: '[]' })) === false);
+
+    expect('cursor: last seq', safe(() => fns.lastSeqOf([{ seq: 3 }, { seq: 9 }, { seq: 'x' }])) === 9
+        && safe(() => fns.lastSeqOf(null)) === -1);
+    expect('cursor: run start', safe(() => fns.liveLogRunOf({ live_log_first_seq: 5 })) === 5
+        && safe(() => fns.liveLogRunOf({})) === null);
+
+    const slot = safe(() => fns.liveStatusPlaceholder({ id: 70 }));
+    expect('placeholder: carries the patch id', typeof slot === 'string' && slot.includes('data-patch-id="70"'));
+    const bad = safe(() => fns.liveStatusPlaceholder({ id: '"><img>' }));
+    expect('placeholder: a non-numeric id is left out',
+        typeof bad === 'string' && !bad.includes('data-patch-id') && !bad.includes('<img'));
+    return failed;
+}
+
+console.log('live review progress');
+const liveFailures = liveChecks(ctx);
+check('every live progress check passes', liveFailures.length === 0, liveFailures.join(', '));
+const noPending = load({ ...sources,
+    stageRowsFromActivity: sources.stageRowsFromActivity.replace("state: 'pending'", "state: 'running'") });
+const liveUnescaped = load({ ...sources,
+    renderLiveStageRow: sources.renderLiveStageRow.replaceAll('escapeHtml(', 'String(') });
+const noProgress = load({ ...sources,
+    patchLiveSummary: sources.patchLiveSummary.replace('stages done', 'stages') });
+check('rows that drop pending stages are caught', liveChecks(noPending).length > 0);
+check('a stage row that does not escape is caught', liveChecks(liveUnescaped).length > 0);
+check('a summary without progress is caught', liveChecks(noProgress).length > 0);
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL CHECKS PASSED');
 process.exit(failures ? 1 : 0);
