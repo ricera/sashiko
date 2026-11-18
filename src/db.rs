@@ -14136,6 +14136,19 @@ impl Database {
             .await
     }
 
+    /// The reviews of `patchset_id` that ran out of time and kept the
+    /// findings of the stages that finished, in the shape of
+    /// [`Self::get_completed_reviews_for_release`]. Only a pull request's
+    /// summary comment shows them, marked partial; nothing is emailed from
+    /// them.
+    pub async fn get_partial_reviews_for_comment(
+        &self,
+        patchset_id: i64,
+    ) -> Result<Vec<ReleaseReview>> {
+        self.query_reviews_for_release(patchset_id, None, ReviewStatus::Partial)
+            .await
+    }
+
     /// Lists the patches of `patchset_id` whose only finished pass
     /// inherited a clean verdict, as Message-ID and part index. A patch
     /// that a rerun has since reviewed is left to
@@ -14192,6 +14205,16 @@ impl Database {
         patchset_id: i64,
         patch_id_filter: Option<i64>,
     ) -> Result<Vec<ReleaseReview>> {
+        self.query_reviews_for_release(patchset_id, patch_id_filter, ReviewStatus::Reviewed)
+            .await
+    }
+
+    async fn query_reviews_for_release(
+        &self,
+        patchset_id: i64,
+        patch_id_filter: Option<i64>,
+        status: ReviewStatus,
+    ) -> Result<Vec<ReleaseReview>> {
         let _guard = if self.in_transaction {
             None
         } else {
@@ -14205,10 +14228,10 @@ impl Database {
                      FROM reviews r
                      JOIN patches p ON r.patch_id = p.id
                      JOIN messages m ON p.message_id = m.message_id
-                     WHERE r.patchset_id = ? AND r.patch_id = ? AND r.status = 'Reviewed'
+                     WHERE r.patchset_id = ? AND r.patch_id = ? AND r.status = ?
                      ORDER BY r.id DESC
                      LIMIT 1",
-                        libsql::params![patchset_id, patch_id],
+                        libsql::params![patchset_id, patch_id, status.as_str()],
                     )
                     .await?
             }
@@ -14219,9 +14242,9 @@ impl Database {
                      FROM reviews r
                      JOIN patches p ON r.patch_id = p.id
                      JOIN messages m ON p.message_id = m.message_id
-                     WHERE r.patchset_id = ? AND r.status = 'Reviewed'
+                     WHERE r.patchset_id = ? AND r.status = ?
                      ORDER BY p.part_index ASC, r.id ASC",
-                        libsql::params![patchset_id],
+                        libsql::params![patchset_id, status.as_str()],
                     )
                     .await?
             }

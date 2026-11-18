@@ -951,11 +951,18 @@ pub struct PatchReviewSummaryItem {
     pub subject: String,
     pub inline_review: Option<String>,
     pub failed: bool,
+    /// The review ran out of time: `inline_review` holds the findings of the
+    /// stages that finished, and the comment says its coverage is partial.
+    pub partial: bool,
 }
 
 /// Banner prefix emitted in forge PR comments when one or more commits failed
 /// to complete review.
 pub const INCOMPLETE_REVIEW_MARKER: &str = "⚠ **Review incomplete**";
+
+/// Banner prefix emitted in forge PR comments when the review of one or more
+/// commits ran out of time and kept the findings of the stages that finished.
+pub const PARTIAL_REVIEW_MARKER: &str = "⏱ **Partial review**";
 
 /// Return true when `body` was produced by `compose_pr_review_comment` for an
 /// incomplete review (banner immediately following the `### Sashiko review` header).
@@ -963,6 +970,21 @@ pub fn is_incomplete_pr_review_comment(body: &str) -> bool {
     body.split_once("\n\n").is_some_and(|(header, rest)| {
         header.starts_with("### Sashiko review") && rest.starts_with(INCOMPLETE_REVIEW_MARKER)
     })
+}
+
+/// The commits of `patches` as the banners list them: the first five by
+/// part, then how many more.
+fn list_commits(patches: &[&PatchReviewSummaryItem]) -> String {
+    let listed: Vec<String> = patches
+        .iter()
+        .take(5)
+        .map(|p| format!("`{}/{}`", p.part_index, p.total_parts))
+        .collect();
+    if patches.len() > 5 {
+        format!("{}, +{} more", listed.join(", "), patches.len() - 5)
+    } else {
+        listed.join(", ")
+    }
 }
 
 /// Maximum byte length of a GitHub issue/PR comment body (GitHub's hard limit
@@ -1000,6 +1022,8 @@ pub fn compose_pr_review_comment(
 
     let failed_patches: Vec<&PatchReviewSummaryItem> =
         patches.iter().filter(|p| p.failed).collect();
+    let partial_patches: Vec<&PatchReviewSummaryItem> =
+        patches.iter().filter(|p| p.partial).collect();
 
     let patches_with_findings: Vec<&PatchReviewSummaryItem> = patches
         .iter()
@@ -1011,7 +1035,13 @@ pub fn compose_pr_review_comment(
         })
         .collect();
 
-    if !patchset_failed && failed_patches.is_empty() && patches_with_findings.is_empty() {
+    // A partial review never reads as clean: the stages that did not finish
+    // may have found something.
+    if !patchset_failed
+        && failed_patches.is_empty()
+        && partial_patches.is_empty()
+        && patches_with_findings.is_empty()
+    {
         return format!(
             "{header}\n\n✓ **No issues found** across {commit_word}.\n\n[Full review log on {link_host}]({target_url})\n"
         );
@@ -1023,22 +1053,21 @@ pub fn compose_pr_review_comment(
 
     if !failed_patches.is_empty() {
         let failed_count = failed_patches.len();
-        let listed: Vec<String> = failed_patches
-            .iter()
-            .take(5)
-            .map(|p| format!("`{}/{}`", p.part_index, p.total_parts))
-            .collect();
-        let listed_str = if failed_count > 5 {
-            format!("{}, +{} more", listed.join(", "), failed_count - 5)
-        } else {
-            listed.join(", ")
-        };
+        let listed_str = list_commits(&failed_patches);
         out.push_str(&format!(
             "{INCOMPLETE_REVIEW_MARKER} — {failed_count} of {commit_word} failed to complete review ({listed_str}).\n\n"
         ));
     } else if patchset_failed {
         out.push_str(&format!(
             "{INCOMPLETE_REVIEW_MARKER} — review failed to complete.\n\n"
+        ));
+    }
+    if !partial_patches.is_empty() {
+        let partial_count = partial_patches.len();
+        let listed_str = list_commits(&partial_patches);
+        out.push_str(&format!(
+            "{PARTIAL_REVIEW_MARKER} — the review of {partial_count} of {commit_word} ran out of time ({listed_str}); \
+             the findings shown for them come only from the stages that finished.\n\n"
         ));
     }
 
@@ -1065,6 +1094,11 @@ pub fn compose_pr_review_comment(
             ),
         };
         out.push_str(&title_line);
+        if patch.partial {
+            out.push_str(
+                "*Partial review: from the stages that finished before the deadline.*\n\n",
+            );
+        }
 
         if let Some(inline) = patch.inline_review.as_deref() {
             out.push_str(inline.trim());
@@ -2288,6 +2322,63 @@ mod tests {
         );
     }
 
+    /// A commit whose review ran out of time shows the findings of the stages
+    /// that finished, marked partial, and the comment says so up front; it
+    /// never reads as clean, even when those stages found nothing.
+    #[test]
+    fn test_compose_pr_review_comment_partial_review() {
+        let item =
+            |part_index: usize, inline: Option<&str>, partial: bool| PatchReviewSummaryItem {
+                part_index,
+                total_parts: 2,
+                commit_id: None,
+                subject: format!("patch {part_index}"),
+                inline_review: inline.map(str::to_string),
+                failed: false,
+                partial,
+            };
+        let body = compose_pr_review_comment(
+            None,
+            2,
+            None,
+            &[
+                item(1, Some("a use after free"), true),
+                item(2, None, false),
+            ],
+            false,
+            "https://sashiko.example/#/patchset/x",
+        );
+        assert!(body.contains(PARTIAL_REVIEW_MARKER), "{body}");
+        assert!(
+            body.contains("1 of 2 commits ran out of time (`1/2`)"),
+            "{body}"
+        );
+        assert!(
+            body.contains("*Partial review: from the stages that finished"),
+            "{body}"
+        );
+        assert!(body.contains("a use after free"), "{body}");
+        assert!(!body.contains("No issues found"), "{body}");
+        assert!(
+            !is_incomplete_pr_review_comment(&body),
+            "a partial review did not fail"
+        );
+
+        let nothing_found = compose_pr_review_comment(
+            None,
+            1,
+            None,
+            &[item(1, None, true)],
+            false,
+            "https://sashiko.example/#/patchset/x",
+        );
+        assert!(
+            !nothing_found.contains("No issues found")
+                && nothing_found.contains(PARTIAL_REVIEW_MARKER),
+            "{nothing_found}"
+        );
+    }
+
     #[test]
     fn test_compose_pr_review_comment_clean() {
         let patches = vec![
@@ -2298,6 +2389,7 @@ mod tests {
                 subject: "first clean patch".to_string(),
                 inline_review: None,
                 failed: false,
+                partial: false,
             },
             PatchReviewSummaryItem {
                 part_index: 2,
@@ -2306,6 +2398,7 @@ mod tests {
                 subject: "second clean patch".to_string(),
                 inline_review: Some("No issues found.".to_string()),
                 failed: false,
+                partial: false,
             },
         ];
         let body = compose_pr_review_comment(
@@ -2336,6 +2429,7 @@ mod tests {
                 subject: "clean commit".to_string(),
                 inline_review: None,
                 failed: false,
+                partial: false,
             },
             PatchReviewSummaryItem {
                 part_index: 2,
@@ -2344,6 +2438,7 @@ mod tests {
                 subject: "commit with bug".to_string(),
                 inline_review: Some("Severity: HIGH\nMissing check on input buffer.".to_string()),
                 failed: false,
+                partial: false,
             },
         ];
         let body = compose_pr_review_comment(
@@ -2377,6 +2472,7 @@ mod tests {
                 subject: "first clean patch".to_string(),
                 inline_review: None,
                 failed: false,
+                partial: false,
             },
             PatchReviewSummaryItem {
                 part_index: 2,
@@ -2385,6 +2481,7 @@ mod tests {
                 subject: "failed commit".to_string(),
                 inline_review: None,
                 failed: true,
+                partial: false,
             },
             PatchReviewSummaryItem {
                 part_index: 3,
@@ -2393,6 +2490,7 @@ mod tests {
                 subject: "third clean patch".to_string(),
                 inline_review: Some("No issues found.".to_string()),
                 failed: false,
+                partial: false,
             },
         ];
         let body = compose_pr_review_comment(
@@ -2425,6 +2523,7 @@ mod tests {
                 subject: "timed out commit".to_string(),
                 inline_review: None,
                 failed: true,
+                partial: false,
             },
             PatchReviewSummaryItem {
                 part_index: 2,
@@ -2433,6 +2532,7 @@ mod tests {
                 subject: "commit with real bug".to_string(),
                 inline_review: Some("Severity: MEDIUM\nUnbounded retry loop.".to_string()),
                 failed: false,
+                partial: false,
             },
             PatchReviewSummaryItem {
                 part_index: 3,
@@ -2441,6 +2541,7 @@ mod tests {
                 subject: "clean commit".to_string(),
                 inline_review: None,
                 failed: false,
+                partial: false,
             },
         ];
         let body = compose_pr_review_comment(
@@ -2471,6 +2572,7 @@ mod tests {
                 subject: format!("patch {idx}"),
                 inline_review: None,
                 failed: true,
+                partial: false,
             })
             .collect();
         let body = compose_pr_review_comment(
@@ -2501,6 +2603,7 @@ mod tests {
                     "Check usage of `{INCOMPLETE_REVIEW_MARKER}` in src/forge.rs."
                 )),
                 failed: false,
+                partial: false,
             }],
             false,
             "https://sashiko.sashiko.dev/#/patchset/sashiko-701",
@@ -2517,6 +2620,7 @@ mod tests {
             subject: "clean commit".to_string(),
             inline_review: None,
             failed: false,
+            partial: false,
         }];
         let body = compose_pr_review_comment(
             None,

@@ -946,6 +946,13 @@ impl Reviewer {
         );
         let patch_statuses = ctx.db.get_patch_statuses_for_patchset(patchset.id).await?;
 
+        // A patch whose review ran out of time shows the findings of the
+        // stages that finished, marked partial, unless a full review of it
+        // has since completed.
+        let partial_reviews = Self::latest_completed_reviews_by_part(
+            ctx.db.get_partial_reviews_for_comment(patchset.id).await?,
+        );
+
         let total_parts = patchset.total_parts.unwrap_or(diffs.len() as u32) as usize;
         let mut series_summary: Option<String> = None;
         let mut items = Vec::new();
@@ -970,13 +977,21 @@ impl Reviewer {
                 patch_status,
                 "Failed" | "Failed To Apply" | "FailedToApply" | "error" | "Cancelled"
             );
+            let salvaged = (matching_review.is_none()
+                && patch_status == ReviewStatus::Partial.as_str())
+            .then(|| partial_reviews.iter().find(|r| r.patch_id == *patch_id))
+            .flatten();
+            let partial = salvaged.is_some();
             let failed = patch_failed
-                || (matching_review.is_none() && !matches!(patch_status, "Skipped" | "Reviewed"));
+                || (matching_review.is_none()
+                    && !partial
+                    && !matches!(patch_status, "Skipped" | "Reviewed"));
             let is_sha = msg_id.len() == 40 && msg_id.chars().all(|c| c.is_ascii_hexdigit());
             let inline_review = if failed {
                 None
             } else {
                 matching_review
+                    .or(salvaged)
                     .map(|r| r.inline_review.clone())
                     .filter(|s| {
                         let t = s.trim();
@@ -990,6 +1005,7 @@ impl Reviewer {
                 subject: subj.clone(),
                 inline_review,
                 failed,
+                partial,
             });
         }
 
@@ -3005,10 +3021,10 @@ impl Reviewer {
             patchset_id, final_status
         );
         Self::record_finished_patchset_metrics(ctx, patchset).await;
-        // A partial series is not announced as finished.
-        if final_status != ReviewStatus::Partial
-            && let Err(e) = Self::queue_forge_pr_comment(ctx, patchset, diffs).await
-        {
+        // A Partial series gets its comment too: it says which commits'
+        // reviews ran out of time and shows what the stages that finished
+        // found, so it never reads as clean.
+        if let Err(e) = Self::queue_forge_pr_comment(ctx, patchset, diffs).await {
             error!(
                 "Failed to queue forge PR comment for patchset {}: {}",
                 patchset_id, e
@@ -16136,11 +16152,28 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             )
             .await
         }
+
+        /// The body of the patchset's forge comment.
+        async fn forge_comment(&self) -> Result<String> {
+            let mut rows = self
+                .fixture
+                .ctx
+                .db
+                .read_conn()
+                .query(
+                    "SELECT body FROM forge_outbox WHERE patchset_id = ?",
+                    libsql::params![self.fixture.patchset_id],
+                )
+                .await?;
+            let row = rows.next().await?.context("no forge comment")?;
+            Ok(row.get(0)?)
+        }
     }
 
     /// A patchset with one Reviewed and one salvaged patch ends Partial. Its
     /// Reviewed patch is emailed as soon as it is reviewed, the salvaged one
-    /// is not, and no forge comment presents the series as fully reviewed.
+    /// is not, and its forge comment shows what the salvaged review found,
+    /// marked partial, so it never presents the series as fully reviewed.
     #[tokio::test]
     async fn test_a_patchset_with_a_salvaged_patch_ends_partial() -> Result<()> {
         let cut_short = json!([{
@@ -16165,10 +16198,14 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             run.emails_for(run.second).await? > 0,
             "the Reviewed patch is emailed"
         );
-        assert_eq!(
-            run.forge_comments().await?,
-            0,
-            "no forge comment for a Partial series"
+        assert_eq!(run.forge_comments().await?, 1);
+        let comment = run.forge_comment().await?;
+        assert!(
+            comment.contains(crate::forge::PARTIAL_REVIEW_MARKER)
+                && comment.contains("ran out of time (`1/2`)")
+                && comment.contains("the inline review")
+                && !comment.contains("No issues found"),
+            "{comment}"
         );
         Ok(())
     }
@@ -16227,7 +16264,11 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             run.emails_for(run.second).await? > 0,
             "the Reviewed patch is emailed"
         );
-        assert_eq!(run.forge_comments().await?, 0);
+        assert_eq!(
+            run.forge_comments().await?,
+            1,
+            "the comment queued under the embargo is released with it"
+        );
         assert!(due(now).await?.is_none(), "the embargo was not cleared");
         assert_eq!(run.stored_status().await?.as_deref(), Some("Partial"));
         Ok(())
@@ -16292,7 +16333,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
 
     /// A patchset whose only incomplete patch was salvaged, processed again
     /// as after a restart, reviews no patch again and ends Partial again: it
-    /// is not upgraded to Reviewed, so it still announces nothing.
+    /// is not upgraded to Reviewed, and its one comment is not posted twice.
     #[tokio::test]
     async fn test_a_restarted_patchset_with_a_salvaged_patch_ends_partial_again() -> Result<()> {
         let cut_short = json!([{"stage": "security", "reason": "r", "cause": "cut_short"}]);
@@ -16317,12 +16358,12 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             assert_eq!(patch_status(db, patch_id).await?.as_deref(), Some(status));
         }
         assert_eq!(run.emails_for(run.second).await?, emailed, "emailed twice");
-        assert_eq!(run.forge_comments().await?, 0);
+        assert_eq!(run.forge_comments().await?, 1, "commented twice");
         Ok(())
     }
 
-    /// A fully reviewed patchset queues its forge comment, which shows the
-    /// comment is withheld, not merely absent, from the Partial ones.
+    /// A fully reviewed patchset queues its forge comment, with no partial
+    /// marker, which shows the marker on a Partial patchset's is earned.
     #[tokio::test]
     async fn test_a_fully_reviewed_patchset_queues_its_forge_comment() -> Result<()> {
         let reviewing =
@@ -16332,6 +16373,11 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         assert_eq!(run.final_status, Some(ReviewStatus::Reviewed));
         assert_eq!(run.stored_status().await?.as_deref(), Some("Reviewed"));
         assert_eq!(run.forge_comments().await?, 1);
+        let comment = run.forge_comment().await?;
+        assert!(
+            !comment.contains(crate::forge::PARTIAL_REVIEW_MARKER),
+            "{comment}"
+        );
         Ok(())
     }
 
