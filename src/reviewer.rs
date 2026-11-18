@@ -13213,14 +13213,25 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         script: &str,
         configure: impl FnOnce(&mut Settings),
     ) -> Result<WorkerReview> {
-        review_patch_with_worker_while(script, configure, |_, _| async { Ok(()) }).await
+        review_patch_with_provider(script, Arc::new(MockProvider), configure).await
     }
 
-    /// As [`review_patch_with_worker`], running `during` alongside the review
-    /// with the database and the patchset's id, to act on the review while
-    /// its worker runs.
+    /// As [`review_patch_with_worker`], with `provider` answering the
+    /// worker's AI requests.
+    async fn review_patch_with_provider(
+        script: &str,
+        provider: Arc<dyn AiProvider>,
+        configure: impl FnOnce(&mut Settings),
+    ) -> Result<WorkerReview> {
+        review_patch_with_worker_while(script, provider, configure, |_, _| async { Ok(()) }).await
+    }
+
+    /// As [`review_patch_with_provider`], running `during` alongside the
+    /// review with the database and the patchset's id, to act on the review
+    /// while its worker runs.
     async fn review_patch_with_worker_while<F, Fut>(
         script: &str,
+        provider: Arc<dyn AiProvider>,
         configure: impl FnOnce(&mut Settings),
         during: F,
     ) -> Result<WorkerReview>
@@ -13247,7 +13258,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             baseline_registry: Arc::new(BaselineRegistry::new(Path::new("."), None, None)?),
             quota_manager: Arc::new(QuotaManager::new()),
             target_review_count: 1,
-            provider: Arc::new(MockProvider),
+            provider,
             worker_overrides: WorkerSubprocessOverrides::default(),
             activity: activity.clone(),
             worker_program: Some(bin_path),
@@ -13597,6 +13608,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
 
         let run = review_patch_with_worker_while(
             &script,
+            Arc::new(MockProvider),
             |s| s.review.max_retries = 0,
             cancel_once_streamed,
         )
@@ -13678,6 +13690,79 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             .map(|row| row.get::<String>(0))
             .transpose()?;
         assert_eq!(patch_status.as_deref(), Some("Failed"));
+        Ok(())
+    }
+
+    /// The status the patch's row holds, or `None` when it has none.
+    async fn patch_status(db: &Database, patch_id: i64) -> Result<Option<String>> {
+        db.read_conn()
+            .query(
+                "SELECT status FROM patches WHERE id = ?",
+                libsql::params![patch_id],
+            )
+            .await?
+            .next()
+            .await?
+            .map(|row| row.get::<Option<String>>(0))
+            .transpose()
+            .map(Option::flatten)
+            .map_err(Into::into)
+    }
+
+    /// A review stopped at its token budget is not tried again, however many
+    /// retries remain: each attempt starts with fresh token counts, so a
+    /// retry would spend the budget again. The row gets the daemon's record
+    /// of what the attempt did, as any review without a worker's own does.
+    #[tokio::test]
+    async fn test_a_review_over_its_token_budget_is_not_retried() -> Result<()> {
+        let mut lines = stage_reaching("security", 1);
+        lines.push(streamed(Some("security"), "reading the copy loop"));
+        lines.push(
+            json!({"type": "ai_request", "payload": {"messages": [{"role": "user", "content": "go on"}]}})
+                .to_string(),
+        );
+        // The worker reads the daemon's error reply, then waits for its input
+        // to close, which happens once the daemon has stopped the attempt.
+        let script = worker_reporting_then(&lines, "read -r _reply\nread -r _eof\nexit 1\n");
+        let provider = Arc::new(MockProviderWithUsage {
+            prompt_tokens: 1000,
+            completion_tokens: 100,
+            cached_tokens: 0,
+        });
+
+        let run = review_patch_with_provider(&script, provider, |s| {
+            s.review.max_total_tokens = 500;
+            s.review.max_retries = 2;
+        })
+        .await?;
+        assert!(matches!(run.result, PatchResult::ReviewFailed));
+
+        let reviews = review_rows(&run.db, run.patch_id).await?;
+        assert_eq!(reviews.len(), 1, "one attempt only: {reviews:?}");
+        let review = &reviews[0];
+        assert_eq!(review["status"], "Failed");
+        assert_eq!(review["attempt"], 1, "{review}");
+        assert!(
+            review["result"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("Tool error: Token budget exceeded")),
+            "the reason reads as before: {review}"
+        );
+        let failures = recorded_failures(review);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(
+            (failures[0].0.as_str(), failures[0].1.as_str()),
+            ("security", "interrupted")
+        );
+        assert_eq!(
+            recorded_log(review),
+            promoted(&[(Some("security"), "reading the copy loop")]),
+            "{review}"
+        );
+        assert_eq!(
+            patch_status(&run.db, run.patch_id).await?.as_deref(),
+            Some("Failed")
+        );
         Ok(())
     }
 
