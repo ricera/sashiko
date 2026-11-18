@@ -3598,6 +3598,7 @@ impl Reviewer {
             // Owned here rather than by the run, so what it saw of the stages
             // outlives a run that ended in an error.
             let mut stages = crate::activity::StageTracker::new(ctx.activity.clone());
+            let attempt_started = Instant::now();
             let run = run_review_tool(
                 ctx.worker_program.as_deref(),
                 patchset_id,
@@ -3658,8 +3659,17 @@ impl Reviewer {
 
             match Self::conclude_attempt(ctx, &patch, review_id, end, trace).await? {
                 AttemptVerdict::Final(result) => return Ok(result),
-                AttemptVerdict::Retry(_) if retries < max_retries => {
+                AttemptVerdict::Retry(failure) if retries < max_retries => {
                     retries += 1;
+                    Self::record_earlier_attempt(
+                        ctx,
+                        review_id,
+                        retries,
+                        &failure,
+                        attempt_started.elapsed(),
+                        &stages,
+                    )
+                    .await;
                     // Keep the review row In Review and hand it to the next
                     // attempt so an intermediate retry never writes a Failed row
                     // that would poison prior_final_outcome() on crash recovery.
@@ -4072,6 +4082,40 @@ impl Reviewer {
             .set_patch_outcome(patch.patch_id, PatchOutcome::Partial)
             .await?;
         Ok(AttemptVerdict::Final(PatchResult::Partial))
+    }
+
+    /// Keeps what attempt `attempt` did on its review row before a retry
+    /// reuses the row and clears it: why it failed, how long it ran and the
+    /// stages it left unfinished. Best effort, as the record is history.
+    async fn record_earlier_attempt(
+        ctx: &ReviewContext,
+        review_id: i64,
+        attempt: u32,
+        failure: &AttemptFailure,
+        ran: std::time::Duration,
+        stages: &crate::activity::StageTracker,
+    ) {
+        let project = ctx.settings.project.kind.unwrap_or_default();
+        let mut stopped = stages.stopped();
+        stopped.sort_by_cached_key(|f| pipeline_position(project, &f.stage));
+        let entry = crate::api::EarlierAttempt {
+            attempt,
+            reason: failure.reason.clone(),
+            seconds: ran.as_secs(),
+            stopped: stopped
+                .into_iter()
+                .map(|f| crate::api::StoppedStage {
+                    stage: f.stage,
+                    cause: f.cause,
+                })
+                .collect(),
+        };
+        if let Err(e) = ctx.db.append_earlier_attempt(review_id, &entry).await {
+            warn!(
+                "Failed to keep attempt {} of review {} before its retry: {}",
+                attempt, review_id, e
+            );
+        }
     }
 
     /// Marks the review row and the patch Failed once no attempt is left.
@@ -15018,6 +15062,26 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         assert_eq!(
             reviews[0]["attempt"], 2,
             "an error output is retried as before"
+        );
+        // The retry cleared what the first attempt recorded on the row, so
+        // the row keeps it among its earlier attempts.
+        let earlier: Vec<crate::api::EarlierAttempt> =
+            serde_json::from_value(reviews[0]["earlier_attempts"].clone())?;
+        assert_eq!(earlier.len(), 1, "{}", reviews[0]);
+        assert_eq!(earlier[0].attempt, 1);
+        assert_eq!(earlier[0].reason, "boom");
+        let stopped: Vec<(&str, crate::workflow::StageStopCause)> = earlier[0]
+            .stopped
+            .iter()
+            .map(|s| (s.stage.as_str(), s.cause))
+            .collect();
+        assert_eq!(
+            stopped,
+            [
+                ("locking", crate::workflow::StageStopCause::Interrupted),
+                ("security", crate::workflow::StageStopCause::Error),
+            ],
+            "in pipeline order"
         );
         for review in &reviews {
             assert_eq!(review["status"], "Failed", "{review}");

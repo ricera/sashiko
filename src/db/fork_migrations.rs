@@ -33,13 +33,14 @@ const FORK_SCHEMA_VERSION_KEY: &str = "fork_schema_version";
 /// The fork's migrations, in the order deployed databases applied them. A
 /// migration's version is its position plus one, so a new one goes at the
 /// end and none is ever reordered or removed.
-const FORK_MIGRATIONS: [ForkMigration; 6] = [
+const FORK_MIGRATIONS: [ForkMigration; 7] = [
     ForkMigration::ReviewReferenceRepos,
     ForkMigration::ReviewActivityAndTiming,
     ForkMigration::ReviewLogEntries,
     ForkMigration::PatchsetsMrBody,
     ForkMigration::FindingsPrior,
     ForkMigration::PatchsetsB4CoverLetter,
+    ForkMigration::ReviewEarlierAttempts,
 ];
 
 /// The fork schema version [`Database::migrate`] leaves a database at.
@@ -59,6 +60,8 @@ enum ForkMigration {
     FindingsPrior,
     /// patchsets.b4_cover_letter (019).
     PatchsetsB4CoverLetter,
+    /// reviews.earlier_attempts, new with the port to upstream 0.9.
+    ReviewEarlierAttempts,
 }
 
 impl ForkMigration {
@@ -70,6 +73,7 @@ impl ForkMigration {
             Self::PatchsetsMrBody => "pull request descriptions",
             Self::FindingsPrior => "links to earlier findings",
             Self::PatchsetsB4CoverLetter => "b4 tracker cover letters",
+            Self::ReviewEarlierAttempts => "earlier review attempts",
         }
     }
 
@@ -151,6 +155,16 @@ impl ForkMigration {
                 add_column_if_missing(tx, "patchsets", "b4_cover_letter", "TEXT").await?;
                 tx.execute_batch(include_str!(
                     "../migrations/fork/006_patchsets_b4_cover_letter.sql"
+                ))
+                .await?;
+            }
+            Self::ReviewEarlierAttempts => {
+                // JSON array of what each earlier attempt did, which a retry
+                // that reuses the row would otherwise erase; NULL until the
+                // first retry.
+                add_column_if_missing(tx, "reviews", "earlier_attempts", "TEXT").await?;
+                tx.execute_batch(include_str!(
+                    "../migrations/fork/007_review_earlier_attempts.sql"
                 ))
                 .await?;
             }
@@ -507,7 +521,7 @@ mod tests {
     /// What each fork migration adds, by position in [`FORK_MIGRATIONS`].
     /// Within a migration, indexes come before the table or column they are
     /// on, so dropping in this order always succeeds.
-    const ADDED_BY: [&[Added]; 6] = [
+    const ADDED_BY: [&[Added]; 7] = [
         &[Added::Column("reviews", "reference_repos")],
         &[
             Added::Index("idx_patchset_activity_patchset"),
@@ -528,6 +542,7 @@ mod tests {
         ],
         &[Added::Column("findings", "prior")],
         &[Added::Column("patchsets", "b4_cover_letter")],
+        &[Added::Column("reviews", "earlier_attempts")],
     ];
 
     /// Upstream's objects from its migrations 14 to 24, one per migration.
@@ -582,14 +597,19 @@ mod tests {
     }
 
     /// Drops what fork migrations `kept + 1` onward added, newest first.
+    async fn strip_fork_migrations_after(db: &Database, kept: u32) -> Result<()> {
+        strip_fork_migrations_between(db, kept, ADDED_BY.len()).await
+    }
+
+    /// Drops what fork migrations `kept + 1` to `last` added, newest first.
     ///
     /// Runs in a write transaction, as the migrations do. Another
     /// connection's copy of the schema can predate them, and ALTER TABLE
     /// DROP COLUMN looks its column up in that copy before SQLite notices
     /// the schema changed.
-    async fn strip_fork_migrations_after(db: &Database, kept: u32) -> Result<()> {
+    async fn strip_fork_migrations_between(db: &Database, kept: u32, last: usize) -> Result<()> {
         let tx = db.begin_immediate_transaction().await?;
-        for objects in ADDED_BY.iter().skip(kept as usize).rev() {
+        for objects in ADDED_BY[..last].iter().skip(kept as usize).rev() {
             for object in *objects {
                 let statement = match *object {
                     Added::Column(table, column) => {
@@ -623,12 +643,16 @@ mod tests {
     /// The schema of a deployed database migrated by the 0.6 port to 19.
     const FORK_V19_SCHEMA: &str = include_str!("testdata/fork_v19_schema.sql");
 
+    /// The fork migrations the 0.6 port had, all of them in that schema. The
+    /// ones after them are new with the port to 0.9.
+    const ZERO_SIX_PORT_FORK_MIGRATIONS: usize = 6;
+
     /// A database the 0.6 port migrated to `version`, 14 to 19, with one row
     /// in each table whose rows the bridge must keep.
     async fn zero_six_port_db(version: u32) -> Result<FileDb> {
         let db = file_db().await?;
         db.conn.execute_batch(FORK_V19_SCHEMA).await?;
-        strip_fork_migrations_after(&db, version - 13).await?;
+        strip_fork_migrations_between(&db, version - 13, ZERO_SIX_PORT_FORK_MIGRATIONS).await?;
         db.conn
             .execute(&format!("PRAGMA user_version = {version}"), ())
             .await?;

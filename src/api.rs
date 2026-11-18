@@ -194,6 +194,30 @@ impl LiveLogEntry {
     }
 }
 
+/// What one earlier attempt at a review did, kept on the review row because
+/// a retry reuses the row and clears what the last attempt recorded on it
+/// (`reviews.earlier_attempts`, oldest first).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EarlierAttempt {
+    /// Which attempt it was, 1-based.
+    pub attempt: u32,
+    /// Why it ended: the reason its row would have kept, had it been the
+    /// patch's last attempt.
+    pub reason: String,
+    /// How long it ran, in seconds.
+    pub seconds: u64,
+    /// The stages it left unfinished, and what stopped each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped: Vec<StoppedStage>,
+}
+
+/// A stage an attempt left unfinished, and what stopped it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StoppedStage {
+    pub stage: String,
+    pub cause: crate::workflow::StageStopCause,
+}
+
 #[derive(Deserialize)]
 pub struct BugQuery {
     pub id: Option<i64>,

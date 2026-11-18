@@ -1,0 +1,11 @@
+-- What each earlier attempt at a review did, stored in
+-- reviews.earlier_attempts as a JSON array, oldest first: the attempt's
+-- number, why it ended, how long it ran and the stages it left unfinished.
+-- A retry reuses the review row and clears what the last attempt recorded on
+-- it, so without this an attempt that failed and was retried left no trace.
+-- NULL until a retry adds the first entry; reclaiming the row for a new run
+-- sets it back to NULL.
+--
+-- The column is added from Rust, only when it is missing, like fork 4's to
+-- 6's: ALTER TABLE has no IF NOT EXISTS. Nothing else in this migration
+-- needs a statement, so this file holds none.

@@ -89,6 +89,7 @@ the order the deployed databases applied them:
 | 4 | `fork/004_patchsets_mr_body.sql` | 017 |
 | 5 | `fork/005_findings_prior.sql` | 018 |
 | 6 | `fork/006_patchsets_b4_cover_letter.sql` | 019 |
+| 7 | `fork/007_review_earlier_attempts.sql` | new: `reviews.earlier_attempts`, from the timeout port's row reuse (D3) |
 
 All six land in this step, in this order, even though the features that use
 them are ported later. The deployed databases applied them in this order,

@@ -4033,7 +4033,8 @@ impl Database {
                         inherited_from_review_id = NULL, baseline_commit = NULL,
                         cheap = 0, stages = NULL,
                         stage_failures = NULL, stage_durations = NULL,
-                        duration_seconds = NULL, attempt = NULL
+                        duration_seconds = NULL, attempt = NULL,
+                        earlier_attempts = NULL
                   WHERE id = (
                       SELECT id FROM reviews
                        WHERE patchset_id = ?
@@ -12095,7 +12096,7 @@ impl Database {
                     r.result_description, r.status, r.inline_review, {},
                     ai.tokens_in, ai.tokens_out, r.patch_id, r.id, ai.tokens_cached,
                     r.reference_repos, r.stage_failures, r.attempt, r.duration_seconds,
-                    r.stage_durations
+                    r.stage_durations, r.earlier_attempts
              FROM reviews r
              LEFT JOIN ai_interactions ai ON r.interaction_id = ai.id
              WHERE r.patchset_id = ? AND (r.patch_id IS NULL OR r.patch_id IN ({}))
@@ -12123,13 +12124,15 @@ impl Database {
                 "id": r.get::<i64>(10)?,
                 "tokens_cached": r.get::<Option<u32>>(11)?,
                 "reference_repos": stored_json(r.get::<Option<String>>(12)?),
-                // Which stages did not complete, which retry produced the
-                // row, how long it took and each stage's share. Selected by
-                // every review query alike, so no view silently lacks them.
+                // Which stages did not complete, how many attempts the row
+                // took and what the earlier ones did, how long it took and
+                // each stage's share. Selected by every review query alike,
+                // so no view silently lacks them.
                 "stage_failures": stored_json(r.get::<Option<String>>(13)?),
                 "attempt": r.get::<Option<i64>>(14)?,
                 "duration_seconds": r.get::<Option<i64>>(15)?,
                 "stage_durations": stored_json(r.get::<Option<String>>(16)?),
+                "earlier_attempts": stored_json(r.get::<Option<String>>(17)?),
                 "model": model_name,
                 "provider": provider,
                 "prompts_hash": prompts_git_hash,
@@ -12935,7 +12938,7 @@ impl Database {
                             (SELECT pt.message_id FROM patches pt WHERE pt.patchset_id = r.patchset_id ORDER BY pt.part_index ASC, pt.id ASC LIMIT 1)
                         ),
                         r.reference_repos, r.stage_failures, r.attempt, r.duration_seconds,
-                        r.stage_durations
+                        r.stage_durations, r.earlier_attempts
              FROM reviews r
              LEFT JOIN ai_interactions ai ON r.interaction_id = ai.id
              LEFT JOIN baselines b ON r.baseline_id = b.id
@@ -12978,13 +12981,15 @@ impl Database {
                 "embargo_until": r.get::<Option<i64>>(21).ok(),
                 "patchset_ref": r.get::<Option<String>>(22).ok(),
                 "reference_repos": stored_json(r.get::<Option<String>>(23).ok().flatten()),
-                // Which stages did not complete, which retry produced the
-                // row, how long it took and each stage's share. Selected by
-                // every review query alike, so no view silently lacks them.
+                // Which stages did not complete, how many attempts the row
+                // took and what the earlier ones did, how long it took and
+                // each stage's share. Selected by every review query alike,
+                // so no view silently lacks them.
                 "stage_failures": stored_json(r.get::<Option<String>>(24).ok().flatten()),
                 "attempt": r.get::<Option<i64>>(25).ok().flatten(),
                 "duration_seconds": r.get::<Option<i64>>(26).ok().flatten(),
                 "stage_durations": stored_json(r.get::<Option<String>>(27).ok().flatten()),
+                "earlier_attempts": stored_json(r.get::<Option<String>>(28).ok().flatten()),
                 "bugs": bugs_json,
             })))
         } else {
@@ -13035,6 +13040,26 @@ impl Database {
         self.execute(
             "UPDATE reviews SET attempt = ? WHERE id = ?",
             libsql::params![attempt, review_id],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Adds what an attempt that a retry is about to replace did to the end of
+    /// the review's earlier attempts. A retry reuses the row and clears what
+    /// the last attempt recorded on it, so this is the attempt's only record.
+    /// Reclaiming the row for a new run clears the list.
+    pub async fn append_earlier_attempt(
+        &self,
+        review_id: i64,
+        attempt: &crate::api::EarlierAttempt,
+    ) -> Result<()> {
+        let entry = serde_json::to_string(attempt)?;
+        self.execute(
+            "UPDATE reviews
+                SET earlier_attempts = json_insert(COALESCE(earlier_attempts, '[]'), '$[#]', json(?))
+              WHERE id = ?",
+            libsql::params![entry, review_id],
         )
         .await?;
         Ok(())
@@ -42363,6 +42388,15 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             .await
             .unwrap();
         db.set_review_duration(review_id, 42).await.unwrap();
+        let earlier = crate::api::EarlierAttempt {
+            attempt: 1,
+            reason: "boom".to_string(),
+            seconds: 7,
+            stopped: Vec::new(),
+        };
+        db.append_earlier_attempt(review_id, &earlier)
+            .await
+            .unwrap();
         db.update_review_status(review_id, "Pending", None)
             .await
             .unwrap();
@@ -42375,5 +42409,52 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         let review = db.get_review_details(review_id).await.unwrap().unwrap();
         assert!(review["stage_failures"].is_null(), "{review}");
         assert!(review["duration_seconds"].is_null(), "{review}");
+        assert!(
+            review["earlier_attempts"].is_null(),
+            "a new run numbers its attempts from 1 again: {review}"
+        );
+    }
+
+    /// A retry reuses the review row and clears what the last attempt wrote
+    /// on it, so each attempt it replaces is kept, in order, among the row's
+    /// earlier attempts, which that clearing leaves alone. Every view of the
+    /// row serves them.
+    #[tokio::test]
+    async fn test_earlier_attempts_accumulate_across_retries() {
+        let db = setup_db().await;
+        let (ps, _, review_id) = reviewed_patchset(&db, "earlier").await;
+        for attempt in 1..=2 {
+            let earlier = crate::api::EarlierAttempt {
+                attempt,
+                reason: format!("failure {attempt}"),
+                seconds: u64::from(attempt) * 10,
+                stopped: vec![crate::api::StoppedStage {
+                    stage: "security".to_string(),
+                    cause: crate::workflow::StageStopCause::Error,
+                }],
+            };
+            db.append_earlier_attempt(review_id, &earlier)
+                .await
+                .unwrap();
+            db.clear_aborted_review_artifacts(review_id).await.unwrap();
+        }
+
+        let review = db.get_review_details(review_id).await.unwrap().unwrap();
+        let earlier: Vec<crate::api::EarlierAttempt> =
+            serde_json::from_value(review["earlier_attempts"].clone()).unwrap();
+        assert_eq!(
+            earlier.iter().map(|e| e.attempt).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(earlier[1].reason, "failure 2");
+        let summary = db
+            .get_patchset_summary(ps, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            review_in(&summary, review_id)["earlier_attempts"],
+            review["earlier_attempts"]
+        );
     }
 }
