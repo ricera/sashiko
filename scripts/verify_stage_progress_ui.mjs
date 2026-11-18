@@ -47,6 +47,9 @@ const NAMES = [
     'formatDuration', 'describeStageWait', 'summarizeReason', 'compareStageRows',
     'stageStopCause', 'stageStopLabel', 'stageRowsFromActivity', 'liveStageLabel', 'liveStageCells', 'renderLiveStageRow',
     'isReviewRunning', 'liveLogRunOf', 'lastSeqOf', 'patchLiveSummary', 'liveStatusPlaceholder',
+    // A stored log, which marks the stage of each entry that names one.
+    'renderInteractionLogEntries', 'formatJsonExpandable', 'formatFuncCallExpandable',
+    'formatSize', 'getToolPreview', 'sortToolArgs',
 ];
 
 // Defines the named functions in a scope of their own and returns them, so a
@@ -380,6 +383,38 @@ check('a label that ignores the cause is caught', causeChecks(oneLabel).length >
 const noLegacy = load({ ...sources, stageStopCause: replaceBody('stageStopCause',
     " return record.cause != null ? String(record.cause) : 'error';") });
 check('a reader that ignores the legacy flag is caught', causeChecks(noLegacy).length > 0);
+
+// ---- a stored log with stages -----------------------------------------------
+// A review that did not finish keeps the conversation it streamed as its log,
+// under a header saying so, and each entry keeps its stage. The log view marks
+// those entries as the live view does; a worker's own log has no stages.
+function storedLogChecks(fns) {
+    const failed = [];
+    const expect = (name, cond) => { if (!cond) failed.push(name); };
+    const evil = '<img src=x onerror=alert(1)>';
+    const log = [
+        { role: 'system', content: '[The review did not finish. This is the conversation streamed while it ran.]' },
+        { seq: 1, stage: 'goal', stage_label: 'Goal Analysis', role: 'user', content: 'look' },
+        { seq: 2, stage: 'goal', stage_label: 'Goal Analysis', role: 'assistant', content: 'done' },
+        { seq: 3, stage: evil, role: 'assistant', content: 'odd' },
+    ];
+    let html = '';
+    try { html = String(fns.renderInteractionLogEntries(log)); } catch (e) { html = `THREW ${e}`; }
+    expect('stored log: the header is shown', html.includes('The review did not finish'));
+    expect('stored log: every staged entry is marked', html.split('class="log-stage"').length - 1 === 3);
+    expect('stored log: the label is shown', html.includes('>Goal Analysis<'));
+    expect('stored log: a stage name is escaped', !html.includes('<img') && html.includes('&lt;img'));
+    let plain = '';
+    try { plain = String(fns.renderInteractionLogEntries([{ role: 'user', content: 'x' }])); } catch (e) { plain = `THREW ${e}`; }
+    expect('stored log: a worker log has no stage marks', !plain.includes('log-stage') && plain.includes('x'));
+    return failed;
+}
+console.log('stored log stages');
+const storedFailures = storedLogChecks(ctx);
+check('every stored log check passes', storedFailures.length === 0, storedFailures.join(', '));
+const noStageMark = load({ ...sources, renderInteractionLogEntries:
+    sources.renderInteractionLogEntries.replace("if (entry.stage != null && entry.stage !== '')", 'if (false)') });
+check('a log that drops its stage marks is caught', storedLogChecks(noStageMark).length > 0);
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL CHECKS PASSED');
 process.exit(failures ? 1 : 0);

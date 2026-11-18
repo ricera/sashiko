@@ -66,7 +66,7 @@ pub use stats_queries::{
 /// A review that runs long enough to reach this keeps streaming nothing more
 /// until its final log lands; the page says the live view was capped.
 #[cfg(feature = "server")]
-const MAX_LIVE_LOG_ENTRIES: i64 = 2000;
+pub(crate) const MAX_LIVE_LOG_ENTRIES: i64 = 2000;
 
 /// Where a review's streamed conversation stands.
 #[cfg(feature = "server")]
@@ -4383,7 +4383,8 @@ impl Database {
                 seq: row.get::<i64>(0)?,
                 stage: row.get::<Option<String>>(1)?,
                 // The project is the daemon's setting, not the database's;
-                // the route that serves the entries adds the label.
+                // the live-log route that serves the entries and the reviewer
+                // that keeps them as an unfinished review's log add the label.
                 stage_label: None,
                 created_at: row.get::<i64>(3)?,
                 message,
@@ -16120,8 +16121,15 @@ impl Database {
     /// Atomically clears partial artifacts for `review_id` and transitions it
     /// to `'Cancelled'` while the parent patchset remains `'Cancelled'` (or
     /// no-ops if a concurrent rerun already reset the patchset or deleted the
-    /// row).
-    pub async fn cancel_aborted_review(&self, review_id: i64, reason: &str) -> Result<()> {
+    /// row). `logs`, when given, is kept as the row's log: what the cancelled
+    /// attempt did, which its streamed copy no longer holds once it is
+    /// cleared here.
+    pub async fn cancel_aborted_review(
+        &self,
+        review_id: i64,
+        reason: &str,
+        logs: Option<&str>,
+    ) -> Result<()> {
         let tx = self.begin_immediate_transaction().await?;
         let tx_db = self.with_connection((*tx).clone());
         let id_opt = tx_db
@@ -16144,10 +16152,11 @@ impl Database {
                     "UPDATE reviews
                         SET status = 'Cancelled',
                             result_description = ?,
-                            interaction_id = NULL
+                            interaction_id = NULL,
+                            logs = COALESCE(?, logs)
                       WHERE id = ?
                         AND status IN ('Pending', 'In Review')",
-                    libsql::params![reason, review_id],
+                    libsql::params![reason, logs, review_id],
                 )
                 .await?;
             if transitioned == 0 {
@@ -16157,10 +16166,11 @@ impl Database {
                     .execute(
                         "UPDATE reviews
                             SET result_description = ?,
-                                interaction_id = NULL
+                                interaction_id = NULL,
+                                logs = COALESCE(?, logs)
                           WHERE id = ?
                             AND status = 'Cancelled'",
-                        libsql::params![reason, review_id],
+                        libsql::params![reason, logs, review_id],
                     )
                     .await?;
             }
@@ -37493,6 +37503,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         db.cancel_aborted_review(
             first_rev_id,
             "Cancelled because patchset was superseded or cancelled",
+            None,
         )
         .await?;
         db.cancel_pending_review_for_patch(
@@ -41197,7 +41208,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         .unwrap();
         db.update_patchset_status(ps, "Cancelled").await.unwrap();
 
-        db.cancel_aborted_review(review_id, "cancelled")
+        db.cancel_aborted_review(review_id, "cancelled", None)
             .await
             .unwrap();
 

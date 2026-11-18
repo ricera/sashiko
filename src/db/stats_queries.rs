@@ -3581,7 +3581,7 @@ mod tests {
         )
         .await?;
 
-        db.cancel_aborted_review(1, "aborted by worker unwind")
+        db.cancel_aborted_review(1, "aborted by worker unwind", None)
             .await?;
 
         let mut rows = db

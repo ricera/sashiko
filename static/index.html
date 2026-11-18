@@ -3578,7 +3578,21 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
                 const role = String(entry.role || 'unknown').toLowerCase();
                 const parts = Array.isArray(entry.parts) ? entry.parts : [];
                 const rowClass = 'log-entry ' + (role === 'user' ? 'role-user' : (role === 'model' || role === 'assistant') ? 'role-model' : (role === 'tool' || role === 'function') ? 'role-tool' : 'role-system');
-                const label = (role === 'model' || role === 'assistant') ? 'LLM' : (role === 'tool' || role === 'function') ? 'TOOL' : role.toUpperCase();
+                let label = (role === 'model' || role === 'assistant') ? 'LLM' : (role === 'tool' || role === 'function') ? 'TOOL' : role.toUpperCase();
+                // A live entry names its stage, and so does each entry of the
+                // streamed conversation a review that did not finish keeps as
+                // its log. Stages run concurrently, so the stream interleaves
+                // conversations a worker's finished log keeps apart, and
+                // without this a reader cannot tell which a message belongs
+                // to. A worker's finished log carries no stage and is drawn as
+                // before. Both the label and the name are worker data: escaped.
+                if (entry.stage != null && entry.stage !== '') {
+                    const stageName = String(entry.stage);
+                    const stageText = entry.stage_label ? String(entry.stage_label) : stageName;
+                    label += `<div class="log-stage" title="${escapeHtml(stageName)}"`
+                        + ` style="font-size:0.8em; opacity:0.7; overflow-wrap:anywhere;">`
+                        + `${escapeHtml(stageText)}</div>`;
+                }
 
                 let content = '';
                 if (entry.thought && typeof entry.thought === 'string') content += `<div class="thought-block">${escapeHtml(entry.thought)}</div>`;
