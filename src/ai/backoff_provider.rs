@@ -236,6 +236,12 @@ impl ReviewDeadline {
         self.soft() + self.salvage
     }
 
+    /// The extra time granted after the soft limit; zero when salvage is
+    /// disabled, so the review is stopped at the soft limit.
+    pub fn salvage(&self) -> Duration {
+        self.salvage
+    }
+
     /// Runs `f` on the soft limit under its lock. A credit for a wait at the
     /// quota gate, added to the soft limit, moves the hard limit with it.
     fn with_soft<R>(&self, f: impl FnOnce(&mut tokio::time::Instant) -> R) -> R {
