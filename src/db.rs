@@ -402,6 +402,9 @@ pub enum PanickedPatchOutcome {
     /// The review had already completed; it is kept and the patch is
     /// marked Reviewed.
     KeptCompletedReview,
+    /// The review had already been salvaged after running out of time; it is
+    /// kept and the patch is marked Partial.
+    KeptPartialReview,
     /// The latest review row is missing or already ended without a
     /// result; the patch is marked Failed.
     NoUsableReview,
@@ -16550,6 +16553,9 @@ impl Database {
             Some((_, Some(status))) if status == ReviewStatus::Reviewed.as_str() => {
                 PanickedPatchOutcome::KeptCompletedReview
             }
+            Some((_, Some(status))) if status == ReviewStatus::Partial.as_str() => {
+                PanickedPatchOutcome::KeptPartialReview
+            }
             Some((review_id, Some(status))) if status == ReviewStatus::InReview.as_str() => {
                 tx_db.end_aborted_review_children_in_tx(review_id).await?;
                 tx_db
@@ -16569,6 +16575,7 @@ impl Database {
         };
         let patch_status = match outcome {
             PanickedPatchOutcome::KeptCompletedReview => ReviewStatus::Reviewed,
+            PanickedPatchOutcome::KeptPartialReview => ReviewStatus::Partial,
             _ => ReviewStatus::Failed,
         };
         tx_db

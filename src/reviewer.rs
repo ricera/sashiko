@@ -75,11 +75,77 @@ struct ReviewContext {
 enum PatchResult {
     Success,
     /// The review ran out of time, and the findings of the stages that
-    /// finished were stored. The patchset still counts this as a failed
-    /// patch, so a series with a salvaged patch ends Failed.
+    /// finished were stored. The patchset counts it apart from a failure,
+    /// so a series whose patches all have a review ends Partial.
     Partial,
     ReviewFailed,
     Cancelled,
+}
+
+/// How the patches of one patchset run ended.
+#[derive(Debug, Default)]
+struct PatchsetTally {
+    /// Why each patch left without a review has none: a review failure, a
+    /// timeout, an error or a crashed review task, one entry each.
+    failures: Vec<String>,
+    /// The patches among `failures`, for the failure notification; a crashed
+    /// review task names none.
+    failed_patch_indices: Vec<i64>,
+    /// Patches whose review ran out of time and kept the findings of the
+    /// stages that finished.
+    partial: usize,
+}
+
+impl PatchsetTally {
+    fn merge(&mut self, other: PatchsetTally) {
+        self.failures.extend(other.failures);
+        self.failed_patch_indices.extend(other.failed_patch_indices);
+        self.partial += other.partial;
+    }
+
+    /// Records that patch `index` got no review, and why.
+    fn fail(&mut self, index: i64, reason: String) {
+        self.failed_patch_indices.push(index);
+        self.failures.push(reason);
+    }
+
+    /// Counts how the review of patch `index` ended. A reviewed or cancelled
+    /// patch adds nothing.
+    fn record(&mut self, index: i64, result: &Result<PatchResult>) {
+        match result {
+            Ok(PatchResult::Success | PatchResult::Cancelled) => {}
+            Ok(PatchResult::Partial) => self.partial += 1,
+            Ok(PatchResult::ReviewFailed) => self.fail(
+                index,
+                format!("patch {index}: review failed, see its review log"),
+            ),
+            Err(e) => self.fail(index, format!("patch {index}: {e:#}")),
+        }
+    }
+
+    /// Adds the tally of a review task, or one failure for a task that
+    /// crashed or panicked before it returned one.
+    fn absorb_task(&mut self, task: std::result::Result<Self, tokio::task::JoinError>) {
+        match task {
+            Ok(tally) => self.merge(tally),
+            Err(e) => {
+                error!("Review worker tokio task crashed/panicked: {}", e);
+                self.failures.push(format!("review worker crashed: {e}"));
+            }
+        }
+    }
+
+    /// The patchset's status once every patch has run: Failed if a patch has
+    /// no review, else Partial if a review ran out of time, else Reviewed.
+    fn final_status(&self) -> ReviewStatus {
+        if !self.failures.is_empty() {
+            ReviewStatus::Failed
+        } else if self.partial > 0 {
+            ReviewStatus::Partial
+        } else {
+            ReviewStatus::Reviewed
+        }
+    }
 }
 
 /// A patch waiting in a patchset's review queue.
@@ -1461,9 +1527,7 @@ impl Reviewer {
             let only_regexes: Vec<_> = only_filters.iter().map(|f| compile_glob(f)).collect();
 
             // 2. Run Reviews
-            let mut review_success = true; // Optimistic
-            let mut patch_failures: Vec<String> = Vec::new();
-            let mut failed_patch_indices: Vec<i64> = Vec::new();
+            let mut tally = PatchsetTally::default();
 
             let mut valid_jobs = Vec::new();
 
@@ -1578,7 +1642,7 @@ impl Reviewer {
                     let worktree_path_clone = worktree_path.clone();
 
                     let handle = tokio::spawn(async move {
-                        let failures = Self::drain_review_queue(
+                        let tally = Self::drain_review_queue(
                             &ctx_clone,
                             &queue,
                             &aborted_clone,
@@ -1592,7 +1656,7 @@ impl Reviewer {
                         )
                         .await;
                         drop(permit);
-                        failures
+                        tally
                     });
                     handles.push(handle);
 
@@ -1608,46 +1672,26 @@ impl Reviewer {
             }
 
             // Main worker loop uses the existing worktree
-            for (idx_opt, msg) in Self::drain_review_queue(
-                &ctx,
-                &valid_jobs_queue,
-                &aborted,
-                patchset_id,
-                &baseline_ref_str,
-                Some(baseline_id),
-                &input_payload,
-                prompts_hash,
-                &worktree.path,
-                patchset.embargo_until,
-            )
-            .await
-            {
-                if let Some(idx) = idx_opt {
-                    failed_patch_indices.push(idx);
-                }
-                patch_failures.push(msg);
-            }
+            tally.merge(
+                Self::drain_review_queue(
+                    &ctx,
+                    &valid_jobs_queue,
+                    &aborted,
+                    patchset_id,
+                    &baseline_ref_str,
+                    Some(baseline_id),
+                    &input_payload,
+                    prompts_hash,
+                    &worktree.path,
+                    patchset.embargo_until,
+                )
+                .await,
+            );
 
             for handle in handles {
-                match handle.await {
-                    Ok(failures) => {
-                        for (idx_opt, msg) in failures {
-                            if let Some(idx) = idx_opt {
-                                failed_patch_indices.push(idx);
-                            }
-                            patch_failures.push(msg);
-                        }
-                    }
-                    Err(e) => {
-                        error!("Review worker tokio task crashed/panicked: {}", e);
-                        patch_failures.push(format!("review worker crashed: {e}"));
-                    }
-                }
+                tally.absorb_task(handle.await);
             }
-
-            if !patch_failures.is_empty() {
-                review_success = false;
-            }
+            let final_status = tally.final_status();
 
             // Cleanup worktree here since we kept it alive for reuse
             if let Err(e) = worktree.remove().await {
@@ -1664,7 +1708,7 @@ impl Reviewer {
                     patchset_id, current_status
                 );
             } else {
-                if !review_success
+                if !tally.failures.is_empty()
                     && let Err(e) = Self::fail_orphaned_in_review_rows_with_retry(
                         &ctx.db,
                         patchset_id,
@@ -1677,14 +1721,6 @@ impl Reviewer {
                         patchset_id, e
                     );
                 }
-
-                let final_status = if review_success {
-                    ReviewStatus::Reviewed.as_str()
-                } else {
-                    ReviewStatus::Failed.as_str()
-                };
-                let failed_reason = (!patch_failures.is_empty())
-                    .then(|| summarize_patch_failures(&patch_failures, total_valid));
 
                 let elapsed = carried_seconds + patchset_review_started.elapsed().as_secs();
                 // A superseded run's total belongs to a review that has been
@@ -1702,99 +1738,7 @@ impl Reviewer {
                     final_status
                 );
 
-                match Self::complete_patchset_review_status_with_retry(
-                    &ctx.db,
-                    patchset_id,
-                    final_status,
-                    failed_reason.as_deref(),
-                )
-                .await
-                {
-                    Ok(true) => {
-                        info!(
-                            "Completed review for patchset {} (status: {})",
-                            patchset_id, final_status
-                        );
-                        let now_ts = chrono::Utc::now().timestamp();
-                        if let Some(ps_date) = patchset.date.filter(|&d| d > 0) {
-                            let turnaround = now_ts.saturating_sub(ps_date).max(0) as u64;
-                            crate::metrics::observe_patchset_turnaround(
-                                std::time::Duration::from_secs(turnaround),
-                            );
-                        }
-                        if patchset.embargo_until.is_none_or(|u| u <= now_ts)
-                            && let Err(e) =
-                                ctx.db.record_patchset_release_rollups(patchset_id).await
-                        {
-                            warn!(
-                                "Failed to record release rollups for patchset {}: {}",
-                                patchset_id, e
-                            );
-                        }
-                        if let Err(e) = Self::queue_forge_pr_comment(&ctx, &patchset, &diffs).await
-                        {
-                            error!(
-                                "Failed to queue forge PR comment for patchset {}: {}",
-                                patchset_id, e
-                            );
-                        }
-
-                        // The row was read when the review was claimed and
-                        // still says In Review. queue_patchset_notifications
-                        // queues only for a Reviewed patchset, so hand it the
-                        // status that was just written.
-                        let completed = PatchsetRow {
-                            status: Some(final_status.to_string()),
-                            ..patchset.clone()
-                        };
-                        if review_success {
-                            if completed.embargo_until.is_some() {
-                                if let Err(e) =
-                                    Self::release_patchset_results(&ctx, &completed).await
-                                {
-                                    error!(
-                                        "Failed to release clean patchset {} immediately: {}",
-                                        patchset_id, e
-                                    );
-                                }
-                            } else if diffs.len() > 1
-                                && let Err(e) =
-                                    Self::queue_patchset_summary_email(&ctx, &completed).await
-                            {
-                                error!(
-                                    "Failed to queue series summary email for patchset {}: {}",
-                                    patchset_id, e
-                                );
-                            }
-                        } else if let Err(e) = Self::queue_patchset_failure_email(
-                            &ctx,
-                            &completed,
-                            PatchsetFailureNotice::ReviewFailed {
-                                total_patches: diffs.len(),
-                                failed_patch_indices: &failed_patch_indices,
-                            },
-                        )
-                        .await
-                        {
-                            error!(
-                                "Failed to queue failure notification email for patchset {}: {}",
-                                patchset_id, e
-                            );
-                        }
-                    }
-                    Ok(false) => {
-                        info!(
-                            "Patchset {} was cancelled or superseded before final status transition, skipping post-review actions",
-                            patchset_id,
-                        );
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to update patchset {} status to {}: {}",
-                            patchset_id, final_status, e
-                        );
-                    }
-                }
+                Self::finish_patchset(&ctx, &patchset, &diffs, &tally, total_valid).await;
             }
         } else {
             // No baseline found
@@ -2938,8 +2882,8 @@ impl Reviewer {
         prompts_hash: Option<&str>,
         worktree_path: &Path,
         embargo_until: Option<i64>,
-    ) -> Vec<(Option<i64>, String)> {
-        let mut failures = Vec::new();
+    ) -> PatchsetTally {
+        let mut tally = PatchsetTally::default();
         loop {
             let Some(job) = queue.lock().await.pop() else {
                 break;
@@ -2956,17 +2900,17 @@ impl Reviewer {
                         "Failed to verify active claim before reviewing patch {}/{}: {}",
                         patchset_id, job.index, e
                     );
-                    failures.push((
-                        Some(job.index),
+                    tally.fail(
+                        job.index,
                         format!("patch {}: claim check failed: {e:#}", job.index),
-                    ));
+                    );
                     let skipped: Vec<ValidJob> = queue.lock().await.drain(..).collect();
-                    failures.extend(skipped.iter().rev().map(|j| {
-                        (
-                            Some(j.index),
+                    for j in skipped.iter().rev() {
+                        tally.fail(
+                            j.index,
                             format!("patch {}: not reviewed after a failed claim check", j.index),
-                        )
-                    }));
+                        );
+                    }
                     break;
                 }
             }
@@ -2986,35 +2930,138 @@ impl Reviewer {
             )
             .await
             {
-                Ok(PatchResult::Success) => {}
                 Ok(PatchResult::Cancelled) => {
                     aborted.store(true, std::sync::atomic::Ordering::SeqCst);
                     queue.lock().await.clear();
                     break;
                 }
-                Ok(PatchResult::ReviewFailed) => failures.push((
-                    Some(job.index),
-                    format!("patch {}: review failed, see its review log", job.index),
-                )),
-                // A partial review is not a failed one, so it is left out of
-                // the failure notification's patch list.
-                Ok(PatchResult::Partial) => failures.push((
-                    None,
-                    format!(
-                        "patch {}: review ran out of time, see its review log",
-                        job.index
-                    ),
-                )),
-                Err(e) => {
-                    error!(
-                        "Failed to process review for patch {}/{}: {}",
-                        patchset_id, job.index, e
-                    );
-                    failures.push((Some(job.index), format!("patch {}: {e:#}", job.index)));
+                result => {
+                    if let Err(e) = &result {
+                        error!(
+                            "Failed to process review for patch {}/{}: {}",
+                            patchset_id, job.index, e
+                        );
+                    }
+                    tally.record(job.index, &result);
                 }
             }
         }
-        failures
+        tally
+    }
+
+    /// Writes the patchset's final status for `tally`, out of `total` queued
+    /// patches, and once it is written queues what a finished patchset sends.
+    /// Returns the status written, or `None` when the patchset was cancelled
+    /// or superseded first, or the write failed.
+    async fn finish_patchset(
+        ctx: &ReviewContext,
+        patchset: &PatchsetRow,
+        diffs: &[(i64, i64, String, String, String, i64, String)],
+        tally: &PatchsetTally,
+        total: usize,
+    ) -> Option<ReviewStatus> {
+        let patchset_id = patchset.id;
+        let final_status = tally.final_status();
+        let failed_reason =
+            (!tally.failures.is_empty()).then(|| summarize_patch_failures(&tally.failures, total));
+        match Self::complete_patchset_review_status_with_retry(
+            &ctx.db,
+            patchset_id,
+            final_status.as_str(),
+            failed_reason.as_deref(),
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                info!(
+                    "Patchset {} was cancelled or superseded before final status transition, skipping post-review actions",
+                    patchset_id,
+                );
+                return None;
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to update patchset {} status to {}: {}",
+                    patchset_id, final_status, e
+                );
+                return None;
+            }
+        }
+        info!(
+            "Completed review for patchset {} (status: {})",
+            patchset_id, final_status
+        );
+        Self::record_finished_patchset_metrics(ctx, patchset).await;
+        // A partial series is not announced as finished.
+        if final_status != ReviewStatus::Partial
+            && let Err(e) = Self::queue_forge_pr_comment(ctx, patchset, diffs).await
+        {
+            error!(
+                "Failed to queue forge PR comment for patchset {}: {}",
+                patchset_id, e
+            );
+        }
+
+        // The row was read when the review was claimed and still says In
+        // Review. queue_patchset_notifications queues only for a Reviewed
+        // patchset, so hand it the status that was just written.
+        let completed = PatchsetRow {
+            status: Some(final_status.to_string()),
+            ..patchset.clone()
+        };
+        match final_status {
+            ReviewStatus::Reviewed if completed.embargo_until.is_some() => {
+                if let Err(e) = Self::release_patchset_results(ctx, &completed).await {
+                    error!(
+                        "Failed to release clean patchset {} immediately: {}",
+                        patchset_id, e
+                    );
+                }
+            }
+            ReviewStatus::Reviewed if diffs.len() > 1 => {
+                if let Err(e) = Self::queue_patchset_summary_email(ctx, &completed).await {
+                    error!(
+                        "Failed to queue series summary email for patchset {}: {}",
+                        patchset_id, e
+                    );
+                }
+            }
+            ReviewStatus::Failed => {
+                let notice = PatchsetFailureNotice::ReviewFailed {
+                    total_patches: diffs.len(),
+                    failed_patch_indices: &tally.failed_patch_indices,
+                };
+                if let Err(e) = Self::queue_patchset_failure_email(ctx, &completed, notice).await {
+                    error!(
+                        "Failed to queue failure notification email for patchset {}: {}",
+                        patchset_id, e
+                    );
+                }
+            }
+            // A partial review neither failed nor checked everything, so it
+            // sends neither the series summary nor a failure notice.
+            _ => {}
+        }
+        Some(final_status)
+    }
+
+    /// Observes a finished patchset's turnaround and, unless an embargo still
+    /// holds, records its release rollups.
+    async fn record_finished_patchset_metrics(ctx: &ReviewContext, patchset: &PatchsetRow) {
+        let now_ts = chrono::Utc::now().timestamp();
+        if let Some(ps_date) = patchset.date.filter(|&d| d > 0) {
+            let turnaround = now_ts.saturating_sub(ps_date).max(0) as u64;
+            crate::metrics::observe_patchset_turnaround(std::time::Duration::from_secs(turnaround));
+        }
+        if patchset.embargo_until.is_none_or(|u| u <= now_ts)
+            && let Err(e) = ctx.db.record_patchset_release_rollups(patchset.id).await
+        {
+            warn!(
+                "Failed to record release rollups for patchset {}: {}",
+                patchset.id, e
+            );
+        }
     }
 
     /// Runs one patch review and turns a panic into a failure of that patch.
@@ -11893,6 +11940,43 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
                 .get(&patch_id),
             Some(&ReviewStatus::Reviewed.as_str().to_string())
         );
+
+        // So does a panic after a review was salvaged: its findings are kept
+        // and the patch stays Partial rather than turning Failed.
+        let salvaged = db
+            .create_review(ps_id, Some(patch_id), "gemini", "pro", None, None)
+            .await?;
+        db.complete_review(
+            salvaged,
+            ReviewStatus::Partial.as_str(),
+            "Review ran out of time; findings salvaged from the stages that finished",
+            Some("summary"),
+            None,
+            Some("inline"),
+            None,
+        )
+        .await?;
+        let result = Reviewer::contain_patch_panic(&db, ps_id, patch_id, 1, async {
+            panic!("after salvage");
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            review_row(salvaged).await?.0,
+            ReviewStatus::Partial.as_str()
+        );
+        let patch_status: String = db
+            .read_conn()
+            .query(
+                "SELECT status FROM patches WHERE id = ?",
+                libsql::params![patch_id],
+            )
+            .await?
+            .next()
+            .await?
+            .expect("patch row")
+            .get(0)?;
+        assert_eq!(patch_status, ReviewStatus::Partial.as_str());
         Ok(())
     }
 
@@ -13809,6 +13893,109 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         );
     }
 
+    /// The patchset's status follows the rule of the timeout design: a
+    /// failed patch outranks a partial one, a partial one outranks a full
+    /// review, and skipped or cancelled patches are neutral.
+    #[test]
+    fn a_patchset_is_partial_only_when_every_patch_has_a_review() {
+        use PatchResult::{Cancelled, Partial, ReviewFailed, Success};
+
+        let tally = |results: Vec<Result<PatchResult>>| {
+            let mut tally = PatchsetTally::default();
+            for (index, result) in results.iter().enumerate() {
+                tally.record(index as i64 + 1, result);
+            }
+            tally.final_status()
+        };
+        let cases: Vec<(&str, Vec<Result<PatchResult>>, ReviewStatus)> = vec![
+            ("no patch to review", vec![], ReviewStatus::Reviewed),
+            (
+                "all reviewed or skipped",
+                vec![Ok(Success), Ok(Success)],
+                ReviewStatus::Reviewed,
+            ),
+            (
+                "four reviewed, one partial",
+                vec![
+                    Ok(Success),
+                    Ok(Success),
+                    Ok(Success),
+                    Ok(Success),
+                    Ok(Partial),
+                ],
+                ReviewStatus::Partial,
+            ),
+            (
+                "four reviewed, one timed out",
+                vec![
+                    Ok(Success),
+                    Ok(Success),
+                    Ok(Success),
+                    Ok(Success),
+                    Ok(ReviewFailed),
+                ],
+                ReviewStatus::Failed,
+            ),
+            (
+                "three reviewed, one partial, one failed",
+                vec![
+                    Ok(Success),
+                    Ok(Partial),
+                    Ok(Success),
+                    Ok(ReviewFailed),
+                    Ok(Success),
+                ],
+                ReviewStatus::Failed,
+            ),
+            (
+                "processed again after a restart, one patch already partial",
+                vec![Ok(Success), Ok(Success), Ok(Partial)],
+                ReviewStatus::Partial,
+            ),
+            (
+                "a partial patch and an error",
+                vec![Ok(Partial), Err(anyhow!("worker failed to start"))],
+                ReviewStatus::Failed,
+            ),
+            (
+                "a cancelled patch adds nothing",
+                vec![Ok(Partial), Ok(Cancelled)],
+                ReviewStatus::Partial,
+            ),
+        ];
+        for (case, results, expected) in cases {
+            assert_eq!(tally(results), expected, "{case}");
+        }
+    }
+
+    /// Stands in for a review task that panics before it returns a tally.
+    fn panicking_review() -> PatchsetTally {
+        panic!("a review task panicked")
+    }
+
+    /// A review task's tally is added to the patchset's, and a task that
+    /// panicked counts as a failed patch, which outranks a partial one.
+    #[tokio::test]
+    async fn a_review_task_that_panicked_fails_the_patchset() {
+        let mut tally = PatchsetTally::default();
+        tally.absorb_task(Ok(PatchsetTally {
+            partial: 2,
+            ..PatchsetTally::default()
+        }));
+        assert_eq!(tally.final_status(), ReviewStatus::Partial);
+
+        let panicked = tokio::spawn(async { panicking_review() }).await;
+        tally.absorb_task(panicked);
+        assert_eq!(tally.partial, 2);
+        assert_eq!(tally.failures.len(), 1, "{:?}", tally.failures);
+        assert!(
+            tally.failures[0].starts_with("review worker crashed"),
+            "{:?}",
+            tally.failures
+        );
+        assert_eq!(tally.final_status(), ReviewStatus::Failed);
+    }
+
     /// A mock worker that reports `lines` and then runs `then`: the shell
     /// that ends its run.
     fn worker_reporting_then(lines: &[String], then: &str) -> String {
@@ -13902,8 +14089,8 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         ctx: ReviewContext,
         patchset_id: i64,
         patch_id: i64,
-        /// Holds the worker script.
-        _dir: tempfile::TempDir,
+        /// Holds the worker scripts.
+        dir: tempfile::TempDir,
     }
 
     impl WorkerFixture {
@@ -13971,23 +14158,34 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
                 ctx,
                 patchset_id,
                 patch_id,
-                _dir: dir,
+                dir,
             })
         }
 
         /// Reviews the patch once, as the patchset's run would.
         async fn review(&self) -> Result<PatchResult> {
+            self.review_part(&self.ctx, self.patch_id, 1).await
+        }
+
+        /// Reviews part `index` of the patchset once with `ctx`, as the
+        /// patchset's run would.
+        async fn review_part(
+            &self,
+            ctx: &ReviewContext,
+            patch_id: i64,
+            index: i64,
+        ) -> Result<PatchResult> {
             // The message ids let a stored review queue its notifications,
             // so a test can see whether it did.
             let input_payload = json!({
                 "message_id": "msg_id_1",
-                "patches": [{"index": 1, "message_id": "msg_id_p1"}],
+                "patches": [{"index": index, "message_id": Self::message_id(index)}],
             });
             Reviewer::process_patch_review(
-                &self.ctx,
+                ctx,
                 self.patchset_id,
-                self.patch_id,
-                1,
+                patch_id,
+                index,
                 "HEAD",
                 None,
                 &input_payload,
@@ -13998,6 +14196,57 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
                 None,
             )
             .await
+        }
+
+        /// The message id of part `index`.
+        fn message_id(index: i64) -> String {
+            format!("msg_id_p{index}")
+        }
+
+        /// Adds part `index` to the patchset, with a message of its own, and
+        /// returns the new patch's id.
+        async fn add_patch(&self, index: i64) -> Result<i64> {
+            let db = &self.ctx.db;
+            let thread_id = count(
+                db,
+                "SELECT thread_id FROM patchsets WHERE id = ?",
+                self.patchset_id,
+            )
+            .await?;
+            let message_id = Self::message_id(index);
+            db.create_message(
+                &message_id,
+                thread_id,
+                None,
+                "Author",
+                "Subject",
+                1000,
+                "Body",
+                "",
+                "",
+                None,
+                None,
+            )
+            .await?;
+            db.create_patch(
+                self.patchset_id,
+                &message_id,
+                u32::try_from(index)?,
+                Self::DIFF,
+            )
+            .await
+        }
+
+        /// The fixture's context with `script` as its worker, so one part
+        /// of the patchset can be reviewed by a different worker.
+        fn with_worker(&self, name: &str, script: &str) -> Result<ReviewContext> {
+            let bin_path = self.dir.path().join(name);
+            std::fs::write(&bin_path, script)?;
+            std::fs::set_permissions(&bin_path, Permissions::from_mode(0o755))?;
+            Ok(ReviewContext {
+                worker_program: Some(bin_path),
+                ..self.ctx.clone()
+            })
         }
     }
 
@@ -14589,6 +14838,300 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             Some("Partial")
         );
         assert_eq!(queued_notifications(&run).await?, (0, 0));
+        Ok(())
+    }
+
+    /// `output` as the worker's output for part `index` instead of part 1.
+    fn for_part(output: &str, index: i64) -> Result<String> {
+        let mut output: Value = serde_json::from_str(output)?;
+        output["patches"][0]["index"] = json!(index);
+        Ok(output.to_string())
+    }
+
+    /// A two-part patchset whose first part was reviewed by `first_worker`
+    /// under `configure` and whose second part got a full review, unless
+    /// `with_second` gave it another worker, finished as its run finishes it.
+    /// The patchset has a pull request, so a forge comment is queued if the
+    /// finish allows one.
+    struct TwoPartRun {
+        final_status: Option<ReviewStatus>,
+        fixture: WorkerFixture,
+        /// The context that reviews the second part with its own worker.
+        second_ctx: ReviewContext,
+        first: i64,
+        second: i64,
+    }
+
+    impl TwoPartRun {
+        async fn new(first_worker: &str, configure: impl FnOnce(&mut Settings)) -> Result<Self> {
+            let reviewed = for_part(&reviewed_output(json!([])), 2)?;
+            let reviewing = worker_reporting_then(&[], &format!("echo '{reviewed}'\n"));
+            Self::with_second(first_worker, &reviewing, configure).await
+        }
+
+        /// As `new`, but the second part is reviewed by `second_worker`,
+        /// which must report its output for part 2.
+        async fn with_second(
+            first_worker: &str,
+            second_worker: &str,
+            configure: impl FnOnce(&mut Settings),
+        ) -> Result<Self> {
+            let fixture =
+                WorkerFixture::new(first_worker, Arc::new(MockProvider), configure).await?;
+            let second = fixture.add_patch(2).await?;
+            let second_ctx = fixture.with_worker("second_worker", second_worker)?;
+            let mut run = Self {
+                final_status: None,
+                first: fixture.patch_id,
+                fixture,
+                second_ctx,
+                second,
+            };
+            run.final_status = run.process().await?;
+            Ok(run)
+        }
+
+        /// Reviews both parts and finishes the patchset with their tally, as
+        /// one run of the patchset does, and returns what the finish returned.
+        async fn process(&self) -> Result<Option<ReviewStatus>> {
+            let mut tally = PatchsetTally::default();
+            tally.record(1, &self.fixture.review().await);
+            tally.record(
+                2,
+                &self
+                    .fixture
+                    .review_part(&self.second_ctx, self.second, 2)
+                    .await,
+            );
+
+            let patchset: PatchsetRow = serde_json::from_value(json!({
+                "id": self.fixture.patchset_id,
+                "message_id": "msg_id_1",
+                "mailing_lists": [],
+                "subsystems": [],
+                "mr_url": "https://github.com/owner/repo/pull/7",
+                "mr_number": 7,
+            }))?;
+            let diffs: Vec<(i64, i64, String, String, String, i64, String)> =
+                [(self.first, 1), (self.second, 2)]
+                    .into_iter()
+                    .map(|(id, index)| {
+                        (
+                            id,
+                            index,
+                            WorkerFixture::DIFF.to_string(),
+                            format!("part {index}"),
+                            "Author".to_string(),
+                            1000,
+                            WorkerFixture::message_id(index),
+                        )
+                    })
+                    .collect();
+            Ok(Reviewer::finish_patchset(&self.fixture.ctx, &patchset, &diffs, &tally, 2).await)
+        }
+
+        /// Processes the patchset again as a daemon restart does: the
+        /// restart puts the patchset that was being reviewed back to
+        /// Pending, and its run then goes through every patch once more.
+        async fn process_after_restart(&self) -> Result<Option<ReviewStatus>> {
+            let db = &self.fixture.ctx.db;
+            db.update_patchset_status(self.fixture.patchset_id, ReviewStatus::InReview.as_str())
+                .await?;
+            db.reset_reviewing_status().await?;
+            self.process().await
+        }
+
+        async fn stored_status(&self) -> Result<Option<String>> {
+            self.fixture
+                .ctx
+                .db
+                .get_patchset_status(self.fixture.patchset_id)
+                .await
+        }
+
+        async fn emails_for(&self, patch_id: i64) -> Result<i64> {
+            count(
+                &self.fixture.ctx.db,
+                "SELECT COUNT(*) FROM email_outbox WHERE patch_id = ?",
+                patch_id,
+            )
+            .await
+        }
+
+        async fn forge_comments(&self) -> Result<i64> {
+            count(
+                &self.fixture.ctx.db,
+                "SELECT COUNT(*) FROM forge_outbox WHERE patchset_id = ?",
+                self.fixture.patchset_id,
+            )
+            .await
+        }
+    }
+
+    /// A patchset with one Reviewed and one salvaged patch ends Partial. Its
+    /// Reviewed patch is emailed as soon as it is reviewed, the salvaged one
+    /// is not, and no forge comment presents the series as fully reviewed.
+    #[tokio::test]
+    async fn test_a_patchset_with_a_salvaged_patch_ends_partial() -> Result<()> {
+        let cut_short = json!([{
+            "stage": "security",
+            "reason": "cut short",
+            "cause": crate::workflow::StageStopCause::CutShort,
+        }]);
+        let salvaging = worker_winding_down(
+            &stage_reaching("security", 3),
+            &format!("echo '{}'\n", reviewed_output(cut_short)),
+        );
+
+        let run = TwoPartRun::new(&salvaging, out_of_time_with_salvage).await?;
+        assert_eq!(run.final_status, Some(ReviewStatus::Partial));
+        assert_eq!(run.stored_status().await?.as_deref(), Some("Partial"));
+        assert_eq!(
+            run.emails_for(run.first).await?,
+            0,
+            "nothing leaves a Partial review"
+        );
+        assert!(
+            run.emails_for(run.second).await? > 0,
+            "the Reviewed patch is emailed"
+        );
+        assert_eq!(
+            run.forge_comments().await?,
+            0,
+            "no forge comment for a Partial series"
+        );
+        Ok(())
+    }
+
+    /// A patch that timed out with nothing salvaged has no review, so its
+    /// patchset ends Failed, not Partial, and its forge comment says so, as
+    /// any failed patchset's does.
+    #[tokio::test]
+    async fn test_a_patchset_with_a_timed_out_patch_ends_failed() -> Result<()> {
+        let never_answering = worker_reporting_then(&stage_reaching("security", 1), "cat\n");
+
+        let run = TwoPartRun::new(&never_answering, |s| s.review.timeout_seconds = 1).await?;
+        assert_eq!(
+            patch_status(&run.fixture.ctx.db, run.first)
+                .await?
+                .as_deref(),
+            Some("TimedOut")
+        );
+        assert_eq!(run.final_status, Some(ReviewStatus::Failed));
+        assert_eq!(run.stored_status().await?.as_deref(), Some("Failed"));
+        assert_eq!(run.forge_comments().await?, 1);
+        Ok(())
+    }
+
+    /// A patchset with a salvaged patch and a timed-out patch, processed
+    /// again as after a restart, reviews neither patch again: both keep their
+    /// status and their single review row, and the patchset ends Failed
+    /// again, because the guard still counts the timed-out patch as failed.
+    /// Its one forge comment is not queued again.
+    #[tokio::test]
+    async fn test_a_restarted_patchset_with_a_timed_out_patch_ends_failed_again() -> Result<()> {
+        let cut_short = json!([{"stage": "security", "reason": "r", "cause": "cut_short"}]);
+        let salvaging = worker_winding_down(
+            &stage_reaching("security", 1),
+            &format!("echo '{}'\n", reviewed_output(cut_short)),
+        );
+        let stopped = for_part(&error_output("stopped", Some("out_of_time")), 2)?;
+        let timing_out = worker_winding_down(
+            &stage_reaching("security", 1),
+            &format!("echo '{stopped}'\n"),
+        );
+
+        let run =
+            TwoPartRun::with_second(&salvaging, &timing_out, out_of_time_with_salvage).await?;
+        assert_eq!(run.final_status, Some(ReviewStatus::Failed));
+
+        assert_eq!(
+            run.process_after_restart().await?,
+            Some(ReviewStatus::Failed)
+        );
+        assert_eq!(run.stored_status().await?.as_deref(), Some("Failed"));
+        let db = &run.fixture.ctx.db;
+        for (patch_id, status) in [(run.first, "Partial"), (run.second, "TimedOut")] {
+            let reviews = review_rows(db, patch_id).await?;
+            assert_eq!(reviews.len(), 1, "patch {patch_id} was reviewed again");
+            assert_eq!(patch_status(db, patch_id).await?.as_deref(), Some(status));
+        }
+        assert_eq!(run.forge_comments().await?, 1);
+        Ok(())
+    }
+
+    /// A patchset whose only incomplete patch was salvaged, processed again
+    /// as after a restart, reviews no patch again and ends Partial again: it
+    /// is not upgraded to Reviewed, so it still announces nothing.
+    #[tokio::test]
+    async fn test_a_restarted_patchset_with_a_salvaged_patch_ends_partial_again() -> Result<()> {
+        let cut_short = json!([{"stage": "security", "reason": "r", "cause": "cut_short"}]);
+        let salvaging = worker_winding_down(
+            &stage_reaching("security", 1),
+            &format!("echo '{}'\n", reviewed_output(cut_short)),
+        );
+
+        let run = TwoPartRun::new(&salvaging, out_of_time_with_salvage).await?;
+        assert_eq!(run.final_status, Some(ReviewStatus::Partial));
+        let emailed = run.emails_for(run.second).await?;
+
+        assert_eq!(
+            run.process_after_restart().await?,
+            Some(ReviewStatus::Partial)
+        );
+        assert_eq!(run.stored_status().await?.as_deref(), Some("Partial"));
+        let db = &run.fixture.ctx.db;
+        for (patch_id, status) in [(run.first, "Partial"), (run.second, "Reviewed")] {
+            let reviews = review_rows(db, patch_id).await?;
+            assert_eq!(reviews.len(), 1, "patch {patch_id} was reviewed again");
+            assert_eq!(patch_status(db, patch_id).await?.as_deref(), Some(status));
+        }
+        assert_eq!(run.emails_for(run.second).await?, emailed, "emailed twice");
+        assert_eq!(run.forge_comments().await?, 0);
+        Ok(())
+    }
+
+    /// A fully reviewed patchset queues its forge comment, which shows the
+    /// comment is withheld, not merely absent, from the Partial ones.
+    #[tokio::test]
+    async fn test_a_fully_reviewed_patchset_queues_its_forge_comment() -> Result<()> {
+        let reviewing =
+            worker_reporting_then(&[], &format!("echo '{}'\n", reviewed_output(json!([]))));
+
+        let run = TwoPartRun::new(&reviewing, |_| {}).await?;
+        assert_eq!(run.final_status, Some(ReviewStatus::Reviewed));
+        assert_eq!(run.stored_status().await?.as_deref(), Some("Reviewed"));
+        assert_eq!(run.forge_comments().await?, 1);
+        Ok(())
+    }
+
+    /// A patchset cancelled while its patches ran keeps its status: the
+    /// finish writes nothing over it and announces nothing.
+    #[tokio::test]
+    async fn test_a_cancelled_patchset_keeps_its_status_at_the_finish() -> Result<()> {
+        let fixture =
+            WorkerFixture::new("#!/bin/sh\nexit 1\n", Arc::new(MockProvider), |_| {}).await?;
+        let db = &fixture.ctx.db;
+        db.update_patchset_status(fixture.patchset_id, ReviewStatus::Cancelled.as_str())
+            .await?;
+        let patchset: PatchsetRow = serde_json::from_value(json!({
+            "id": fixture.patchset_id,
+            "mailing_lists": [],
+            "subsystems": [],
+        }))?;
+        let tally = PatchsetTally {
+            partial: 1,
+            ..PatchsetTally::default()
+        };
+
+        let finished = Reviewer::finish_patchset(&fixture.ctx, &patchset, &[], &tally, 1).await;
+        assert_eq!(finished, None);
+        assert_eq!(
+            db.get_patchset_status(fixture.patchset_id)
+                .await?
+                .as_deref(),
+            Some("Cancelled")
+        );
         Ok(())
     }
 
