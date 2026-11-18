@@ -13042,6 +13042,8 @@ impl Database {
                 age_seconds: None,
                 idle_seconds: None,
                 updated_at: row.get::<i64>(3).ok(),
+                // Filled from the phase by `annotate`, like the label and order.
+                planned: Vec::new(),
             });
         }
         Ok(out)

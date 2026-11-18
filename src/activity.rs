@@ -219,7 +219,15 @@ pub enum Phase {
     /// is the difference between "this is slow" and "this is the third go".
     Planning { attempt: u32, max_attempts: u32 },
     /// Review stages are running; per-stage detail lives under `PatchsetStage` keys.
-    Reviewing { attempt: u32, max_attempts: u32 },
+    Reviewing {
+        attempt: u32,
+        max_attempts: u32,
+        /// The stages the planner chose, in the order it reported them, so a
+        /// reader can show the ones not started yet. Empty in a row persisted
+        /// by a build that did not keep them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        planned: Vec<String>,
+    },
     /// The patchset is working through its patches.
     ///
     /// Deliberately says nothing about attempts. Attempts are counted per patch,
@@ -382,6 +390,7 @@ impl Phase {
             Phase::Reviewing {
                 attempt,
                 max_attempts,
+                ..
             } => format!(
                 "running review stages{}",
                 attempt_suffix(*attempt, *max_attempts)
@@ -1014,6 +1023,7 @@ impl From<ActivitySnapshot> for ActivityEntry {
             age_seconds: Some(s.age_seconds),
             idle_seconds: Some(s.idle_seconds),
             updated_at: None,
+            planned: Vec::new(),
         }
     }
 }
@@ -1031,6 +1041,17 @@ pub fn annotate(entries: &mut [ActivityEntry], project: ProjectId) {
             .and_then(|s| crate::workflows::stage_short_label(project, s))
             .map(str::to_string);
         e.order = stage.and_then(|s| crate::workflows::stage_order(project, s));
+        if let Some(Phase::Reviewing { planned, .. }) = &e.phase {
+            e.planned = planned
+                .iter()
+                .map(|s| crate::api::PlannedStage {
+                    stage: s.clone(),
+                    stage_label: crate::workflows::stage_short_label(project, s)
+                        .map(str::to_string),
+                    order: crate::workflows::stage_order(project, s),
+                })
+                .collect();
+        }
     }
 }
 
@@ -1276,11 +1297,18 @@ pub fn progress_update(
                 max_attempts,
             },
         ),
-        ProgressWire::PlanReady { .. } => ProgressUpdate::Set(
+        ProgressWire::PlanReady { planned_stages } => ProgressUpdate::Set(
             patch,
             Phase::Reviewing {
                 attempt,
                 max_attempts,
+                // Only stages that will have rows, so every name here is one a
+                // reader can show as pending until its row appears.
+                planned: planned_stages
+                    .iter()
+                    .filter(|s| crate::workflows::reports_stage_row(project, s))
+                    .cloned()
+                    .collect(),
             },
         ),
         ProgressWire::StageStarted { stage } => match stage_key(stage) {
@@ -1617,6 +1645,7 @@ mod tests {
             Phase::Reviewing {
                 attempt: 1,
                 max_attempts: 1,
+                planned: Vec::new(),
             },
         );
         let since_second = {
@@ -1632,7 +1661,8 @@ mod tests {
             reg.get(&key).unwrap().phase,
             Phase::Reviewing {
                 attempt: 1,
-                max_attempts: 1
+                max_attempts: 1,
+                planned: Vec::new(),
             }
         );
     }
@@ -1671,7 +1701,8 @@ mod tests {
         assert_eq!(
             Phase::Reviewing {
                 attempt: 1,
-                max_attempts: 4
+                max_attempts: 4,
+                planned: Vec::new(),
             }
             .describe(),
             "running review stages"
@@ -1679,7 +1710,8 @@ mod tests {
         assert_eq!(
             Phase::Reviewing {
                 attempt: 3,
-                max_attempts: 4
+                max_attempts: 4,
+                planned: Vec::new(),
             }
             .describe(),
             "running review stages (attempt 3/4)"
@@ -1704,6 +1736,7 @@ mod tests {
             Phase::Reviewing {
                 attempt: 1,
                 max_attempts: 4,
+                planned: Vec::new(),
             },
         );
         let first = {
@@ -1720,6 +1753,7 @@ mod tests {
             Phase::Reviewing {
                 attempt: 2,
                 max_attempts: 4,
+                planned: Vec::new(),
             },
         );
         let second = {
@@ -1990,6 +2024,7 @@ mod tests {
             Phase::Reviewing {
                 attempt: 1,
                 max_attempts: 1,
+                planned: Vec::new(),
             },
         );
 
@@ -2103,6 +2138,7 @@ mod tests {
             Phase::Reviewing {
                 attempt: 1,
                 max_attempts: 1,
+                planned: Vec::new(),
             },
         );
         reg.update(
@@ -2121,6 +2157,7 @@ mod tests {
             Phase::Reviewing {
                 attempt: 1,
                 max_attempts: 1,
+                planned: Vec::new(),
             },
         );
         reg.update(ActivityKey::Commit("abc".into()), Phase::Queued);
@@ -2168,6 +2205,7 @@ mod tests {
                 Phase::Reviewing {
                     attempt: 2,
                     max_attempts: 4,
+                    planned: Vec::new(),
                 },
             ),
             (
@@ -2238,6 +2276,7 @@ mod tests {
             Phase::Reviewing {
                 attempt: 1,
                 max_attempts: 4,
+                planned: Vec::new(),
             },
         );
 
@@ -2349,6 +2388,7 @@ mod tests {
             Phase::Reviewing {
                 attempt: 1,
                 max_attempts: 4,
+                planned: Vec::new(),
             },
         );
         reg.update(
@@ -2838,6 +2878,7 @@ mod tests {
             Phase::Reviewing {
                 attempt: 1,
                 max_attempts: 1,
+                planned: Vec::new(),
             },
         );
 
@@ -2917,6 +2958,7 @@ mod tests {
                 Phase::Reviewing {
                     attempt: 1,
                     max_attempts: 1,
+                    planned: Vec::new(),
                 },
                 "reviewing",
             ),
@@ -3204,6 +3246,7 @@ mod tests {
             age_seconds: None,
             idle_seconds: None,
             updated_at: None,
+            planned: Vec::new(),
         }];
         annotate(&mut live, ProjectId::Linux);
         assert_eq!(locking["order"], serde_json::json!(live[0].order));
@@ -3362,7 +3405,8 @@ mod tests {
             }),
             Phase::Reviewing {
                 attempt: 2,
-                max_attempts: 4
+                max_attempts: 4,
+                planned: Vec::new(),
             }
         );
     }
@@ -3861,6 +3905,7 @@ mod tests {
             Phase::Reviewing {
                 attempt: 1,
                 max_attempts: 1,
+                planned: Vec::new(),
             },
         );
         for stage in ["report", "goal", "locking"] {
@@ -3891,6 +3936,7 @@ mod tests {
                     age_seconds: None,
                     idle_seconds: None,
                     updated_at: Some(1),
+                    planned: Vec::new(),
                 }
             })
             .collect();
@@ -3965,5 +4011,88 @@ mod tests {
         // Touching something that is not tracked creates nothing.
         reg.touch(&ActivityKey::Commit("x".into()));
         assert_eq!(reg.len(), 2);
+    }
+
+    /// The plan the planner reports is kept on the patch, as far as it names
+    /// stages that will have rows, so a reader can show the rest as pending.
+    #[test]
+    fn test_the_plan_is_kept_on_the_patch() {
+        let wire = ProgressWire::PlanReady {
+            planned_stages: vec![
+                "goal".into(),
+                "planning".into(),
+                "nonexistent".into(),
+                "report".into(),
+            ],
+        };
+        let Some(ProgressUpdate::Set(key, phase)) =
+            progress_update(ProjectId::Linux, 7, 70, &wire, 1, 4)
+        else {
+            panic!("a plan sets the patch's phase");
+        };
+        assert_eq!(
+            key,
+            ActivityKey::PatchsetPatch {
+                patchset_id: 7,
+                patch_id: 70
+            }
+        );
+        assert_eq!(
+            phase,
+            Phase::Reviewing {
+                attempt: 1,
+                max_attempts: 4,
+                planned: vec!["goal".into(), "report".into()],
+            }
+        );
+    }
+
+    /// Planned stages reach a reader labelled and ranked as their own rows
+    /// will be, and a phase persisted by a build that kept no plan still reads.
+    #[test]
+    fn test_planned_stages_are_served_labelled_and_ranked() {
+        let mut entries = vec![ActivityEntry {
+            key: "patchset:7/patch:70".into(),
+            phase: Some(Phase::Reviewing {
+                attempt: 1,
+                max_attempts: 1,
+                planned: vec!["goal".into(), "report".into()],
+            }),
+            description: String::new(),
+            patch_id: Some(70),
+            stage: None,
+            stage_label: None,
+            order: None,
+            age_seconds: None,
+            idle_seconds: None,
+            updated_at: None,
+            planned: Vec::new(),
+        }];
+        annotate(&mut entries, ProjectId::Linux);
+        let planned = &entries[0].planned;
+        assert_eq!(planned.len(), 2);
+        for p in planned {
+            assert_eq!(
+                p.stage_label.as_deref(),
+                crate::workflows::stage_short_label(ProjectId::Linux, &p.stage)
+            );
+            assert_eq!(
+                p.order,
+                crate::workflows::stage_order(ProjectId::Linux, &p.stage)
+            );
+            assert!(p.order.is_some(), "{p:?}");
+        }
+        assert!(planned[0].order < planned[1].order);
+
+        let old: Phase =
+            serde_json::from_str(r#"{"kind":"reviewing","attempt":1,"max_attempts":2}"#).unwrap();
+        assert_eq!(
+            old,
+            Phase::Reviewing {
+                attempt: 1,
+                max_attempts: 2,
+                planned: Vec::new(),
+            }
+        );
     }
 }

@@ -143,6 +143,7 @@ async fn test_activity_endpoint_reports_live_work() {
         Phase::Reviewing {
             attempt: 1,
             max_attempts: 1,
+            planned: Vec::new(),
         },
     );
     for (stage, turn) in [("locking", 9), ("security", 2)] {

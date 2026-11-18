@@ -487,6 +487,20 @@ pub struct ActivityEntry {
     pub idle_seconds: Option<u64>,
     /// Unix time the row was last written. Persisted entries only.
     pub updated_at: Option<i64>,
+    /// For a patch that is reviewing, the stages its plan holds, labelled and
+    /// ranked like stage entries, so stages not started yet can be shown as
+    /// pending. Empty for anything else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned: Vec<PlannedStage>,
+}
+
+/// A stage a patch's review plan holds, with the same label and rank the
+/// stage's own entry carries once it starts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlannedStage {
+    pub stage: String,
+    pub stage_label: Option<String>,
+    pub order: Option<u32>,
 }
 
 fn lenient_phase<'de, D>(deserializer: D) -> Result<Option<crate::activity::Phase>, D::Error>
