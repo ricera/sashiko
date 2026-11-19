@@ -59,6 +59,7 @@ const NAMES = [
     'renderFindingRow', 'renderFindingsList', 'parseSeverityCalibration', 'renderSeverityCalibration',
     // A review's tool calls, on its card.
     'isCallCount', 'toolCallBreakdown', 'toolCallsText', 'toolCallsTitle', 'reviewToolCallsValue',
+    'toolCallsByPatch', 'livePatchStatusHtml',
 ];
 
 // Top-level consts the functions above read.
@@ -1241,15 +1242,48 @@ function toolCallCardChecks(fns, expect) {
         && toolCallsLine(card({ id: 6, status: 'Reviewed', tool_calls: null })) === '—');
 }
 
+// While a patch is reviewed its status line carries the count of the attempt
+// it is on, from the activity poll, keyed by patch so it lands on its own line.
+function toolCallLiveChecks(fns, expect) {
+    const quiet = f => { try { return f(); } catch (e) { return `THREW ${e}`; } };
+    const byPatch = quiet(() => fns.toolCallsByPatch([
+        { patch_id: 7, attempt: 1, total: 3 }, null, 'x', { total: 9 }, { patch_id: '8', attempt: 2, total: 5 }]));
+    expect('live: the poll is keyed by numeric patch id, malformed entries skipped',
+        byPatch instanceof Map && byPatch.size === 2 && byPatch.get(7)?.total === 3 && byPatch.get(8)?.total === 5);
+    expect('live: no list from an older daemon gives no counts',
+        [undefined, null, 'x', {}].every(l => quiet(() => fns.toolCallsByPatch(l)).size === 0));
+    const calls = { patch_id: 7, attempt: 1, total: 12,
+        by_reference: callSplit([{ name: 'kernel', calls: 4 }, { name: 'rdma-core', calls: 0 }]) };
+    expect('live: the status line reads the summary, then the count',
+        fns.livePatchStatusHtml('Goal · turn 2/40', calls)
+            === 'Goal · turn 2/40 · 12 tool calls (4 to kernel, 0 to rdma-core)');
+    expect('live: a retry says which attempt the count is of',
+        fns.livePatchStatusHtml('Goal', { ...calls, attempt: 2 }) === 'Goal · 12 tool calls on attempt 2 (4 to kernel, 0 to rdma-core)');
+    expect('live: the count alone when there is no summary',
+        fns.livePatchStatusHtml('', calls) === '12 tool calls (4 to kernel, 0 to rdma-core)');
+    expect('live: the summary alone when there is no count',
+        fns.livePatchStatusHtml('Goal', null) === 'Goal' && fns.livePatchStatusHtml('Goal', 'x') === 'Goal');
+    expect('live: nothing to say gives an empty line', fns.livePatchStatusHtml('', null) === '');
+    const evil = fns.livePatchStatusHtml('<img src=x onerror=alert(1)>', calls);
+    expect('live: the summary is escaped', !evil.includes('<img') && evil.includes('&lt;img'));
+    const poll = grab('startPatchStatusPolling');
+    expect('live: the poller paints each line with its own patch\'s count',
+        poll.includes('toolCallsByPatch(act.tool_calls)') && poll.includes('toolCalls.get(pid)')
+            && poll.includes('livePatchStatusHtml(patchLiveSummary(patch, rows), calls)'));
+    expect('live: the poller explains the count on hover only when there is one',
+        poll.includes("span.title = calls ? toolCallsTitle() : ''"));
+}
+
 function toolCallChecks(fns) {
     const failed = [];
     const expect = (name, cond) => { if (!cond) failed.push(name); };
-    for (const group of [toolCallWordingChecks, toolCallMalformedChecks, toolCallCardChecks]) {
+    for (const group of [toolCallWordingChecks, toolCallMalformedChecks, toolCallCardChecks,
+                         toolCallLiveChecks]) {
         try { group(fns, expect); } catch (e) { failed.push(`${group.name}: threw ${e}`); }
     }
     return failed;
 }
-console.log('tool calls on the card');
+console.log('tool calls on the card and the live status line');
 {
     const toolCallFailures = toolCallChecks(ctx);
     check('every tool-call check passes', toolCallFailures.length === 0, toolCallFailures.join(', '));
@@ -1284,6 +1318,19 @@ console.log('tool calls on the card');
             mutate('renderReviewCard', '<strong>Tool calls:</strong> ${reviewToolCallsValue(r)}', '')],
         ['a tool-call line without its explanation is caught',
             mutate('renderReviewCard', ' title="${escapeHtml(toolCallsTitle())}"', '')],
+        ['a live line that does not escape its summary is caught',
+            mutate('livePatchStatusHtml', 'escapeHtml(summary)', 'summary')],
+        ['a live line that drops the count is caught',
+            mutate('livePatchStatusHtml', 'toolCallsText(calls, calls.attempt)', "''")],
+        ['a live line that ignores the attempt is caught',
+            mutate('livePatchStatusHtml', 'toolCallsText(calls, calls.attempt)', 'toolCallsText(calls, 1)')],
+        ['a live line with the count before the summary is caught',
+            mutate('livePatchStatusHtml', "[summary ? escapeHtml(summary) : '', callsText]",
+                "[callsText, summary ? escapeHtml(summary) : '']")],
+        ['a poll map keyed by string ids is caught',
+            mutate('toolCallsByPatch', '.map(c => [Number(c.patch_id), c])', '.map(c => [c.patch_id, c])')],
+        ['a poll map that keeps malformed entries is caught',
+            mutate('toolCallsByPatch', "c && typeof c === 'object' && ", '')],
     ];
     for (const [name, broken] of toolCallMutations) {
         check(name, toolCallChecks(broken).length > 0);

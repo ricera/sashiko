@@ -4506,6 +4506,28 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
             return '';
         }
 
+        // The activity poll's tool_calls as a map from numeric patch id to that
+        // patch's entry, so a count is only ever painted on its own patch's
+        // line. A response without the list, from an older daemon, or with
+        // something other than a list, gives an empty map, so the lines paint
+        // as they did before the counts existed.
+        function toolCallsByPatch(list) {
+            if (!Array.isArray(list)) return new Map();
+            return new Map(list
+                .filter(c => c && typeof c === 'object' && Number.isFinite(Number(c.patch_id)))
+                .map(c => [Number(c.patch_id), c]));
+        }
+
+        // A running patch's status line, as HTML: what its review is doing
+        // now, then how many tool calls the attempt it is on has made, and
+        // where, so a reader watches the count rise and can tell whether the
+        // model has looked at a reference tree yet. Either part may be
+        // missing; '' when both are.
+        function livePatchStatusHtml(summary, calls) {
+            const callsText = calls && typeof calls === 'object' ? toolCallsText(calls, calls.attempt) : '';
+            return [summary ? escapeHtml(summary) : '', callsText].filter(Boolean).join(' · ');
+        }
+
         // The status cell of a patch whose review is running, filled in by
         // startPatchStatusPolling. Carries the patch's id, a number.
         function liveStatusPlaceholder(patch) {
@@ -4530,10 +4552,14 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
                     if (res.ok) {
                         const act = await res.json();
                         finished = !!act.finished;
+                        const toolCalls = toolCallsByPatch(act.tool_calls);
                         spans.forEach(span => {
-                            const { patch, rows } = stageRowsFromActivity(act.entries, Number(span.dataset.patchId));
-                            const text = patchLiveSummary(patch, rows);
-                            if (text) span.textContent = text;
+                            const pid = Number(span.dataset.patchId);
+                            const { patch, rows } = stageRowsFromActivity(act.entries, pid);
+                            const calls = toolCalls.get(pid) || null;
+                            const html = livePatchStatusHtml(patchLiveSummary(patch, rows), calls);
+                            if (html) span.innerHTML = html;
+                            span.title = calls ? toolCallsTitle() : '';
                         });
                     }
                 } catch (e) {
