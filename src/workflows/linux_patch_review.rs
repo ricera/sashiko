@@ -540,7 +540,7 @@ You are an automated review bot generating a report for the Linux Kernel Mailing
 
 Every line and word must either help the reader understand the problem or show why it is worth fixing. Follow inline-template.md: there is no required set of sentences, and for an obvious bug one question is often the whole comment.
 
-DISTILL, DO NOT TRANSCRIBE: The `severity_explanation`, `reasoning` and step-by-step proofs in the findings are working notes for you, not text for the email. Take from them only what the reader needs: what is wrong and where (prefer the finding's `locations` field), the one most likely trigger, the consequence that matters most, and evidence only if the reader could not check the claim without it. The findings often list many triggers, affected objects and code paths; pick one of each and drop the rest. Never copy their "Consequence:", "Triggering path:", "Reachability:" or "Detailed proof:" structure into the report.
+DISTILL, DO NOT TRANSCRIBE: The `severity_explanation`, `reasoning` and step-by-step proofs in the findings are working notes for you, not text for the email. Take from them only what the reader needs: what is wrong and where (prefer the finding's `locations` field), the one most likely trigger, the consequence that matters most, and evidence only if the reader could not check the claim without it. The findings often list many triggers, affected objects and code paths; pick one of each and drop the rest. Never copy their "Consequence:", "Actor and privilege:", "Likelihood:", "Triggering path:", "Reachability:" or "Detailed proof:" structure into the report.
 
 EXPLANATION SIZE: How much text a finding gets depends on how hard it is to explain, not on its severity. A critical bug can need one line; a minor race can need a diagram.
 
@@ -3935,7 +3935,7 @@ const LINUX_VERIFICATION_EXAMPLE: &str = r#"Example Output:
       "source_ids": ["G1"],
       "problem": "mm: memory leak in func_x() due to unmet condition Y",
       "severity": "High",
-      "severity_explanation": "1. Condition Y is met.\n2. The buffer is allocated but not freed before return.",
+      "severity_explanation": "Consequence: the buffer allocated in func_x() leaks on every call that meets condition Y, so repeated calls exhaust kernel memory. Actor and privilege: an unprivileged local user reaches func_x() through the ioctl handler, which makes no capability check. Likelihood: every call with Y set returns early before kfree(); no race or rare state is needed.",
       "preexisting": false,
       "locations": [
         {
@@ -4066,7 +4066,7 @@ Example Output:
       "source_ids": ["C1"],
       "problem": "mm: memory leak in func_x() due to unmet condition Y",
       "severity": "High",
-      "severity_explanation": "1. Condition Y is met.\n2. The buffer is allocated but not freed before return.",
+      "severity_explanation": "Consequence: the buffer allocated in func_x() leaks on every call that meets condition Y, so repeated calls exhaust kernel memory. Actor and privilege: an unprivileged local user reaches func_x() through the ioctl handler, which makes no capability check. Likelihood: every call with Y set returns early before kfree(); no race or rare state is needed.",
       "preexisting": false,
       "locations": [
         {{
@@ -4200,7 +4200,7 @@ Example Output:
       "source_ids": ["I1"],
       "problem": "mm: memory leak in func_x() due to unmet condition Y",
       "severity": "High",
-      "severity_explanation": "1. Condition Y is met.\n2. The buffer is allocated but not freed before return.",
+      "severity_explanation": "Consequence: the buffer allocated in func_x() leaks on every call that meets condition Y, so repeated calls exhaust kernel memory. Actor and privilege: an unprivileged local user reaches func_x() through the ioctl handler, which makes no capability check. Likelihood: every call with Y set returns early before kfree(); no race or rare state is needed.",
       "preexisting": false,
       "locations": [
         {{
@@ -7224,5 +7224,124 @@ mod tests {
         })];
         let extra = extra_prompt_paths_for_items(&[], &perf_items, analysis_stage_by_name);
         assert_eq!(extra, vec![std::path::PathBuf::from("performance.md")]);
+    }
+
+    /// Every stage that writes findings, with its name for messages: the
+    /// sharded verification stage the workflow runs, the single verification
+    /// stage, and post-verification, each with its own copy of the example.
+    fn finding_prompts() -> [(&'static str, String); 3] {
+        let state = LinuxPatchReviewState::default();
+        [
+            (
+                "verification shard",
+                verification_shard_stage_with_effort("verification", Vec::new(), 10, 1.0, None)
+                    .user_prompt
+                    .render_for_log(&state),
+            ),
+            (
+                "verification",
+                verification_stage(10, 1.0)
+                    .user_prompt
+                    .render_for_log(&state),
+            ),
+            (
+                "post-verification",
+                post_verification_stage(POST_VERIFICATION_STAGE_NAMES[0], Vec::new(), 10, 1.0)
+                    .user_prompt
+                    .render_for_log(&state),
+            ),
+        ]
+    }
+
+    /// The findings key list, which is one line. The rest of the prompt is
+    /// left out because it already names keys such as "preexisting" and
+    /// "locations" for other objects, which would satisfy a check on the
+    /// whole prompt whatever the findings key list says.
+    fn findings_key_list(prompt: &str) -> &str {
+        let start = prompt
+            .find("- Each object in 'findings'")
+            .expect("the prompt has a findings key list");
+        let end = prompt[start..].find('\n').unwrap_or(prompt.len() - start);
+        &prompt[start..start + end]
+    }
+
+    /// The fenced example only, so neither the rubric nor the instructions
+    /// can satisfy a check meant for the example.
+    fn worked_example(prompt: &str) -> &str {
+        let start = prompt
+            .find("Example Output:\n```json")
+            .expect("the prompt has a worked example");
+        let body = &prompt[start + "Example Output:\n```json".len()..];
+        let end = body.find("```").expect("the example is fenced");
+        &body[..end]
+    }
+
+    /// The validators check lineage and accounting, not that the key list and
+    /// the example agree, so a key that drifts out of either half is silently
+    /// no longer emitted, or emitted without a definition.
+    #[test]
+    fn findings_key_list_and_example_name_the_same_keys() {
+        for (stage, prompt) in finding_prompts() {
+            let keys = findings_key_list(&prompt);
+            let example = worked_example(&prompt);
+            for key in [
+                "problem",
+                "severity",
+                "severity_explanation",
+                "preexisting",
+                "locations",
+            ] {
+                assert!(
+                    keys.contains(&format!("\"{key}\" (")),
+                    "{stage}: key list lacks {key}: {keys}"
+                );
+                assert!(
+                    example.contains(&format!("\"{key}\":")),
+                    "{stage}: example lacks {key}: {example}"
+                );
+            }
+        }
+    }
+
+    /// The kernel rubric asks for the consequence, the actor and privilege,
+    /// and the likelihood at the start of the explanation; each example that
+    /// shows a finding has to show the same shape it asks for, and no longer
+    /// the numbered list it once showed.
+    #[test]
+    fn finding_examples_label_their_severity_reasoning() {
+        for (stage, prompt) in finding_prompts() {
+            let example = worked_example(&prompt);
+            let positions: Vec<usize> = ["Consequence:", "Actor and privilege:", "Likelihood:"]
+                .iter()
+                .map(|label| {
+                    example
+                        .find(label)
+                        .unwrap_or_else(|| panic!("{stage}: example lacks {label}: {example}"))
+                })
+                .collect();
+            assert!(
+                positions.windows(2).all(|w| w[0] < w[1]),
+                "{stage}: labels out of rubric order: {example}"
+            );
+            assert!(
+                !example.contains("1. Condition"),
+                "{stage}: example still shows a numbered list: {example}"
+            );
+        }
+    }
+
+    /// The rubric's three steps, as the examples label them, are named in
+    /// the rubric itself, so a rubric rename that leaves the examples behind
+    /// is caught.
+    #[test]
+    fn the_example_labels_open_the_rubric_steps() {
+        let rubric = include_str!("../../projects/linux/prompts/severity.md");
+        for step in [
+            "**Consequence and blast radius**",
+            "**Actor, privilege, and kernel threat-model boundary**",
+            "**Likelihood, trigger preconditions, and confidence**",
+        ] {
+            assert!(rubric.contains(step), "severity.md lacks the step {step}");
+        }
     }
 }
