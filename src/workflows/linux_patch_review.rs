@@ -47,7 +47,8 @@ const KERNEL_REFERENCE_DESCRIPTION: &str = "The Linux kernel tree the code under
 /// module, and several in-tree conventions the model would otherwise enforce do
 /// not exist there. Only a kernel reference implies that, so a configuration
 /// with only a userspace tree such as rdma-core must not claim it: telling an
-/// in-tree review that Fixes: tags do not apply would suppress real findings.
+/// in-tree review that lore threads and mainline paths do not apply would
+/// suppress real findings.
 ///
 /// Only the references attached to this patch reach here; those left dormant
 /// by their `applies_to` are not passed in. So a kernel entry scoped away from
@@ -116,9 +117,10 @@ fn reference_context_block(references: &[ReferenceRepo]) -> String {
              evidence of what the module does.\n\n\
              Consequences of being out-of-tree, all of which change what counts as a \
              finding:\n\
-             - Fixes: tags, lore threads, and 'look forward in git history for the fix' do \
-             not apply. There is no mainline history in this repository to search, and a \
-             missing Fixes: tag is not a defect here.\n\
+             - Fixes: tags name commits in this repository's own history, not mainline \
+             commits. Judge a Fixes: tag, or the lack of one, against this repository's \
+             history as the commit message audit describes. Lore threads and mainline \
+             history do not apply, and a fix need not cite a mainline commit.\n\
              - Compatibility shims and kernel-version #ifdefs are expected in this \
              codebase; they exist because the module supports several kernel releases. Do \
              not report them as unnecessary complexity unless the specific logic is wrong.\n\
@@ -5777,7 +5779,8 @@ mod tests {
 
     /// The reference framing must reach the model when a reference is attached,
     /// and must leave an in-tree review untouched -- telling an in-tree review
-    /// that Fixes: tags do not apply would suppress real findings.
+    /// that lore threads and mainline paths do not apply would suppress real
+    /// findings.
     #[test]
     fn reference_blocks_render_only_when_attached() {
         let in_tree = render_with(vec![]);
@@ -5863,6 +5866,29 @@ mod tests {
         );
         assert!(!caveats.contains("rdma-core"), "{caveats}");
         assert!(!caveats.contains("ionic-rdma-v59"), "{caveats}");
+    }
+
+    /// Out-of-tree modules keep their own history and cite their own commits
+    /// in Fixes: tags, and the commit message audit checks them there, so the
+    /// caveats must neither call a missing tag harmless nor send the model to
+    /// mainline for one.
+    #[test]
+    fn out_of_tree_caveats_audit_fixes_against_the_modules_history() {
+        let prompt = render_with(vec![reference("kernel", ReferenceKind::Kernel, "v7.2")]);
+        let caveats = &prompt[prompt.find("=== Out-of-Tree Module ===").unwrap()..];
+        assert!(
+            caveats.contains("Fixes: tags name commits in this repository's own history"),
+            "{caveats}"
+        );
+        assert!(
+            caveats.contains("as the commit message audit describes"),
+            "{caveats}"
+        );
+        assert!(!caveats.contains("not a defect"), "{caveats}");
+        assert!(
+            !caveats.contains("do not apply. There is no mainline history"),
+            "{caveats}"
+        );
     }
 
     /// An out-of-tree module often ships its own copy of a driver the kernel

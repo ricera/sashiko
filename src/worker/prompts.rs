@@ -1979,8 +1979,8 @@ mod tests {
 
     /// The reference framing must reach the model, and the out-of-tree caveats
     /// must stay away unless a kernel reference is attached -- telling an
-    /// in-tree review that Fixes: tags do not apply would suppress real
-    /// findings.
+    /// in-tree review that lore threads and mainline paths do not apply would
+    /// suppress real findings.
     #[tokio::test]
     async fn oot_context_reaches_the_stage_context_only_when_grounded() {
         use crate::settings::ReferenceKind;

@@ -445,9 +445,12 @@ This does several things:
   and asking the model to cite `repo:file:line` for any contract it claims.
 - When a `kind = "kernel"` reference is attached, the prompt also states that
   the repository under review is an out-of-tree module and withdraws the
-  in-tree conventions that do not apply -- `Fixes:` tags, lore threads, and
-  treating compat `#ifdef`s as needless complexity. A configuration with only
-  `"source"` references, such as rdma-core alone, does not get this block.
+  in-tree conventions that do not apply -- lore threads, mainline paths, and
+  treating compat `#ifdef`s as needless complexity. `Fixes:` tags are still
+  audited, but against the module's own history rather than mainline's, and
+  the `Signed-off-by:` audit applies as it does in-tree. A configuration with
+  only `"source"` references, such as rdma-core alone, does not get this
+  block.
 - When a `kind = "kernel"` reference is attached, the review's kernel knowledge
   comes from it rather than from the repository under review, which has
   neither: code notes are chosen by the reference's pinned commit, keeping only
@@ -619,7 +622,8 @@ is invited to wander into it, while an `rdma/drv/` patch gets both.
 - **The kernel rule.** The out-of-tree caveats appear only when a
   `kind = "kernel"` reference is attached to that patch. A kernel entry may be
   scoped, but a patch it is dormant for is framed as an in-tree review --
-  `Fixes:` tags, lore and mainline paths are expected again -- and reads no
+  `Fixes:` tags name mainline commits, and lore and mainline paths are
+  expected again -- and reads no
   kernel tree. Do not scope the kernel entry of an out-of-tree module.
 
   The caveats also say that the module replaces the kernel's version of
