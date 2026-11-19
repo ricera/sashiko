@@ -24,11 +24,11 @@ use crate::workflow::prompt::PromptTemplate;
 use crate::workflow::stage::{ExecutableStage, Stage};
 use crate::workflows::linux_patch_review::{
     AnalysisStage, KERNEL_THREAT_MODEL_PLACEHOLDER, LinuxPatchReviewState,
-    SERIES_CONTEXT_PLACEHOLDER, VERIFICATION_STAGE_NAMES, VerificationOutput,
-    apply_verification_shard_output, batch_clusters_for_verification, effective_clusters,
-    extra_prompt_paths_for_clusters, format_verification_shard_feedback,
-    kernel_threat_model_severity_section, render_clusters_with_untrusted_prior_context,
-    validate_verification_shard_output,
+    SERIES_CONTEXT_PLACEHOLDER, SPECULATIVE_VERIFICATION_KEY, SpeculativeMark,
+    VERIFICATION_STAGE_NAMES, VerificationOutput, apply_verification_shard_output,
+    batch_clusters_for_verification, effective_clusters, extra_prompt_paths_for_clusters,
+    format_verification_shard_feedback, kernel_threat_model_severity_section,
+    render_clusters_with_untrusted_prior_context, validate_verification_shard_output,
 };
 
 /// Project-specific inputs of a verification shard stage.
@@ -40,6 +40,9 @@ pub struct VerificationShardProfile {
     pub instruction: &'static str,
     /// Description of the `"problem"` key of a finding (naming conventions).
     pub problem_rule: &'static str,
+    /// Whether the project's rubric defines the `speculative` mark, and so
+    /// whether findings are asked for it and checked for it.
+    pub speculative: SpeculativeMark,
     /// Optional example output appended to the schema (may be empty).
     pub example_output: &'static str,
     pub wants_series_context: bool,
@@ -69,6 +72,10 @@ fn shard_user_template(profile: &VerificationShardProfile) -> String {
     } else {
         format!("\n\n{}", profile.example_output)
     };
+    let speculative_rule = match profile.speculative {
+        SpeculativeMark::Required => format!("{SPECULATIVE_VERIFICATION_KEY}, "),
+        SpeculativeMark::NotAsked => String::new(),
+    };
     format!(
         "{instruction}\n\n\
          <false_positive_guide>\n@include(\"false-positive-guide.md\")\n</false_positive_guide>\n\n\
@@ -76,7 +83,7 @@ fn shard_user_template(profile: &VerificationShardProfile) -> String {
          {CLUSTER_DIRECTIVE}{series_context}\n\n\
          Candidate Clusters to Verify:\n{{{{candidate_clusters}}}}\n\n\
          {LINEAGE_RULES}\n\
-         - Each object in 'findings' MUST use the keys: \"source_ids\" (non-empty array of cluster G* IDs), {problem_rule}, \"severity\" (\"Low\", \"Medium\", \"High\", \"Critical\", or \"Unknown\"), \"severity_explanation\" (plain-text detailed reasoning and proof, NEVER using backquotes), \"preexisting\" (boolean), and \"locations\" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be \"PARENT\" for deleted/pre-patch code or \"REVISION\" for added/modified/context code).\n\
+         - Each object in 'findings' MUST use the keys: \"source_ids\" (non-empty array of cluster G* IDs), {problem_rule}, {speculative_rule}\"severity\" (\"Low\", \"Medium\", \"High\", \"Critical\", or \"Unknown\"), \"severity_explanation\" (plain-text detailed reasoning and proof, NEVER using backquotes), \"preexisting\" (boolean), and \"locations\" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be \"PARENT\" for deleted/pre-patch code or \"REVISION\" for added/modified/context code).\n\
          {INCONCLUSIVE_RULE}{example}",
         instruction = profile.instruction,
         problem_rule = profile.problem_rule,
@@ -97,6 +104,7 @@ pub fn verification_shard_stage(
     let clusters_for_validate = shard_clusters.clone();
     let clusters_for_reduce = shard_clusters;
     let stage_lookup = profile.stage_lookup;
+    let speculative = profile.speculative;
 
     let mut user_template =
         PromptTemplate::<LinuxPatchReviewState>::new(shard_user_template(profile))
@@ -132,7 +140,7 @@ pub fn verification_shard_stage(
         .output_format(
             OutputFormat::json()
                 .with_validator(move |out: &VerificationOutput, _: &LinuxPatchReviewState| {
-                    validate_verification_shard_output(out, &clusters_for_validate)
+                    validate_verification_shard_output(out, &clusters_for_validate, speculative)
                 })
                 .with_feedback_formatter(format_verification_shard_feedback),
         )

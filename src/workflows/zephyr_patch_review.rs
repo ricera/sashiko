@@ -33,7 +33,8 @@ use crate::workflows::guard::{normalize_guide_name, normalize_stage_name};
 use crate::workflows::linux_patch_review::{
     AnalysisStage, COMBINED_ANALYSIS_SHORT_LABEL, COMBINED_ANALYSIS_STAGE_NAME, ConsolidationStage,
     LinuxPatchReviewState, POST_VERIFICATION_STAGE_NAMES, PlanningOutput, PostVerificationOutput,
-    SERIES_CONTEXT_PLACEHOLDER, StageConcernsOutput, VerificationOutput,
+    SERIES_CONTEXT_PLACEHOLDER, SPECULATIVE_POST_VERIFICATION_KEY, SPECULATIVE_VERIFICATION_KEY,
+    SpeculativeMark, StageConcernsOutput, VerificationOutput,
     append_stage_dismissed_concerns_with_prompts, append_stage_items_with_prompts,
     apply_planning_stage_output, apply_post_verification_stage_output,
     apply_verification_stage_output, batch_inconclusive_concerns_by_severity,
@@ -740,7 +741,7 @@ Aggregated Dismissed Concerns:
 
 Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismissed_concerns' arrays.
 - LINEAGE REQUIREMENT ('source_ids'): Every item in Aggregated Concerns has an "id" ("C1", "C2", ...) and every item in Aggregated Dismissed Concerns has an "id" ("D1", "D2", ...). Every object in 'findings', 'inconclusive_concerns', and 'dismissed_concerns' MUST include a non-empty "source_ids" array of strings listing the exact input "C*" and/or "D*" IDs consolidated into that output item. Every input "C*" and "D*" ID MUST appear in at least one output item's "source_ids". Category 1a 'findings' may ONLY reference "C*" IDs (any contested "C*" + "D*" or promoted "D*" must be routed to 'inconclusive_concerns'), and Category 1b 'dismissed_concerns' may ONLY reference "D*" IDs in "source_ids" (never "C*" IDs).
-- Each object in 'findings' (Category 1a: Well-Justified Concerns) MUST use the keys: "source_ids" (non-empty array of "C*" IDs only), "problem" (a short naming string under 80 characters starting with a Zephyr area prefix like 'kernel:', 'drivers: spi:', 'net: tcp:', 'Bluetooth: Host:', 'arch: arm:', 'dts:', NEVER using backquotes), "severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "severity_explanation" (detailed reasoning and proof), "preexisting" (boolean), and "locations" (array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code), and may include "stages" (array of stage names) and "prompts" (array of prompt files).
+- Each object in 'findings' (Category 1a: Well-Justified Concerns) MUST use the keys: "source_ids" (non-empty array of "C*" IDs only), "problem" (a short naming string under 80 characters starting with a Zephyr area prefix like 'kernel:', 'drivers: spi:', 'net: tcp:', 'Bluetooth: Host:', 'arch: arm:', 'dts:', NEVER using backquotes), {SPECULATIVE_VERIFICATION_KEY}, "severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "severity_explanation" (detailed reasoning and proof), "preexisting" (boolean), and "locations" (array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code), and may include "stages" (array of stage names) and "prompts" (array of prompt files).
 - Each object in 'inconclusive_concerns' (Category 2: Inconclusive) MUST use the keys: "source_ids" (non-empty array of input IDs), "type", "description", "estimated_severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "signal_reason" ("mixed_signals", "speculative_concern", "speculative_dismissal", "series_interaction", or "other"), "concern_arguments" (consolidated arguments for why the bug can occur), "dismissal_arguments" (consolidated arguments/snippets from any competing or standalone dismissal, or "" if none), "verification_question" (the specific code question post-verification must answer with tools), "preexisting" (boolean), and "locations" (array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION"), and may include "stages" and "prompts".
 - Each object in 'dismissed_concerns' (Category 1b: Well-Justified Dismissals) MUST use the keys: "source_ids" (non-empty array of "D*" IDs only), "type", "description", "reasoning", and "locations" (array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION"), and may include "stages" and "prompts"."#
         ))
@@ -766,7 +767,9 @@ Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismiss
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
-                .with_validator(validate_verification_stage_output)
+                .with_validator(|out, s| {
+                    validate_verification_stage_output(out, s, SpeculativeMark::Required)
+                })
                 .with_feedback_formatter(format_verification_stage_feedback),
         )
         .policy(StagePolicy {
@@ -887,7 +890,7 @@ Inconclusive Concern(s) to Verify:
 
 Return ONLY a JSON object with 'findings' and 'dismissed_concerns' arrays. Every candidate in this batch MUST be accounted for in either 'findings' (if validated) or 'dismissed_concerns' (if disproved by concrete code, excluded by rule 1, or dismissed as a duplicate of a finding in `<validated_findings>`; never return both empty arrays).
 - LINEAGE REQUIREMENT ('source_ids'): Every inconclusive concern in this batch has an "id" ("I1", "I2", ...). Every object in 'findings' and 'dismissed_concerns' MUST include a non-empty "source_ids" array of strings listing the exact candidate "I*" ID(s) from this batch that it resolves, and every candidate "I*" ID in this batch MUST be accounted for in at least one output item's "source_ids".
-- Each object in 'findings' MUST use: "source_ids" (non-empty array of batch "I*" IDs), "problem" (a short naming string under 80 characters starting with a Zephyr area prefix like 'kernel:', 'drivers: spi:', 'net: tcp:', 'Bluetooth: Host:', 'arch: arm:', 'dts:', NEVER using backquotes), "severity" (Low, Medium, High, Critical, or Unknown), "severity_explanation" (detailed reasoning and proof), "preexisting" (boolean), "locations" (array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code).
+- Each object in 'findings' MUST use: "source_ids" (non-empty array of batch "I*" IDs), "problem" (a short naming string under 80 characters starting with a Zephyr area prefix like 'kernel:', 'drivers: spi:', 'net: tcp:', 'Bluetooth: Host:', 'arch: arm:', 'dts:', NEVER using backquotes), {SPECULATIVE_POST_VERIFICATION_KEY}, "severity" (Low, Medium, High, Critical, or Unknown), "severity_explanation" (detailed reasoning and proof), "preexisting" (boolean), "locations" (array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code).
 - Each object in 'dismissed_concerns' MUST use: "source_ids" (non-empty array of batch "I*" IDs), "description" (the candidate issue that was disproved), "reasoning" (step-by-step explanation of how the inspected code or policy rule disproves the candidate), and "locations" (a non-empty array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION", quoting the verbatim disproving code or target snippet)."#
         ))
         .include_file("false-positive-guide.md")
@@ -914,7 +917,11 @@ Return ONLY a JSON object with 'findings' and 'dismissed_concerns' arrays. Every
             OutputFormat::json()
                 .with_validator(
                     move |out: &PostVerificationOutput, _: &ZephyrPatchReviewState| {
-                        validate_post_verification_batch_items(out, &batch_for_validate)
+                        validate_post_verification_batch_items(
+                            out,
+                            &batch_for_validate,
+                            SpeculativeMark::Required,
+                        )
                     },
                 )
                 .with_feedback_formatter(format_post_verification_feedback),
@@ -1362,7 +1369,7 @@ mod tests {
             stage
                 .output_format
                 .validate(
-                    r#"{"findings": [{"problem": "kernel: missing bounds check", "severity": "High", "severity_explanation": "Unchecked length", "preexisting": false, "locations": []}], "inconclusive_concerns": [], "dismissed_concerns": []}"#,
+                    r#"{"findings": [{"problem": "kernel: missing bounds check", "speculative": false, "severity": "High", "severity_explanation": "Unchecked length", "preexisting": false, "locations": []}], "inconclusive_concerns": [], "dismissed_concerns": []}"#,
                     &state
                 )
                 .is_ok()
@@ -1632,12 +1639,12 @@ mod tests {
             } else if prompt.contains("# Per-finding post-verification") {
                 (
                     "post-verification",
-                    r#"{"findings": [{"source_ids": ["I1"], "problem": "drivers: foo: lock held across sleep", "severity": "Medium", "severity_explanation": "Stalls an ISR.", "preexisting": false, "locations": []}], "dismissed_concerns": []}"#,
+                    r#"{"findings": [{"source_ids": ["I1"], "problem": "drivers: foo: lock held across sleep", "speculative": false, "severity": "Medium", "severity_explanation": "Stalls an ISR.", "preexisting": false, "locations": []}], "dismissed_concerns": []}"#,
                 )
             } else if prompt.contains("# Verification and severity estimation") {
                 (
                     "verification",
-                    r#"{"findings": [{"source_ids": ["C1"], "problem": "drivers: foo: missing bounds check", "severity": "High", "severity_explanation": "Peer sets the length.", "preexisting": false, "locations": []}], "inconclusive_concerns": [{"source_ids": ["C2"], "type": "Locking / Race", "description": "lock held across sleep", "estimated_severity": "Medium", "signal_reason": "The callee may sleep.", "concern_arguments": "A callee may sleep.", "dismissal_arguments": null, "verification_question": "Does the callee sleep?", "preexisting": false, "locations": []}], "dismissed_concerns": []}"#,
+                    r#"{"findings": [{"source_ids": ["C1"], "problem": "drivers: foo: missing bounds check", "speculative": false, "severity": "High", "severity_explanation": "Peer sets the length.", "preexisting": false, "locations": []}], "inconclusive_concerns": [{"source_ids": ["C2"], "type": "Locking / Race", "description": "lock held across sleep", "estimated_severity": "Medium", "signal_reason": "The callee may sleep.", "concern_arguments": "A callee may sleep.", "dismissal_arguments": null, "verification_question": "Does the callee sleep?", "preexisting": false, "locations": []}], "dismissed_concerns": []}"#,
                 )
             } else if prompt.contains("# Trace execution flow") {
                 (

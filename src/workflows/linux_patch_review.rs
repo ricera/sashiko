@@ -759,7 +759,46 @@ fn format_concerns_feedback(violation: &str) -> String {
     )
 }
 
-fn validate_finding_object(finding: &Value, idx: usize) -> Result<(), String> {
+/// Whether a project's findings carry the `speculative` mark its severity
+/// rubric asks for. The finding validator is shared by every project, and a
+/// project whose rubric never defines the mark is neither asked for it nor
+/// checked for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeculativeMark {
+    /// The rubric defines the mark: the findings key list asks for it and the
+    /// validator requires it as a boolean.
+    Required,
+    /// The rubric does not define the mark.
+    NotAsked,
+}
+
+/// The definition of a finding's `speculative` key, in the words of the
+/// rubrics that define it, without the sentence that differs per stage.
+macro_rules! speculative_key_definition {
+    () => {
+        "\"speculative\" (boolean: true if the concrete path and preconditions that trigger the bug rest, in whole or in part, on an assumption that could not be verified from the code; severity.md caps a speculative finding at Medium, or Low when the consequence itself is minor. false if that path and its preconditions are established from the code. A low likelihood that is established from the code is reflected in the severity, not in this key, and uncertainty about the consequence alone does not make a finding speculative."
+    };
+}
+
+/// The `speculative` key of a finding written by a verification stage, which
+/// may only validate a concern that rests on concrete code proof.
+pub const SPECULATIVE_VERIFICATION_KEY: &str = concat!(
+    speculative_key_definition!(),
+    " A Category 1a finding rests on concrete code proof, so a concern you would mark true belongs in 'inconclusive_concerns' with \"signal_reason\": \"speculative_concern\" instead)"
+);
+
+/// The `speculative` key of a finding written by post-verification, which
+/// reports candidates it could not disprove.
+pub const SPECULATIVE_POST_VERIFICATION_KEY: &str = concat!(
+    speculative_key_definition!(),
+    " A candidate you report only because no code disproves it, without having established that path, is speculative; one whose path your tool inspection established is not, whatever its \"signal_reason\")"
+);
+
+fn validate_finding_object(
+    finding: &Value,
+    idx: usize,
+    speculative: SpeculativeMark,
+) -> Result<(), String> {
     let has_problem = finding
         .get("problem")
         .and_then(Value::as_str)
@@ -777,12 +816,25 @@ fn validate_finding_object(finding: &Value, idx: usize) -> Result<(), String> {
         .get("severity_explanation")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
+    let has_speculative = match speculative {
+        SpeculativeMark::Required => finding.get("speculative").is_some_and(Value::is_boolean),
+        SpeculativeMark::NotAsked => true,
+    };
     let has_preexisting = finding.get("preexisting").is_some_and(Value::is_boolean);
     let locations = finding.get("locations").and_then(Value::as_array);
-    if !has_problem || !has_severity || !has_explanation || !has_preexisting || locations.is_none()
+    if !has_problem
+        || !has_speculative
+        || !has_severity
+        || !has_explanation
+        || !has_preexisting
+        || locations.is_none()
     {
+        let speculative_rule = match speculative {
+            SpeculativeMark::Required => " boolean 'speculative',",
+            SpeculativeMark::NotAsked => "",
+        };
         return Err(format!(
-            "findings[{idx}] must have non-empty 'problem', valid 'severity' (Low, Medium, High, Critical, or Unknown), non-empty 'severity_explanation', boolean 'preexisting', and a 'locations' array."
+            "findings[{idx}] must have non-empty 'problem',{speculative_rule} valid 'severity' (Low, Medium, High, Critical, or Unknown), non-empty 'severity_explanation', boolean 'preexisting', and a 'locations' array."
         ));
     }
     validate_locations_side(locations.unwrap(), "findings", idx)?;
@@ -926,9 +978,10 @@ pub fn format_deduplication_feedback(violation: &str) -> String {
 pub fn validate_verification_shard_output(
     output: &VerificationOutput,
     shard_clusters: &[Value],
+    speculative: SpeculativeMark,
 ) -> Result<(), String> {
     for (idx, finding) in output.findings.iter().enumerate() {
-        validate_finding_object(finding, idx)?;
+        validate_finding_object(finding, idx, speculative)?;
     }
     for (idx, inconclusive_concern) in output.inconclusive_concerns.iter().enumerate() {
         validate_inconclusive_concern_object(inconclusive_concern, idx)?;
@@ -1191,9 +1244,10 @@ pub fn format_verification_shard_feedback(violation: &str) -> String {
 pub fn validate_verification_stage_output(
     output: &VerificationOutput,
     state: &LinuxPatchReviewState,
+    speculative: SpeculativeMark,
 ) -> Result<(), String> {
     for (idx, finding) in output.findings.iter().enumerate() {
-        validate_finding_object(finding, idx)?;
+        validate_finding_object(finding, idx, speculative)?;
     }
 
     for (idx, inconclusive_concern) in output.inconclusive_concerns.iter().enumerate() {
@@ -1406,6 +1460,7 @@ pub fn format_verification_stage_feedback(violation: &str) -> String {
 pub fn validate_post_verification_batch_output(
     output: &PostVerificationOutput,
     expected_min_items: usize,
+    speculative: SpeculativeMark,
 ) -> Result<(), String> {
     if output.findings.is_empty() && output.dismissed_concerns.is_empty() {
         return Err(
@@ -1421,7 +1476,7 @@ pub fn validate_post_verification_batch_output(
         ));
     }
     for (idx, finding) in output.findings.iter().enumerate() {
-        validate_finding_object(finding, idx)?;
+        validate_finding_object(finding, idx, speculative)?;
     }
     for (idx, dismissed) in output.dismissed_concerns.iter().enumerate() {
         let has_desc = dismissed
@@ -1452,6 +1507,7 @@ pub fn validate_post_verification_batch_output(
 pub fn validate_post_verification_batch_items(
     output: &PostVerificationOutput,
     batch: &[Value],
+    speculative: SpeculativeMark,
 ) -> Result<(), String> {
     let expected_ids: Vec<&str> = batch
         .iter()
@@ -1463,7 +1519,7 @@ pub fn validate_post_verification_batch_items(
     } else {
         1
     };
-    validate_post_verification_batch_output(output, min_items)?;
+    validate_post_verification_batch_output(output, min_items, speculative)?;
     if expected_ids.is_empty() {
         return Ok(());
     }
@@ -1506,7 +1562,7 @@ pub fn validate_post_verification_output(
     output: &PostVerificationOutput,
     _state: &LinuxPatchReviewState,
 ) -> Result<(), String> {
-    validate_post_verification_batch_output(output, 1)
+    validate_post_verification_batch_output(output, 1, SpeculativeMark::Required)
 }
 
 pub fn format_post_verification_feedback(violation: &str) -> String {
@@ -3934,6 +3990,7 @@ const LINUX_VERIFICATION_EXAMPLE: &str = r#"Example Output:
     {
       "source_ids": ["G1"],
       "problem": "mm: memory leak in func_x() due to unmet condition Y",
+      "speculative": false,
       "severity": "High",
       "severity_explanation": "Consequence: the buffer allocated in func_x() leaks on every call that meets condition Y, so repeated calls exhaust kernel memory. Actor and privilege: an unprivileged local user reaches func_x() through the ioctl handler, which makes no capability check. Likelihood: every call with Y set returns early before kfree(); no race or rare state is needed.",
       "preexisting": false,
@@ -3983,6 +4040,7 @@ pub static LINUX_VERIFICATION_PROFILE:
         stage_name: "verification",
         instruction: STAGE_VERIFICATION_INSTRUCTION,
         problem_rule: "\"problem\" (short naming string under 80 characters, preferably starting with a subsystem prefix like 'mm:' or 'bpf:', NEVER using backquotes, using fn_name() format for functions, describing the root cause)",
+        speculative: SpeculativeMark::Required,
         example_output: LINUX_VERIFICATION_EXAMPLE,
         wants_series_context: true,
         system_prompt: linux_system_prompt,
@@ -4054,7 +4112,7 @@ Aggregated Dismissed Concerns:
 
 Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismissed_concerns' arrays.
 - LINEAGE REQUIREMENT ('source_ids'): Every input item in Aggregated Concerns has an "id" ("C1", "C2", ...) and every input item in Aggregated Dismissed Concerns has an "id" ("D1", "D2", ...). Every output object across 'findings', 'inconclusive_concerns', and 'dismissed_concerns' MUST include a non-empty "source_ids" array listing the exact input "id" string(s) merged into that item (e.g. ["C1", "D2"]). Every input "id" (all C* and D* IDs) MUST appear in at least one output item's "source_ids". Category 1a 'findings' may ONLY reference C* IDs (any contested C* + D* or promoted D* must go to 'inconclusive_concerns'), and Category 1b 'dismissed_concerns' may ONLY reference D* IDs (never C* IDs).
-- Each object in 'findings' (Category 1a: Well-Justified Concerns) MUST use the keys: "source_ids" (non-empty array of C* input IDs), "problem" (a short naming string under 80 characters, preferably starting with a subsystem prefix like 'mm:' or 'bpf:', NEVER using backquotes, using fn_name() format for functions, describing the root cause), "severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "severity_explanation" (detailed plain-text reasoning and proof, never using markdown backticks), "preexisting" (boolean), and "locations" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code), and may include "stages" (array of stage names that raised the merged concern) and "prompts" (array of prompt files from the merged concern).
+- Each object in 'findings' (Category 1a: Well-Justified Concerns) MUST use the keys: "source_ids" (non-empty array of C* input IDs), "problem" (a short naming string under 80 characters, preferably starting with a subsystem prefix like 'mm:' or 'bpf:', NEVER using backquotes, using fn_name() format for functions, describing the root cause), {SPECULATIVE_VERIFICATION_KEY}, "severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "severity_explanation" (detailed plain-text reasoning and proof, never using markdown backticks), "preexisting" (boolean), and "locations" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code), and may include "stages" (array of stage names that raised the merged concern) and "prompts" (array of prompt files from the merged concern).
 - Each object in 'inconclusive_concerns' (Category 2: Inconclusive) MUST use the keys: "source_ids" (non-empty array of input IDs), "type", "description" (plain text, never use markdown backticks), "estimated_severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "signal_reason" ("mixed_signals", "speculative_concern", "speculative_dismissal", "series_interaction", or "other"), "concern_arguments" (consolidated plain-text arguments for why the bug can occur, no backticks), "dismissal_arguments" (consolidated plain-text arguments/snippets from any competing or standalone dismissal, or "" if none, no backticks), "verification_question" (the specific plain-text code question post-verification must answer with tools, no backticks), "preexisting" (boolean), and "locations" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION"), and may include "stages" and "prompts".
 - Each object in 'dismissed_concerns' (Category 1b: Well-Justified Dismissals) MUST use the keys: "source_ids" (non-empty array of D* input IDs), "type", "description" (plain text, never use markdown backticks), "reasoning" (plain text, never use markdown backticks), and "locations" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION"), and may include "stages" and "prompts".
 
@@ -4065,6 +4123,7 @@ Example Output:
     {{
       "source_ids": ["C1"],
       "problem": "mm: memory leak in func_x() due to unmet condition Y",
+      "speculative": false,
       "severity": "High",
       "severity_explanation": "Consequence: the buffer allocated in func_x() leaks on every call that meets condition Y, so repeated calls exhaust kernel memory. Actor and privilege: an unprivileged local user reaches func_x() through the ioctl handler, which makes no capability check. Likelihood: every call with Y set returns early before kfree(); no race or rare state is needed.",
       "preexisting": false,
@@ -4133,7 +4192,9 @@ Example Output:
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
-                .with_validator(validate_verification_stage_output)
+                .with_validator(|out, s| {
+                    validate_verification_stage_output(out, s, SpeculativeMark::Required)
+                })
                 .with_feedback_formatter(format_verification_stage_feedback),
         )
         .policy(StagePolicy {
@@ -4189,7 +4250,7 @@ Inconclusive Concern(s) to Verify:
 
 Return ONLY a JSON object with 'findings' and 'dismissed_concerns' arrays. Every candidate in this batch MUST be accounted for in either 'findings' (if validated) or 'dismissed_concerns' (ONLY if concrete code disproves the candidate; never return both empty arrays).
 - LINEAGE REQUIREMENT ('source_ids'): Each inconclusive concern in this batch has an "id" (e.g. "I1"). Every object in 'findings' and 'dismissed_concerns' MUST include a non-empty "source_ids" array listing the candidate "id"(s) from this batch that it resolves (e.g. ["I1"]), and every candidate "id" in this batch must be accounted for.
-- Each object in 'findings' MUST use: "source_ids" (non-empty array of candidate I* IDs from this batch), "problem" (a short naming string containing the vulnerability description. BUG NAME RULES: 1) less than 80 characters, 2) preferably start with a short subsystem prefix like 'mm:' or 'bpf:', 3) NEVER use backquotes, 4) if referring to a function, use fn_name() format, 5) try to describe the root cause instead of the consequence of the problem), "severity" (a string: Low, Medium, High, Critical, or Unknown), "severity_explanation" (a plain-text string detailing the reasoning and proof, never using markdown backticks), "preexisting" (a boolean: false whenever the patch introduces the bug or newly exposes, triggers, or makes reachable a latent defect that could not be triggered before the patch; true when the bug already existed at Baseline SHA before the patch series and was already triggerable before the patch, even if it lives in the same function, caller/callee, or cleanup path modified by the patch), "locations" (an array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code). Carry forward the locations from the validated candidate; if you gather better evidence, replace vague locations with the most precise verified locations. Do not invent line numbers; use null when exact values are unknown.
+- Each object in 'findings' MUST use: "source_ids" (non-empty array of candidate I* IDs from this batch), "problem" (a short naming string containing the vulnerability description. BUG NAME RULES: 1) less than 80 characters, 2) preferably start with a short subsystem prefix like 'mm:' or 'bpf:', 3) NEVER use backquotes, 4) if referring to a function, use fn_name() format, 5) try to describe the root cause instead of the consequence of the problem), {SPECULATIVE_POST_VERIFICATION_KEY}, "severity" (a string: Low, Medium, High, Critical, or Unknown), "severity_explanation" (a plain-text string detailing the reasoning and proof, never using markdown backticks), "preexisting" (a boolean: false whenever the patch introduces the bug or newly exposes, triggers, or makes reachable a latent defect that could not be triggered before the patch; true when the bug already existed at Baseline SHA before the patch series and was already triggerable before the patch, even if it lives in the same function, caller/callee, or cleanup path modified by the patch), "locations" (an array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code). Carry forward the locations from the validated candidate; if you gather better evidence, replace vague locations with the most precise verified locations. Do not invent line numbers; use null when exact values are unknown.
 - Each object in 'dismissed_concerns' MUST use: "source_ids" (non-empty array of candidate I* IDs from this batch), "description" (the candidate issue that was disproved, plain text, never use markdown backticks), "reasoning" (step-by-step plain-text explanation of how the inspected code disproves the candidate, never use markdown backticks), and "locations" (a non-empty array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION", quoting the verbatim disproving guard, lock, cleanup path, or caller/callee implementation).
 
 Example Output:
@@ -4199,6 +4260,7 @@ Example Output:
     {{
       "source_ids": ["I1"],
       "problem": "mm: memory leak in func_x() due to unmet condition Y",
+      "speculative": false,
       "severity": "High",
       "severity_explanation": "Consequence: the buffer allocated in func_x() leaks on every call that meets condition Y, so repeated calls exhaust kernel memory. Actor and privilege: an unprivileged local user reaches func_x() through the ioctl handler, which makes no capability check. Likelihood: every call with Y set returns early before kfree(); no race or rare state is needed.",
       "preexisting": false,
@@ -4255,7 +4317,11 @@ Example Output:
         .output_format(
             OutputFormat::json()
                 .with_validator(move |out, _state| {
-                    validate_post_verification_batch_items(out, &batch_for_validate)
+                    validate_post_verification_batch_items(
+                        out,
+                        &batch_for_validate,
+                        SpeculativeMark::Required,
+                    )
                 })
                 .with_feedback_formatter(format_post_verification_feedback),
         )
@@ -5167,14 +5233,19 @@ mod tests {
             dismissed_ids: vec![],
             dismissed_concerns: vec![json!({"description": "Dropped concern 1"})],
         };
-        let err = validate_verification_stage_output(&unexpected_dismissed, &state_no_dismissed)
-            .expect_err("cannot emit dismissed_concerns when input dismissed_concerns is empty");
+        let err = validate_verification_stage_output(
+            &unexpected_dismissed,
+            &state_no_dismissed,
+            SpeculativeMark::Required,
+        )
+        .expect_err("cannot emit dismissed_concerns when input dismissed_concerns is empty");
         assert!(err.contains("input dismissed_concerns is empty"));
 
         // Placing a raised concern into dismissed_concerns is rejected.
         let raised_in_dismissed = VerificationOutput {
             findings: vec![json!({
                 "problem": "mm: memory leak in foo()",
+                "speculative": false,
                 "severity": "High",
                 "severity_explanation": "Leaks buf on error path",
                 "preexisting": false,
@@ -5194,9 +5265,12 @@ mod tests {
                 }]
             })],
         };
-        let err_raised =
-            validate_verification_stage_output(&raised_in_dismissed, &state_with_concerns)
-                .expect_err("cannot move raised concern into dismissed_concerns");
+        let err_raised = validate_verification_stage_output(
+            &raised_in_dismissed,
+            &state_with_concerns,
+            SpeculativeMark::Required,
+        )
+        .expect_err("cannot move raised concern into dismissed_concerns");
         assert!(err_raised.contains("matches a raised concern in all_concerns"));
 
         // Empty findings and inconclusive_concerns when all_concerns is non-empty is rejected.
@@ -5216,11 +5290,12 @@ mod tests {
                 }]
             })],
         };
-        let err_empty_concerns =
-            validate_verification_stage_output(&both_empty_concerns, &state_with_concerns)
-                .expect_err(
-                    "findings and inconclusive_concerns cannot both be empty when concerns exist",
-                );
+        let err_empty_concerns = validate_verification_stage_output(
+            &both_empty_concerns,
+            &state_with_concerns,
+            SpeculativeMark::Required,
+        )
+        .expect_err("findings and inconclusive_concerns cannot both be empty when concerns exist");
         assert!(
             err_empty_concerns
                 .contains("'findings' and 'inconclusive_concerns' cannot both be empty")
@@ -5230,6 +5305,7 @@ mod tests {
         let both_empty_dismissed = VerificationOutput {
             findings: vec![json!({
                 "problem": "mm: memory leak in foo()",
+                "speculative": false,
                 "severity": "High",
                 "severity_explanation": "Leaks buf on error path",
                 "preexisting": false,
@@ -5241,8 +5317,7 @@ mod tests {
         };
         let err_empty_dismissed = validate_verification_stage_output(
             &both_empty_dismissed,
-            &state_with_concerns,
-        )
+            &state_with_concerns, SpeculativeMark::Required)
         .expect_err(
             "dismissed_concerns and inconclusive_concerns cannot both be empty when dismissed_concerns exist",
         );
@@ -5255,6 +5330,7 @@ mod tests {
         let valid_output = VerificationOutput {
             findings: vec![json!({
                 "problem": "mm: memory leak in foo()",
+                "speculative": false,
                 "severity": "High",
                 "severity_explanation": "Leaks buf on error path",
                 "preexisting": false,
@@ -5297,7 +5373,14 @@ mod tests {
                 }),
             ],
         };
-        assert!(validate_verification_stage_output(&valid_output, &state_with_concerns).is_ok());
+        assert!(
+            validate_verification_stage_output(
+                &valid_output,
+                &state_with_concerns,
+                SpeculativeMark::Required
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -5355,6 +5438,7 @@ mod tests {
         let valid = PostVerificationOutput {
             findings: vec![json!({
                 "problem": "mm: memory leak in foo()",
+                "speculative": false,
                 "severity": "High",
                 "severity_explanation": "Buffer allocated in foo() is not freed on error return.",
                 "preexisting": false,
@@ -5368,6 +5452,7 @@ mod tests {
         let empty_problem = PostVerificationOutput {
             findings: vec![json!({
                 "problem": "   ",
+                "speculative": false,
                 "severity": "High",
                 "severity_explanation": "Explanation",
                 "preexisting": false,
@@ -5389,8 +5474,9 @@ mod tests {
         assert!(err_non_obj.contains("findings[0] must have non-empty 'problem'"));
 
         // Multi-item batch requires every candidate in the batch to be accounted for.
-        let err_partial = validate_post_verification_batch_output(&valid, 2)
-            .expect_err("partial batch output must be rejected");
+        let err_partial =
+            validate_post_verification_batch_output(&valid, 2, SpeculativeMark::Required)
+                .expect_err("partial batch output must be rejected");
         assert!(err_partial.contains("2 inconclusive concern(s)"));
     }
 
@@ -5821,11 +5907,13 @@ mod tests {
             findings: vec![
                 json!({
                     "problem": "new regression",
+                    "speculative": false,
                     "severity": "High",
                     "preexisting": false,
                 }),
                 json!({
                     "problem": "another pre-existing",
+                    "speculative": false,
                     "severity": "Medium",
                     "severity_explanation": "Old leak",
                     "preexisting": true,
@@ -5877,6 +5965,7 @@ mod tests {
         let mut state = LinuxPatchReviewState {
             findings: vec![json!({
                 "problem": "earlier finding",
+                "speculative": false,
                 "severity": "High",
                 "preexisting": false,
             })],
@@ -5896,11 +5985,13 @@ mod tests {
             findings: vec![
                 json!({
                     "problem": "new post-verified finding",
+                    "speculative": false,
                     "severity": "High",
                     "preexisting": false,
                 }),
                 json!({
                     "problem": "post-verified pre-existing",
+                    "speculative": false,
                     "severity": "Medium",
                     "severity_explanation": "Old leak",
                     "preexisting": true,
@@ -5947,6 +6038,7 @@ mod tests {
         let ver_output = VerificationOutput {
             findings: vec![json!({
                 "problem": "net: unlocked access in foo_tx()",
+                "speculative": false,
                 "severity": "High",
                 "severity_explanation": "foo_tx() mutates x without holding foo_lock",
                 "preexisting": true,
@@ -6069,6 +6161,7 @@ mod tests {
         let mut pv_out = PostVerificationOutput {
             findings: vec![json!({
                 "problem": "net: deadlock in foo_lock() under RCU",
+                "speculative": false,
                 "severity": "High",
                 "severity_explanation": "Verified deadlock",
                 "preexisting": false,
@@ -6136,6 +6229,7 @@ mod tests {
             findings: vec![json!({
                 "source_ids": ["C1"],
                 "problem": "net: bug one",
+                "speculative": false,
                 "severity": "High",
                 "severity_explanation": "explain",
                 "preexisting": false,
@@ -6151,7 +6245,9 @@ mod tests {
                 "locations": proof_loc
             })],
         };
-        let err = validate_verification_stage_output(&incomplete_ver, &state).unwrap_err();
+        let err =
+            validate_verification_stage_output(&incomplete_ver, &state, SpeculativeMark::Required)
+                .unwrap_err();
         assert!(err.contains("C2"));
 
         // Putting a C* ID in Category 1b dismissed_concerns must be rejected.
@@ -6159,6 +6255,7 @@ mod tests {
             findings: vec![json!({
                 "source_ids": ["C1"],
                 "problem": "net: bug one",
+                "speculative": false,
                 "severity": "High",
                 "severity_explanation": "explain",
                 "preexisting": false,
@@ -6174,7 +6271,9 @@ mod tests {
                 "locations": proof_loc
             })],
         };
-        let err = validate_verification_stage_output(&illegal_1b, &state).unwrap_err();
+        let err =
+            validate_verification_stage_output(&illegal_1b, &state, SpeculativeMark::Required)
+                .unwrap_err();
         assert!(err.contains("C2"));
 
         // Putting D1 into Category 1a findings is rejected.
@@ -6182,6 +6281,7 @@ mod tests {
             findings: vec![json!({
                 "source_ids": ["C1", "D1"],
                 "problem": "net: bug one",
+                "speculative": false,
                 "severity": "High",
                 "severity_explanation": "explain",
                 "preexisting": false,
@@ -6202,7 +6302,9 @@ mod tests {
             dismissed_ids: vec![],
             dismissed_concerns: vec![],
         };
-        let err = validate_verification_stage_output(&illegal_1a, &state).unwrap_err();
+        let err =
+            validate_verification_stage_output(&illegal_1a, &state, SpeculativeMark::Required)
+                .unwrap_err();
         assert!(err.contains("D1") || err.contains("dismissed_concerns"));
 
         // Complete valid verification output succeeds and stamps VF1, I1, VD1, and UUID.
@@ -6210,6 +6312,7 @@ mod tests {
             findings: vec![json!({
                 "source_ids": ["C1"],
                 "problem": "net: bug one",
+                "speculative": false,
                 "severity": "High",
                 "severity_explanation": "explain",
                 "preexisting": false,
@@ -6236,7 +6339,10 @@ mod tests {
                 "locations": proof_loc
             })],
         };
-        assert!(validate_verification_stage_output(&valid_ver, &state).is_ok());
+        assert!(
+            validate_verification_stage_output(&valid_ver, &state, SpeculativeMark::Required)
+                .is_ok()
+        );
 
         apply_verification_stage_output(&mut state, valid_ver, analysis_stage_by_name);
         assert_eq!(state.verification_findings[0]["id"], "VF1");
@@ -6254,6 +6360,7 @@ mod tests {
             findings: vec![json!({
                 "source_ids": ["I99"],
                 "problem": "net: bug two",
+                "speculative": false,
                 "severity": "Medium",
                 "severity_explanation": "explain",
                 "preexisting": false,
@@ -6261,7 +6368,10 @@ mod tests {
             })],
             dismissed_concerns: vec![],
         };
-        assert!(validate_post_verification_batch_items(&bad_pv, &batch).is_err());
+        assert!(
+            validate_post_verification_batch_items(&bad_pv, &batch, SpeculativeMark::Required)
+                .is_err()
+        );
 
         // Merging multiple inconclusive concerns (I1, I2) in a single batch into one finding is valid.
         let two_inconclusive_concerns = vec![
@@ -6272,6 +6382,7 @@ mod tests {
             findings: vec![json!({
                 "source_ids": ["I1", "I2"],
                 "problem": "net: merged bug",
+                "speculative": false,
                 "severity": "Medium",
                 "severity_explanation": "explain",
                 "preexisting": false,
@@ -6280,13 +6391,19 @@ mod tests {
             dismissed_concerns: vec![],
         };
         assert!(
-            validate_post_verification_batch_items(&merged_pv, &two_inconclusive_concerns).is_ok()
+            validate_post_verification_batch_items(
+                &merged_pv,
+                &two_inconclusive_concerns,
+                SpeculativeMark::Required
+            )
+            .is_ok()
         );
 
         let good_pv = PostVerificationOutput {
             findings: vec![json!({
                 "source_ids": ["I1"],
                 "problem": "net: bug two",
+                "speculative": false,
                 "severity": "Medium",
                 "severity_explanation": "explain",
                 "preexisting": false,
@@ -6294,7 +6411,10 @@ mod tests {
             })],
             dismissed_concerns: vec![],
         };
-        assert!(validate_post_verification_batch_items(&good_pv, &batch).is_ok());
+        assert!(
+            validate_post_verification_batch_items(&good_pv, &batch, SpeculativeMark::Required)
+                .is_ok()
+        );
 
         apply_post_verification_stage_output(
             &mut state,
@@ -6334,6 +6454,7 @@ mod tests {
         let ver_out = VerificationOutput {
             findings: vec![json!({
                 "problem": "net: missing check in dev_queue_xmit",
+                "speculative": false,
                 "severity": "Medium",
                 "severity_explanation": "explain",
                 "preexisting": false,
@@ -6602,7 +6723,9 @@ mod tests {
             dismissed_ids: vec!["G1".to_string()],
             dismissed_concerns: vec![],
         };
-        let err = validate_verification_shard_output(&bad_dismiss, &shards[0]).unwrap_err();
+        let err =
+            validate_verification_shard_output(&bad_dismiss, &shards[0], SpeculativeMark::Required)
+                .unwrap_err();
         assert!(err.contains("G1"));
 
         // Shard 1 validates G1 as VF1 and routes G2..G7 to H1..H6.
@@ -6610,6 +6733,7 @@ mod tests {
             findings: vec![json!({
                 "source_ids": ["G1"],
                 "problem": "mm: bug 1 in alloc_pages()",
+                "speculative": false,
                 "severity": "High",
                 "severity_explanation": "proven",
                 "preexisting": false,
@@ -6634,7 +6758,10 @@ mod tests {
             dismissed_ids: vec![],
             dismissed_concerns: vec![],
         };
-        assert!(validate_verification_shard_output(&out_shard_1, &shards[0]).is_ok());
+        assert!(
+            validate_verification_shard_output(&out_shard_1, &shards[0], SpeculativeMark::Required)
+                .is_ok()
+        );
         apply_verification_shard_output(
             &mut state,
             "verification-1",
@@ -6648,6 +6775,7 @@ mod tests {
             findings: vec![json!({
                 "source_ids": ["G8"],
                 "problem": "mm: bug 8 in alloc_pages()",
+                "speculative": false,
                 "severity": "Medium",
                 "severity_explanation": "proven",
                 "preexisting": false,
@@ -6672,7 +6800,10 @@ mod tests {
             dismissed_ids: vec!["G13".to_string(), "G14".to_string()],
             dismissed_concerns: vec![],
         };
-        assert!(validate_verification_shard_output(&out_shard_2, &shards[1]).is_ok());
+        assert!(
+            validate_verification_shard_output(&out_shard_2, &shards[1], SpeculativeMark::Required)
+                .is_ok()
+        );
         apply_verification_shard_output(
             &mut state,
             "verification-2",
@@ -6734,15 +6865,16 @@ mod tests {
             inconclusive_concerns: vec![inconclusive_concern_for(json!(["G1"]))],
             ..Default::default()
         };
-        let err = validate_verification_shard_output(&cluster_only, &shard)
-            .expect_err("a merged cluster must name each raised concern");
+        let err =
+            validate_verification_shard_output(&cluster_only, &shard, SpeculativeMark::Required)
+                .expect_err("a merged cluster must name each raised concern");
         assert!(err.contains("C1, C2"), "{err}");
         let one_named = VerificationOutput {
             inconclusive_concerns: vec![inconclusive_concern_for(json!(["G1", "C1"]))],
             ..Default::default()
         };
         assert!(
-            validate_verification_shard_output(&one_named, &shard)
+            validate_verification_shard_output(&one_named, &shard, SpeculativeMark::Required)
                 .unwrap_err()
                 .contains("C2")
         );
@@ -6753,7 +6885,8 @@ mod tests {
             ],
             ..Default::default()
         };
-        validate_verification_shard_output(&both_named, &shard).expect("both bugs kept");
+        validate_verification_shard_output(&both_named, &shard, SpeculativeMark::Required)
+            .expect("both bugs kept");
     }
 
     #[test]
@@ -6811,8 +6944,12 @@ mod tests {
             dismissed_concerns: vec![],
         };
 
-        let err = validate_verification_shard_output(&split_attempt, &contested_shard)
-            .expect_err("splitting contested cluster via raw D1 dismissal must fail");
+        let err = validate_verification_shard_output(
+            &split_attempt,
+            &contested_shard,
+            SpeculativeMark::Required,
+        )
+        .expect_err("splitting contested cluster via raw D1 dismissal must fail");
         assert!(err.contains("G1") && err.contains("C1"));
     }
 
@@ -6877,6 +7014,7 @@ mod tests {
         let mut spoofed_finding = json!({
             "source_ids": ["C1"],
             "problem": "mm: fresh bug in foo()",
+            "speculative": false,
             "severity": "High",
             "severity_explanation": "proven",
             "preexisting": false,
@@ -7286,6 +7424,7 @@ mod tests {
             let example = worked_example(&prompt);
             for key in [
                 "problem",
+                "speculative",
                 "severity",
                 "severity_explanation",
                 "preexisting",
@@ -7343,5 +7482,346 @@ mod tests {
         ] {
             assert!(rubric.contains(step), "severity.md lacks the step {step}");
         }
+    }
+
+    /// Speculative caps the level, so every Linux stage that writes findings
+    /// asks for it before severity, in the key list and in the example.
+    #[test]
+    fn findings_ask_for_speculative_before_severity() {
+        for (stage, prompt) in finding_prompts() {
+            let keys = findings_key_list(&prompt);
+            let example = worked_example(&prompt);
+            let at = |text: &str, needle: &str| {
+                text.find(needle)
+                    .unwrap_or_else(|| panic!("{stage}: no {needle} in {text}"))
+            };
+            assert!(
+                at(keys, "\"speculative\" (") < at(keys, "\"severity\" ("),
+                "{stage}"
+            );
+            assert!(
+                at(example, "\"speculative\":") < at(example, "\"severity\":"),
+                "{stage}"
+            );
+        }
+    }
+
+    /// Each project's stages that write findings, with the mark its rubric
+    /// defines: the sharded verification stage where the project has one,
+    /// the single verification stage, and post-verification.
+    fn every_project_finding_prompts() -> Vec<(&'static str, SpeculativeMark, Vec<String>)> {
+        use crate::workflows::{
+            e2fsprogs_patch_review as e2fsprogs, gcc_patch_review as gcc,
+            qemu_patch_review as qemu, sashiko_patch_review as sashiko,
+            zephyr_patch_review as zephyr,
+        };
+        let state = LinuxPatchReviewState::default();
+        let pv = POST_VERIFICATION_STAGE_NAMES[0];
+        vec![
+            (
+                "linux",
+                SpeculativeMark::Required,
+                finding_prompts().into_iter().map(|(_, p)| p).collect(),
+            ),
+            (
+                "sashiko",
+                SpeculativeMark::Required,
+                vec![
+                    sashiko::verification_shard_stage_with_effort(
+                        "verification",
+                        vec![],
+                        10,
+                        1.0,
+                        None,
+                    )
+                    .user_prompt
+                    .render_for_log(&state),
+                    sashiko::verification_stage(10, 1.0)
+                        .user_prompt
+                        .render_for_log(&state),
+                    sashiko::post_verification_stage(pv, vec![], 10, 1.0)
+                        .user_prompt
+                        .render_for_log(&state),
+                ],
+            ),
+            (
+                "qemu",
+                SpeculativeMark::Required,
+                vec![
+                    qemu::verification_stage(10, 1.0)
+                        .user_prompt
+                        .render_for_log(&state),
+                    qemu::post_verification_stage(pv, vec![], 10, 1.0)
+                        .user_prompt
+                        .render_for_log(&state),
+                ],
+            ),
+            (
+                "zephyr",
+                SpeculativeMark::Required,
+                vec![
+                    zephyr::verification_stage(10, 1.0)
+                        .user_prompt
+                        .render_for_log(&state),
+                    zephyr::post_verification_stage(pv, vec![], 10, 1.0)
+                        .user_prompt
+                        .render_for_log(&state),
+                ],
+            ),
+            (
+                "gcc",
+                SpeculativeMark::NotAsked,
+                vec![
+                    gcc::verification_shard_stage_with_effort(
+                        "verification",
+                        vec![],
+                        10,
+                        1.0,
+                        None,
+                    )
+                    .user_prompt
+                    .render_for_log(&state),
+                    gcc::verification_stage(10, 1.0)
+                        .user_prompt
+                        .render_for_log(&state),
+                    gcc::post_verification_stage(pv, vec![], 10, 1.0)
+                        .user_prompt
+                        .render_for_log(&state),
+                ],
+            ),
+            (
+                "e2fsprogs",
+                SpeculativeMark::NotAsked,
+                vec![
+                    e2fsprogs::verification_shard_stage_with_effort(
+                        "verification",
+                        vec![],
+                        10,
+                        1.0,
+                        None,
+                    )
+                    .user_prompt
+                    .render_for_log(&state),
+                    e2fsprogs::verification_stage(10, 1.0)
+                        .user_prompt
+                        .render_for_log(&state),
+                    e2fsprogs::post_verification_stage(pv, vec![], 10, 1.0)
+                        .user_prompt
+                        .render_for_log(&state),
+                ],
+            ),
+        ]
+    }
+
+    /// A project is asked for the mark exactly when its rubric defines it, so
+    /// no rubric tells the model to mark a finding it has nowhere to mark,
+    /// and no project is asked for a mark its rubric never explains.
+    #[test]
+    fn each_project_asks_for_speculative_when_its_rubric_defines_it() {
+        for (project, mark, prompts) in every_project_finding_prompts() {
+            let rubric = std::fs::read_to_string(format!(
+                "{}/projects/{project}/prompts/severity.md",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .expect("every project has a severity rubric");
+            let rubric = rubric.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(
+                rubric.contains("mark it speculative"),
+                mark == SpeculativeMark::Required,
+                "{project}: the rubric and the mark disagree"
+            );
+            for prompt in prompts {
+                let keys = findings_key_list(&prompt);
+                assert_eq!(
+                    keys.contains("\"speculative\" ("),
+                    mark == SpeculativeMark::Required,
+                    "{project}: {keys}"
+                );
+            }
+        }
+    }
+
+    /// Each project's post-verification validator follows the same mark as
+    /// its prompts, so a project asked for the key is held to it and one
+    /// never asked is not failed for leaving it out.
+    #[test]
+    fn each_project_validates_speculative_as_its_prompts_ask() {
+        use crate::workflows::{
+            e2fsprogs_patch_review as e2fsprogs, gcc_patch_review as gcc,
+            qemu_patch_review as qemu, sashiko_patch_review as sashiko,
+            zephyr_patch_review as zephyr,
+        };
+        let state = LinuxPatchReviewState::default();
+        let pv = POST_VERIFICATION_STAGE_NAMES[0];
+        let batch = || vec![json!({"id": "I1", "description": "leak"})];
+        let unmarked = r#"{"findings": [{"source_ids": ["I1"], "problem": "x: leak", "severity": "Low", "severity_explanation": "Consequence: a leak.", "preexisting": false, "locations": []}], "dismissed_concerns": []}"#;
+        let results = [
+            (
+                "linux",
+                SpeculativeMark::Required,
+                post_verification_stage(pv, batch(), 10, 1.0)
+                    .output_format
+                    .validate(unmarked, &state)
+                    .err(),
+            ),
+            (
+                "sashiko",
+                SpeculativeMark::Required,
+                sashiko::post_verification_stage(pv, batch(), 10, 1.0)
+                    .output_format
+                    .validate(unmarked, &state)
+                    .err(),
+            ),
+            (
+                "qemu",
+                SpeculativeMark::Required,
+                qemu::post_verification_stage(pv, batch(), 10, 1.0)
+                    .output_format
+                    .validate(unmarked, &state)
+                    .err(),
+            ),
+            (
+                "zephyr",
+                SpeculativeMark::Required,
+                zephyr::post_verification_stage(pv, batch(), 10, 1.0)
+                    .output_format
+                    .validate(unmarked, &state)
+                    .err(),
+            ),
+            (
+                "gcc",
+                SpeculativeMark::NotAsked,
+                gcc::post_verification_stage(pv, batch(), 10, 1.0)
+                    .output_format
+                    .validate(unmarked, &state)
+                    .err(),
+            ),
+            (
+                "e2fsprogs",
+                SpeculativeMark::NotAsked,
+                e2fsprogs::post_verification_stage(pv, batch(), 10, 1.0)
+                    .output_format
+                    .validate(unmarked, &state)
+                    .err(),
+            ),
+        ];
+        for (project, mark, err) in results {
+            match mark {
+                SpeculativeMark::Required => assert!(
+                    err.as_deref()
+                        .is_some_and(|e| e.contains("boolean 'speculative'")),
+                    "{project}: {err:?}"
+                ),
+                SpeculativeMark::NotAsked => assert_eq!(err, None, "{project}"),
+            }
+        }
+    }
+
+    /// Two findings, one new and one preexisting, both marked speculative.
+    fn speculative_findings() -> Vec<Value> {
+        vec![
+            json!({
+                "problem": "mm: unproven race",
+                "speculative": true,
+                "severity": "Medium",
+                "preexisting": false,
+            }),
+            json!({
+                "problem": "mm: old unproven race",
+                "speculative": true,
+                "severity": "Medium",
+                "preexisting": true,
+            }),
+        ]
+    }
+
+    /// The reduce keeps the mark on a finding and drops it from the concern
+    /// a preexisting finding becomes, whichever stage wrote the finding.
+    #[test]
+    fn test_finding_stages_keep_the_speculative_mark() {
+        let mut verified = LinuxPatchReviewState::default();
+        apply_verification_stage_output(
+            &mut verified,
+            VerificationOutput {
+                findings: speculative_findings(),
+                ..Default::default()
+            },
+            analysis_stage_by_name,
+        );
+        let mut post_verified = LinuxPatchReviewState::default();
+        apply_post_verification_stage_output(
+            &mut post_verified,
+            POST_VERIFICATION_STAGE_NAMES[0],
+            &[],
+            PostVerificationOutput {
+                findings: speculative_findings(),
+                dismissed_concerns: vec![],
+            },
+            analysis_stage_by_name,
+        );
+        for (stage, state) in [
+            ("verification", verified),
+            ("post-verification", post_verified),
+        ] {
+            assert_eq!(state.findings.len(), 1, "{stage}");
+            assert_eq!(state.findings[0]["speculative"], true, "{stage}");
+            assert_eq!(state.concerns.len(), 1, "{stage}");
+            assert!(state.concerns[0].get("speculative").is_none(), "{stage}");
+        }
+    }
+
+    /// With report_preexisting the preexisting finding stays a finding, and
+    /// keeps its mark there too.
+    #[test]
+    fn test_report_preexisting_keeps_the_speculative_mark() {
+        let mut state = LinuxPatchReviewState {
+            report_preexisting: true,
+            ..Default::default()
+        };
+        apply_verification_stage_output(
+            &mut state,
+            VerificationOutput {
+                findings: vec![speculative_findings().remove(1)],
+                ..Default::default()
+            },
+            analysis_stage_by_name,
+        );
+        assert_eq!(state.findings[0]["speculative"], true);
+        assert!(state.concerns[0].get("speculative").is_none());
+    }
+
+    /// The shared validator requires the mark as a boolean where the rubric
+    /// defines it, so a prompt that loses the key is answered with feedback,
+    /// not silently, and ignores it where the rubric does not.
+    #[test]
+    fn finding_validator_requires_a_boolean_speculative() {
+        let finding = |speculative: Option<Value>| {
+            let mut f = json!({
+                "problem": "mm: leak",
+                "severity": "High",
+                "severity_explanation": "Consequence: x. Actor and privilege: y. Likelihood: z.",
+                "preexisting": false,
+                "locations": [],
+            });
+            if let Some(v) = speculative {
+                f["speculative"] = v;
+            }
+            f
+        };
+        for bad in [None, Some(json!("true"))] {
+            let err = validate_finding_object(&finding(bad.clone()), 0, SpeculativeMark::Required)
+                .expect_err("a finding without a boolean speculative is rejected");
+            assert!(err.contains("boolean 'speculative'"), "{bad:?}: {err}");
+            assert!(
+                validate_finding_object(&finding(bad), 0, SpeculativeMark::NotAsked).is_ok(),
+                "a project never asked for the mark is not held to it"
+            );
+        }
+        assert!(
+            validate_finding_object(&finding(Some(json!(false))), 0, SpeculativeMark::Required)
+                .is_ok()
+        );
+        let err = validate_finding_object(&json!({}), 0, SpeculativeMark::NotAsked).unwrap_err();
+        assert!(!err.contains("speculative"), "{err}");
     }
 }

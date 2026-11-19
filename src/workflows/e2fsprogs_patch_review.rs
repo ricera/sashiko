@@ -33,17 +33,18 @@ use crate::workflows::guard::{normalize_guide_name, normalize_stage_name};
 use crate::workflows::linux_patch_review::{
     AnalysisStage, COMBINED_ANALYSIS_SHORT_LABEL, COMBINED_ANALYSIS_STAGE_NAME, ConsolidationStage,
     LinuxPatchReviewState, POST_VERIFICATION_STAGE_NAMES, PlanningOutput, PostVerificationOutput,
-    SERIES_CONTEXT_PLACEHOLDER, StageConcernsOutput, VERIFICATION_STAGE_NAMES, VerificationOutput,
-    append_stage_dismissed_concerns_with_prompts, append_stage_items_with_prompts,
-    apply_planning_stage_output, apply_post_verification_stage_output,
-    apply_verification_stage_output, batch_inconclusive_concerns_by_severity,
-    build_combined_analysis_stage, build_stage_efforts_schema, collect_stage_prompts,
-    deduplication_stage_with_effort, extra_prompt_paths_for_items, extra_prompt_paths_for_state,
-    format_planning_feedback, format_post_verification_feedback,
-    format_verification_stage_feedback, has_valid_proof_location,
-    render_items_with_untrusted_prior_context, resolve_combined_stage_effort, resolve_stage_effort,
-    validate_locations_side, validate_planning_stage_efforts,
-    validate_post_verification_batch_items, validate_verification_stage_output,
+    SERIES_CONTEXT_PLACEHOLDER, SpeculativeMark, StageConcernsOutput, VERIFICATION_STAGE_NAMES,
+    VerificationOutput, append_stage_dismissed_concerns_with_prompts,
+    append_stage_items_with_prompts, apply_planning_stage_output,
+    apply_post_verification_stage_output, apply_verification_stage_output,
+    batch_inconclusive_concerns_by_severity, build_combined_analysis_stage,
+    build_stage_efforts_schema, collect_stage_prompts, deduplication_stage_with_effort,
+    extra_prompt_paths_for_items, extra_prompt_paths_for_state, format_planning_feedback,
+    format_post_verification_feedback, format_verification_stage_feedback,
+    has_valid_proof_location, render_items_with_untrusted_prior_context,
+    resolve_combined_stage_effort, resolve_stage_effort, validate_locations_side,
+    validate_planning_stage_efforts, validate_post_verification_batch_items,
+    validate_verification_stage_output,
 };
 
 /// State container for an e2fsprogs patch review run.
@@ -943,6 +944,7 @@ pub static E2FSPROGS_VERIFICATION_PROFILE:
         stage_name: "verification",
         instruction: STAGE_VERIFICATION_INSTRUCTION,
         problem_rule: r#""problem" (a short naming string under 80 characters starting with an e2fsprogs component prefix like 'libext2fs:', 'e2fsck:', 'mke2fs:', 'tune2fs:', 'resize2fs:', 'debugfs:', 'fuse4fs:', 'dumpe2fs:', 'libe2p:', 'libss:', NEVER using backquotes, using fn_name() format for functions, describing the root cause)"#,
+        speculative: SpeculativeMark::NotAsked,
         example_output: "",
         wants_series_context: true,
         system_prompt: e2fsprogs_system_prompt,
@@ -1037,7 +1039,9 @@ Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismiss
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
-                .with_validator(validate_verification_stage_output)
+                .with_validator(|out, s| {
+                    validate_verification_stage_output(out, s, SpeculativeMark::NotAsked)
+                })
                 .with_feedback_formatter(format_verification_stage_feedback),
         )
         .policy(StagePolicy {
@@ -1118,7 +1122,11 @@ Return ONLY a JSON object with 'findings' and 'dismissed_concerns' arrays. Every
         .output_format(
             OutputFormat::json()
                 .with_validator(move |out: &PostVerificationOutput, _: &ReviewState| {
-                    validate_post_verification_batch_items(out, &batch_for_validate)
+                    validate_post_verification_batch_items(
+                        out,
+                        &batch_for_validate,
+                        SpeculativeMark::NotAsked,
+                    )
                 })
                 .with_feedback_formatter(format_post_verification_feedback),
         )
