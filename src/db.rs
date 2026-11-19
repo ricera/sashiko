@@ -4128,7 +4128,7 @@ impl Database {
             )
             .await?;
         if let Some(id) = id_opt {
-            self.clear_aborted_review_artifacts_in_tx(id).await?;
+            self.clear_aborted_review_artifacts_in_tx(id, None).await?;
         }
         Ok(id_opt)
     }
@@ -16602,11 +16602,15 @@ impl Database {
     /// Clears any partial tool usages, findings, bug links, unsent outbox rows,
     /// and interaction reference attached to a review row inside an immediate
     /// transaction before an in-process retry or claimed Pending row reuses it.
-    pub async fn clear_aborted_review_artifacts(&self, review_id: i64) -> Result<()> {
+    /// Clears what the attempt a retry replaces left on its row, and stamps
+    /// the row with the retry's `attempt` in the same statement, so a reader
+    /// never sees the row between the two without an attempt, which would
+    /// drop its "on attempt N" from the card and the live status line.
+    pub async fn clear_aborted_review_artifacts(&self, review_id: i64, attempt: u32) -> Result<()> {
         let tx = self.begin_immediate_transaction().await?;
         let tx_db = self.with_connection((*tx).clone());
         tx_db
-            .clear_aborted_review_artifacts_in_tx(review_id)
+            .clear_aborted_review_artifacts_in_tx(review_id, Some(attempt))
             .await?;
         tx.commit().await?;
         Ok(())
@@ -16794,7 +16798,13 @@ impl Database {
         Ok(())
     }
 
-    async fn clear_aborted_review_artifacts_in_tx(&self, review_id: i64) -> Result<()> {
+    /// `attempt` is the attempt the row is cleared for, or `None` when a new
+    /// run claims the row and stamps it once its attempt is known.
+    async fn clear_aborted_review_artifacts_in_tx(
+        &self,
+        review_id: i64,
+        attempt: Option<u32>,
+    ) -> Result<()> {
         let (claim_ps_id, claim_gen) = self.claim_params();
         let active = self
             .query_returning_i64(
@@ -16803,7 +16813,7 @@ impl Database {
                         inherited_from_review_id = NULL, baseline_commit = NULL,
                         cheap = 0, stages = NULL,
                         stage_failures = NULL, stage_durations = NULL,
-                        duration_seconds = NULL, attempt = NULL,
+                        duration_seconds = NULL, attempt = ?,
                         reference_repos = NULL
                   WHERE id = ?
                     AND COALESCE(status, '') != 'Cancelled'
@@ -16822,7 +16832,7 @@ impl Database {
                         )
                     ))
                   RETURNING id",
-                libsql::params![review_id, claim_ps_id, claim_ps_id, claim_gen],
+                libsql::params![attempt, review_id, claim_ps_id, claim_ps_id, claim_gen],
             )
             .await?;
         if active.is_none() {
@@ -38600,7 +38610,11 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             .await
             .is_err()
         );
-        assert!(db.clear_aborted_review_artifacts(review_id).await.is_err());
+        assert!(
+            db.clear_aborted_review_artifacts(review_id, 2)
+                .await
+                .is_err()
+        );
 
         // Also verify clear_aborted_review_artifacts on a claimed Pending row
         let retry_rev_id = db
@@ -39162,7 +39176,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         );
         assert!(
             worker1_db
-                .clear_aborted_review_artifacts(rev2_id)
+                .clear_aborted_review_artifacts(rev2_id, 2)
                 .await
                 .is_err()
         );
@@ -42472,10 +42486,39 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             .await
             .unwrap();
         record_greps(&db, review_id, &["a"]).await;
-        db.clear_aborted_review_artifacts(review_id).await.unwrap();
+        db.clear_aborted_review_artifacts(review_id, 2)
+            .await
+            .unwrap();
         assert!(recorded_arguments(&db, review_id).await.is_empty());
         let review = db.get_review_details(review_id).await.unwrap().unwrap();
         assert!(review["reference_repos"].is_null(), "{review}");
+    }
+
+    /// The clear that starts a retry stamps the retry's attempt itself, so
+    /// the row is never seen between the clear and a later stamp without an
+    /// attempt, which would drop "on attempt N" from the card and the live
+    /// status line. A run claiming a Pending row has no attempt yet.
+    #[tokio::test]
+    async fn a_retry_clear_stamps_the_retrys_attempt() {
+        let db = setup_db().await;
+        let (ps_id, p_id, review_id) = reviewed_patchset(&db, "retry_attempt").await;
+        db.update_review_status(review_id, "In Review", None)
+            .await
+            .unwrap();
+        db.set_review_attempt(review_id, 1).await.unwrap();
+        db.clear_aborted_review_artifacts(review_id, 2)
+            .await
+            .unwrap();
+        let review = db.get_review_details(review_id).await.unwrap().unwrap();
+        assert_eq!(review["attempt"], 2, "{review}");
+
+        db.reset_reviewing_status().await.unwrap();
+        assert_eq!(
+            db.claim_pending_review_id(ps_id, Some(p_id)).await.unwrap(),
+            Some(review_id)
+        );
+        let review = db.get_review_details(review_id).await.unwrap().unwrap();
+        assert!(review["attempt"].is_null(), "{review}");
     }
     #[tokio::test]
     async fn test_review_and_patchset_durations_round_trip() {
@@ -43235,7 +43278,9 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             db.append_earlier_attempt(review_id, &earlier)
                 .await
                 .unwrap();
-            db.clear_aborted_review_artifacts(review_id).await.unwrap();
+            db.clear_aborted_review_artifacts(review_id, 2)
+                .await
+                .unwrap();
         }
 
         let review = db.get_review_details(review_id).await.unwrap().unwrap();

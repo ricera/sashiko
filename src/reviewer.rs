@@ -3580,7 +3580,7 @@ impl Reviewer {
             // can reclaim them without ever sharing an active review ID across
             // two concurrent workers.
             let review_id = if let Some(id) = existing_pending_review_id.take() {
-                if let Err(e) = ctx.db.clear_aborted_review_artifacts(id).await {
+                if let Err(e) = ctx.db.clear_aborted_review_artifacts(id, retries + 1).await {
                     if Self::is_deleted_review_error(&e) {
                         debug!(
                             "Review {} for patch {}/{} was deleted by a concurrent rerun, aborting superseded worker",
