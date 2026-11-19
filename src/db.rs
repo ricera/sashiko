@@ -4796,6 +4796,61 @@ impl Database {
         Ok(counts)
     }
 
+    /// Tool calls of each of these patches of a patchset, from each patch's
+    /// latest review row.
+    ///
+    /// The latest row, not every review of the patch, because a rerun is a
+    /// new review whose figure must not include a finished review's calls,
+    /// while a retry reuses its row, so the latest row is the patch's
+    /// current run.
+    ///
+    /// Returned in the order of `patch_ids`, each patch once. A patch with no
+    /// review row has nothing to count and gets no entry. Only reviews of
+    /// these patches in this patchset are read. An attempt that does not fit
+    /// a `u32` cannot have been written by the retry loop, and reads as none.
+    pub async fn patch_tool_calls(
+        &self,
+        patchset_id: i64,
+        patch_ids: &[i64],
+    ) -> Result<Vec<crate::api::PatchToolCalls>> {
+        if patch_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = serde_json::to_string(patch_ids)?;
+        // SQLite takes the bare attempt column from the row MAX(id) picked.
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT patch_id, MAX(id), attempt FROM reviews
+                 WHERE patchset_id = ? AND patch_id IN (SELECT value FROM json_each(?))
+                 GROUP BY patch_id",
+                libsql::params![patchset_id, ids.as_str()],
+            )
+            .await?;
+        let mut latest = std::collections::HashMap::new();
+        while let Some(row) = rows.next().await? {
+            let attempt = row
+                .get::<Option<i64>>(2)?
+                .and_then(|a| u32::try_from(a).ok());
+            latest.insert(row.get::<i64>(0)?, (row.get::<i64>(1)?, attempt));
+        }
+        let review_ids: Vec<i64> = latest.values().map(|(id, _)| *id).collect();
+        let mut counts = self.tool_call_counts(&review_ids).await?;
+        let mut seen = std::collections::HashSet::new();
+        Ok(patch_ids
+            .iter()
+            .filter(|patch_id| seen.insert(**patch_id))
+            .filter_map(|patch_id| {
+                let (review_id, attempt) = latest.get(patch_id)?;
+                Some(crate::api::PatchToolCalls {
+                    patch_id: *patch_id,
+                    attempt: *attempt,
+                    counts: counts.remove(review_id).unwrap_or_default(),
+                })
+            })
+            .collect())
+    }
+
     /// Sets `tool_calls` on each review object of a payload, from
     /// [`Self::tool_call_counts`].
     ///
@@ -42255,6 +42310,59 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         let counts = review_tool_calls(&db, interrupted).await;
         assert_eq!(counts.total, 3);
         assert_eq!(reference_split(&counts), Some((vec![("rdma-core", 1)], 1)));
+    }
+
+    /// The activity poll counts each patch's latest review row, so a
+    /// finished earlier review of the patch adds nothing; a patch without a
+    /// row, a patch of another patchset and a repeated id give no extra entry.
+    #[tokio::test]
+    async fn patch_tool_calls_count_each_patchs_latest_review() {
+        let db = setup_db().await;
+        let (ps_id, p_id, earlier) = reviewed_patchset(&db, "patch_calls").await;
+        let (other_ps, other_patch, other_review) =
+            reviewed_patchset(&db, "patch_calls_other").await;
+        record_greps(&db, earlier, &["e1", "e2", "e3"]).await;
+        db.complete_review(earlier, "Reviewed", "ok", None, None, None, None)
+            .await
+            .unwrap();
+        record_greps(&db, other_review, &["o"]).await;
+
+        let rerun = db
+            .create_review(ps_id, Some(p_id), "mock", "mock", None, None)
+            .await
+            .unwrap();
+        db.set_review_attempt(rerun, 2).await.unwrap();
+        db.set_review_reference_repos(rerun, &reference_record(&["kernel"], &[]))
+            .await
+            .unwrap();
+        record_greps(&db, rerun, &["n"]).await;
+        record_call(
+            &db,
+            rerun,
+            "git_grep",
+            Some(r#"{"pattern":"k","repo":"kernel"}"#),
+        )
+        .await;
+
+        let calls = db
+            .patch_tool_calls(ps_id, &[other_patch, p_id, p_id])
+            .await
+            .unwrap();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].patch_id, p_id);
+        assert_eq!(calls[0].attempt, Some(2));
+        assert_eq!(calls[0].counts.total, 2);
+        assert_eq!(
+            reference_split(&calls[0].counts),
+            Some((vec![("kernel", 1)], 0))
+        );
+        assert!(db.patch_tool_calls(ps_id, &[]).await.unwrap().is_empty());
+        assert_eq!(
+            db.patch_tool_calls(other_ps, &[other_patch]).await.unwrap()[0]
+                .counts
+                .total,
+            1
+        );
     }
 
     /// A retry reuses its row, and the attempt it replaces may have sent a

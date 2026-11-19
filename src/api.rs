@@ -613,6 +613,26 @@ pub struct PatchsetActivityResponse {
     /// own. Defaulted so a client can still read an older daemon's answer.
     #[serde(default)]
     pub finished: bool,
+    /// Tool calls of each patch named by `entries`, from its latest review
+    /// row. A patch that has no review row yet has no entry. Defaulted so a
+    /// client can still read an older daemon's answer.
+    #[serde(default)]
+    pub tool_calls: Vec<PatchToolCalls>,
+}
+
+/// One patch's tool calls on the activity poll.
+///
+/// They are the calls of the attempt the patch's review row is on. A retry
+/// reuses the row and clears the calls of the attempt it replaces, so the
+/// counts restart with each attempt, and `attempt` says which one they are.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PatchToolCalls {
+    pub patch_id: i64,
+    /// The attempt the counts are for, or `None` before the row is stamped
+    /// with one, or for a row that is no attempt of the retry loop.
+    pub attempt: Option<u32>,
+    #[serde(flatten)]
+    pub counts: ToolCallCounts,
 }
 
 /// Query for `/api/patchset/activity`.
