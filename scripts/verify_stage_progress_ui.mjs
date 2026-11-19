@@ -1165,6 +1165,13 @@ function toolCallWordingChecks(fns, expect) {
     expect('wording: many calls are plural', text({ total: 350 }) === '350 tool calls');
     expect('wording: every reference in order, zeros included',
         text(KERNEL_AND_RDMA) === '350 tool calls (72 to kernel, 0 to rdma-core)');
+    // KERNEL_AND_RDMA is already alphabetical, so it cannot tell the configured
+    // order from a sorted one. These are not, so a page that sorts is caught.
+    expect('wording: references keep their configured order, not their alphabetical one',
+        text({ total: 9, by_reference: callSplit([{ name: 'rdma-core', calls: 4 }, { name: 'kernel', calls: 0 }]) })
+            === '9 tool calls (4 to rdma-core, 0 to kernel)'
+        && text({ total: 5, by_reference: callSplit([{ name: 'zeta', calls: 2 }, { name: 'alpha', calls: 3 }]) })
+            === '5 tool calls (2 to zeta, 3 to alpha)');
     const kernel = [{ name: 'kernel', calls: 72 }];
     expect('wording: calls to unattached repositories are added',
         fns.toolCallBreakdown({ total: 80, by_reference: callSplit(kernel, 3) })
@@ -1240,6 +1247,21 @@ function toolCallCardChecks(fns, expect) {
     expect('card: no counts from the daemon shows a dash',
         toolCallsLine(card({ id: 6, status: 'Reviewed' })) === '—'
         && toolCallsLine(card({ id: 6, status: 'Reviewed', tool_calls: null })) === '—');
+    // The payload is untyped JSON, so a total is printed only when it is a
+    // count. Anything else, markup included, is a dash and never the value.
+    const badTotals = ['3', '<img src=x>', -1, 1.5, NaN, Infinity, null, {}];
+    const badCards = badTotals.map(total => card({ id: 8, status: 'Reviewed',
+        tool_calls: { total, by_reference: callSplit([{ name: 'kernel', calls: 2 }]) } }));
+    expect('card: a total that is not a count shows a dash',
+        badCards.every(c => toolCallsLine(c) === '—'));
+    expect('card: a total that is not a count is never printed',
+        !badCards[1].includes('<img src=x>') && !badCards[1].includes('&lt;img'));
+    // The breakdown is escaped once where it is built; escaping it again on
+    // the way into the card would show the entities to the reader.
+    const oddName = card({ id: 9, status: 'Reviewed',
+        tool_calls: { total: 1, by_reference: callSplit([{ name: 'a&b<c', calls: 1 }]) } });
+    expect('card: a reference name is escaped exactly once',
+        toolCallsLine(oddName) === '1 (1 to a&amp;b&lt;c)');
 }
 
 // While a patch is reviewed its status line carries the count of the attempt
@@ -1264,6 +1286,11 @@ function toolCallLiveChecks(fns, expect) {
     expect('live: the summary alone when there is no count',
         fns.livePatchStatusHtml('Goal', null) === 'Goal' && fns.livePatchStatusHtml('Goal', 'x') === 'Goal');
     expect('live: nothing to say gives an empty line', fns.livePatchStatusHtml('', null) === '');
+    // The line is assigned as markup, so the name must arrive escaped, and
+    // escaped once: a second pass would show "&amp;" to the reader.
+    expect('live: a reference name is escaped exactly once',
+        fns.livePatchStatusHtml('Goal', { patch_id: 7, attempt: 1, total: 1,
+            by_reference: callSplit([{ name: 'a&b<c', calls: 1 }]) }) === 'Goal · 1 tool call (1 to a&amp;b&lt;c)');
     const evil = fns.livePatchStatusHtml('<img src=x onerror=alert(1)>', calls);
     expect('live: the summary is escaped', !evil.includes('<img') && evil.includes('&lt;img'));
     const poll = grab('startPatchStatusPolling');
@@ -1327,6 +1354,17 @@ console.log('tool calls on the card and the live status line');
         ['a live line with the count before the summary is caught',
             mutate('livePatchStatusHtml', "[summary ? escapeHtml(summary) : '', callsText]",
                 "[callsText, summary ? escapeHtml(summary) : '']")],
+        ['a breakdown that sorts the references by name is caught',
+            mutate('toolCallBreakdown', 'const references = split.references',
+                'const references = [...split.references]'
+                + '.sort((a, b) => String(a && a.name).localeCompare(String(b && b.name)))')],
+        ['a card that prints any total it is served is caught',
+            mutate('reviewToolCallsValue', "typeof counts !== 'object' || !isCallCount(counts.total)",
+                "typeof counts !== 'object'")],
+        ['a live line that escapes the counts twice is caught',
+            mutate('livePatchStatusHtml', "'', callsText]", "'', escapeHtml(callsText)]")],
+        ['a card that escapes the counts twice is caught',
+            mutate('renderReviewCard', '${reviewToolCallsValue(r)}', '${escapeHtml(reviewToolCallsValue(r))}')],
         ['a poll map keyed by string ids is caught',
             mutate('toolCallsByPatch', '.map(c => [Number(c.patch_id), c])', '.map(c => [c.patch_id, c])')],
         ['a poll map that keeps malformed entries is caught',
