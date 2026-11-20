@@ -23,13 +23,14 @@ use crate::workflow::policy::{StagePolicy, ToolScope};
 use crate::workflow::prompt::PromptTemplate;
 use crate::workflow::stage::{ExecutableStage, Stage};
 use crate::workflows::linux_patch_review::{
-    AnalysisStage, KERNEL_THREAT_MODEL_PLACEHOLDER, LinuxPatchReviewState,
-    SERIES_CONTEXT_PLACEHOLDER, SPECULATIVE_VERIFICATION_KEY, SpeculativeMark,
-    VERIFICATION_STAGE_NAMES, VerificationOutput, apply_verification_shard_output,
-    batch_clusters_for_verification, effective_clusters, extra_prompt_paths_for_clusters,
-    format_verification_shard_feedback, kernel_threat_model_severity_section,
-    normalize_verification_locations, render_clusters_with_untrusted_prior_context,
-    validate_verification_location_repos, validate_verification_shard_output,
+    AnalysisStage, KERNEL_THREAT_MODEL_PLACEHOLDER, LOCATION_TREE_REJECTIONS,
+    LinuxPatchReviewState, SERIES_CONTEXT_PLACEHOLDER, SPECULATIVE_VERIFICATION_KEY,
+    SpeculativeMark, VERIFICATION_STAGE_NAMES, VerificationOutput, apply_verification_shard_output,
+    batch_clusters_for_verification, check_verification_trees, effective_clusters,
+    extra_prompt_paths_for_clusters, format_verification_shard_feedback,
+    kernel_threat_model_severity_section, render_clusters_with_untrusted_prior_context,
+    settle_verification_locations, validate_verification_location_repos,
+    validate_verification_shard_output,
 };
 
 /// Project-specific inputs of a verification shard stage.
@@ -181,10 +182,20 @@ pub fn verification_shard_stage(
             reasoning_effort: effort.map(crate::ai::EffortMode::verification_stage_effort),
             ..Default::default()
         })
+        .soft_check(
+            LOCATION_TREE_REJECTIONS,
+            move |out: &VerificationOutput, state: &LinuxPatchReviewState| {
+                if asks_location_repo {
+                    check_verification_trees(out, state)
+                } else {
+                    Ok(())
+                }
+            },
+        )
         .skip_if(|s| s.all_concerns.is_empty() && s.all_dismissed_concerns.is_empty())
         .reduce(move |state, mut out: VerificationOutput| {
             if asks_location_repo {
-                normalize_verification_locations(&mut out, &state.references);
+                settle_verification_locations(&mut out, state);
             }
             apply_verification_shard_output(
                 state,
