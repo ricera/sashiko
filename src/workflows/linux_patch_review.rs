@@ -22,7 +22,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::location_repo::LOCATION_REPO_KEY;
+use crate::location_repo::{
+    LOCATION_REPO_KEY, LocationRepo, normalize_location, read_location_repo,
+};
 use crate::settings::ReferenceKind;
 use crate::toolbox::{REPO_ARG, REPO_ARG_REVIEW, ReferenceRepo};
 use crate::workflow::graph::Workflow;
@@ -911,9 +913,65 @@ pub(crate) fn validate_locations_side(
     }
 }
 
+/// Holds every location of these output collections to a repository the
+/// patch has attached, when it has any: a location names one with "repo", or
+/// with a `<repo>:` prefix on its file, and a location in a reference
+/// repository is on the REVISION side, since a reference is read at its
+/// pinned commit and has no pre-patch side. With no reference attached
+/// nothing is checked, so a review of a single tree runs the validators it
+/// always did.
+fn validate_location_repos(
+    collections: &[(&str, &[Value])],
+    references: &[ReferenceRepo],
+) -> Result<(), String> {
+    if references.is_empty() {
+        return Ok(());
+    }
+    for (name, items) in collections {
+        for (idx, item) in items.iter().enumerate() {
+            let Some(locations) = item.get("locations").and_then(Value::as_array) else {
+                continue;
+            };
+            for (loc_idx, location) in locations.iter().enumerate() {
+                let at = format!("{name}[{idx}].locations[{loc_idx}]");
+                let repo = read_location_repo(location, references)
+                    .map_err(|err| format!("{at} {err}"))?;
+                if let LocationRepo::Reference(reference) = &repo
+                    && location.get("side").and_then(Value::as_str) == Some("PARENT")
+                {
+                    return Err(format!(
+                        "{at} names the reference repository \"{reference}\" with \"side\": \"PARENT\"; a reference is read at its pinned commit and has no pre-patch side, so set \"side\" to \"REVISION\""
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites each location of these items the way [`validate_location_repos`]
+/// read it, moving a `<repo>:` prefix from its file into "repo", so what a
+/// stage stores is what its validator accepted. Does nothing without an
+/// attached reference.
+fn normalize_item_locations<'a>(
+    items: impl IntoIterator<Item = &'a mut Value>,
+    references: &[ReferenceRepo],
+) {
+    if references.is_empty() {
+        return;
+    }
+    for item in items {
+        if let Some(locations) = item.get_mut("locations").and_then(Value::as_array_mut) {
+            for location in locations {
+                normalize_location(location, references);
+            }
+        }
+    }
+}
+
 fn validate_concerns_output(
     output: &StageConcernsOutput,
-    _state: &LinuxPatchReviewState,
+    state: &LinuxPatchReviewState,
 ) -> Result<(), String> {
     // Every violation at once: a model told only the first fixes one
     // per attempt and can run out of attempts with violations unreported.
@@ -964,6 +1022,15 @@ fn validate_concerns_output(
         }
     }
 
+    if let Err(e) = validate_location_repos(
+        &[
+            ("concerns", &output.concerns),
+            ("dismissed_concerns", &output.dismissed_concerns),
+        ],
+        &state.references,
+    ) {
+        errors.push(e);
+    }
     if errors.is_empty() {
         Ok(())
     } else {
@@ -1782,6 +1849,62 @@ pub fn validate_post_verification_output(
     _state: &LinuxPatchReviewState,
 ) -> Result<(), String> {
     validate_post_verification_batch_output(output, 1, SpeculativeMark::Required)
+}
+
+/// The Linux single verification stage's validator: the shared checks, then
+/// every location's repository when references are attached.
+fn validate_linux_verification_output(
+    output: &VerificationOutput,
+    state: &LinuxPatchReviewState,
+) -> Result<(), String> {
+    validate_verification_stage_output(output, state, SpeculativeMark::Required)?;
+    validate_verification_location_repos(output, state)
+}
+
+/// Every location of a verification output, sharded or not, held to an
+/// attached repository. Shared with the shard stage, whose Linux profile
+/// asks for the key.
+pub(crate) fn validate_verification_location_repos(
+    output: &VerificationOutput,
+    state: &LinuxPatchReviewState,
+) -> Result<(), String> {
+    validate_location_repos(
+        &[
+            ("findings", &output.findings),
+            ("inconclusive_concerns", &output.inconclusive_concerns),
+            ("dismissed_concerns", &output.dismissed_concerns),
+        ],
+        &state.references,
+    )
+}
+
+/// Rewrites the locations of a verification output as its validator read
+/// them, before the reduce stores them.
+pub(crate) fn normalize_verification_locations(
+    output: &mut VerificationOutput,
+    references: &[ReferenceRepo],
+) {
+    normalize_item_locations(
+        output
+            .findings
+            .iter_mut()
+            .chain(output.inconclusive_concerns.iter_mut())
+            .chain(output.dismissed_concerns.iter_mut()),
+        references,
+    );
+}
+
+fn validate_post_verification_location_repos(
+    output: &PostVerificationOutput,
+    state: &LinuxPatchReviewState,
+) -> Result<(), String> {
+    validate_location_repos(
+        &[
+            ("findings", &output.findings),
+            ("dismissed_concerns", &output.dismissed_concerns),
+        ],
+        &state.references,
+    )
 }
 
 pub fn format_post_verification_feedback(violation: &str) -> String {
@@ -3185,7 +3308,13 @@ fn analysis_stage(
                 ..StagePolicy::analysis()
             })
             .reduce(
-                move |state: &mut LinuxPatchReviewState, out: StageConcernsOutput| {
+                move |state: &mut LinuxPatchReviewState, mut out: StageConcernsOutput| {
+                    normalize_item_locations(
+                        out.concerns
+                            .iter_mut()
+                            .chain(out.dismissed_concerns.iter_mut()),
+                        &state.references,
+                    );
                     let prompts = collect_stage_prompts(&state.selected_guides, def.guides);
                     append_stage_items_with_prompts(
                         &mut state.all_concerns,
@@ -3237,6 +3366,9 @@ pub fn build_combined_analysis_stage(
 ) -> Box<dyn ExecutableStage<LinuxPatchReviewState>> {
     let uses_commit_log = defs.iter().any(|d| d.uses_commit_log);
     let wants_series_context = defs.iter().any(|d| d.wants_series_context);
+    // A schema that asks each location for its repository carries the key's
+    // placeholder; only then does the reduce store locations as read.
+    let asks_location_repo = schema_example.contains(&format!("{{{{{LOCATION_REPO_KEY_VAR}}}}}"));
     let has_security = include_linux_threat_model && defs.iter().any(|d| d.name == "security");
 
     let mut combined_body = String::from(
@@ -3313,7 +3445,17 @@ pub fn build_combined_analysis_stage(
                 ..StagePolicy::analysis()
             })
             .reduce(
-                move |state: &mut LinuxPatchReviewState, out: StageConcernsOutput| {
+                move |state: &mut LinuxPatchReviewState, mut out: StageConcernsOutput| {
+                    // Only the Linux schema asks for "repo"; with no reference
+                    // attached, or for another project, nothing is rewritten.
+                    if asks_location_repo {
+                        normalize_item_locations(
+                            out.concerns
+                                .iter_mut()
+                                .chain(out.dismissed_concerns.iter_mut()),
+                            &state.references,
+                        );
+                    }
                     let prompts = collect_stage_prompts(&state.selected_guides, &unique_guides);
                     append_stage_items_with_prompts(
                         &mut state.all_concerns,
@@ -4415,9 +4557,7 @@ Example Output:
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
-                .with_validator(|out, s| {
-                    validate_verification_stage_output(out, s, SpeculativeMark::Required)
-                })
+                .with_validator(validate_linux_verification_output)
                 .with_feedback_formatter(format_verification_stage_feedback),
         )
         .policy(StagePolicy {
@@ -4427,7 +4567,8 @@ Example Output:
             reasoning_effort: effort.map(crate::ai::EffortMode::verification_stage_effort),
             ..Default::default()
         })
-        .reduce(|state, out: VerificationOutput| {
+        .reduce(|state, mut out: VerificationOutput| {
+            normalize_verification_locations(&mut out, &state.references);
             apply_verification_stage_output(state, out, analysis_stage_by_name);
         })
         .build()
@@ -4539,12 +4680,13 @@ Example Output:
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
-                .with_validator(move |out, _state| {
+                .with_validator(move |out, state| {
                     validate_post_verification_batch_items(
                         out,
                         &batch_for_validate,
                         SpeculativeMark::Required,
-                    )
+                    )?;
+                    validate_post_verification_location_repos(out, state)
                 })
                 .with_feedback_formatter(format_post_verification_feedback),
         )
@@ -4555,7 +4697,13 @@ Example Output:
             reasoning_effort: effort.map(crate::ai::EffortMode::verification_stage_effort),
             ..Default::default()
         })
-        .reduce(move |state, out: PostVerificationOutput| {
+        .reduce(move |state, mut out: PostVerificationOutput| {
+            normalize_item_locations(
+                out.findings
+                    .iter_mut()
+                    .chain(out.dismissed_concerns.iter_mut()),
+                &state.references,
+            );
             apply_post_verification_stage_output(
                 state,
                 stage_name,
@@ -6257,6 +6405,16 @@ mod tests {
             let example: Value = serde_json::from_str(&body[..body.find("```").unwrap()])
                 .unwrap_or_else(|e| panic!("{name}: example is not JSON: {e}"));
             assert!(text.contains(&definition), "{name}: {text}");
+            for (key, items) in example.as_object().unwrap() {
+                let Some(items) = items.as_array() else {
+                    continue;
+                };
+                assert_eq!(
+                    validate_location_repos(&[(key, items)], &state.references),
+                    Ok(()),
+                    "{name}: the worked example passes the repository check"
+                );
+            }
             let locations: Vec<&Value> = example
                 .as_object()
                 .unwrap()
@@ -8347,5 +8505,305 @@ mod tests {
         );
         let err = validate_finding_object(&json!({}), 0, SpeculativeMark::NotAsked).unwrap_err();
         assert!(!err.contains("speculative"), "{err}");
+    }
+
+    /// A location of the module under review or of a reference, with
+    /// "repo" when given.
+    fn repo_location(repo: Option<&str>, file: &str) -> Value {
+        let mut location = json!({
+            "file": file,
+            "function_or_symbol": "pdsc_notify",
+            "line": 23,
+            "code_snippet": "pdsc_notify(PDS_EVENT_RESET, &reset_event);",
+            "side": "REVISION",
+            "why_this_location_matters": "Raises the reset event."
+        });
+        if let Some(repo) = repo {
+            location["repo"] = json!(repo);
+        }
+        location
+    }
+
+    fn concerns_with(locations: Vec<Value>) -> StageConcernsOutput {
+        StageConcernsOutput {
+            concerns: vec![json!({
+                "type": "Logic",
+                "description": "Reset marks every PF stale",
+                "reasoning": "The notifier runs for every PF.",
+                "locations": [repo_location(Some("review"), "vfio/dirty.c")]
+            })],
+            dismissed_concerns: vec![json!({
+                "type": "Locking",
+                "description": "Unlocked dirty bitmap",
+                "reasoning": "The caller holds the state mutex.",
+                "locations": locations
+            })],
+        }
+    }
+
+    fn verification_with(locations: Vec<Value>) -> VerificationOutput {
+        VerificationOutput {
+            findings: vec![json!({
+                "source_ids": ["G1"],
+                "problem": "pds-vfio-pci: reset marks every PF stale",
+                "speculative": false,
+                "severity": "Medium",
+                "severity_explanation": "Stale containers on unrelated PFs.",
+                "preexisting": false,
+                "locations": [repo_location(Some("review"), "vfio/dirty.c")]
+            })],
+            inconclusive_concerns: vec![json!({
+                "source_ids": ["G2"],
+                "type": "Logic",
+                "description": "Reset scope",
+                "estimated_severity": "Medium",
+                "signal_reason": "speculative_dismissal",
+                "concern_arguments": "The notifier is global.",
+                "dismissal_arguments": null,
+                "verification_question": "Is the notifier per PF?",
+                "preexisting": false,
+                "locations": locations
+            })],
+            ..Default::default()
+        }
+    }
+
+    fn post_verification_with(locations: Vec<Value>) -> PostVerificationOutput {
+        PostVerificationOutput {
+            findings: vec![json!({
+                "source_ids": ["I1"],
+                "problem": "pds-vfio-pci: reset marks every PF stale",
+                "speculative": false,
+                "severity": "Medium",
+                "severity_explanation": "Stale containers on unrelated PFs.",
+                "preexisting": false,
+                "locations": locations
+            })],
+            dismissed_concerns: vec![],
+        }
+    }
+
+    fn state_with_module_references() -> LinuxPatchReviewState {
+        LinuxPatchReviewState {
+            references: module_references(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn every_stage_requires_a_location_to_name_an_attached_repository() {
+        let state = state_with_module_references();
+        let fix = "set \"repo\" to the one you read the code in";
+        let bad = || {
+            vec![
+                repo_location(Some("review"), "vfio/dirty.c"),
+                repo_location(Some("kernel"), "drivers/net/ethernet/amd/pds_core/core.c"),
+            ]
+        };
+
+        let err = validate_concerns_output(&concerns_with(bad()), &state).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "dismissed_concerns[0].locations[1] has repo \"kernel\" but the attached \
+                 repositories are \"review\", \"rdma-core\" and \"linux\"; {fix}"
+            )
+        );
+        let err =
+            validate_verification_location_repos(&verification_with(bad()), &state).unwrap_err();
+        assert!(
+            err.starts_with("inconclusive_concerns[0].locations[1] has repo \"kernel\""),
+            "{err}"
+        );
+        let err = validate_post_verification_location_repos(&post_verification_with(bad()), &state)
+            .unwrap_err();
+        assert!(
+            err.starts_with("findings[0].locations[1] has repo \"kernel\""),
+            "{err}"
+        );
+
+        let missing = || vec![repo_location(None, "vfio/dirty.c")];
+        for err in [
+            validate_concerns_output(&concerns_with(missing()), &state),
+            validate_verification_location_repos(&verification_with(missing()), &state),
+            validate_post_verification_location_repos(&post_verification_with(missing()), &state),
+        ] {
+            let err = err.unwrap_err();
+            assert!(
+                err.contains(".locations[0] has no \"repo\" string but"),
+                "{err}"
+            );
+            assert!(err.ends_with(fix), "{err}");
+        }
+    }
+
+    /// A reference is read at its pinned commit, so it has no pre-patch side:
+    /// a reference location on the PARENT side is rejected, with the fix,
+    /// while the code under review keeps both sides.
+    #[test]
+    fn a_reference_location_is_on_the_revision_side() {
+        let state = state_with_module_references();
+        let mut kernel = repo_location(Some("linux"), "include/linux/kref.h");
+        kernel["side"] = json!("PARENT");
+        let err = validate_concerns_output(&concerns_with(vec![kernel]), &state).unwrap_err();
+        assert!(
+            err.starts_with(
+                "dismissed_concerns[0].locations[0] names the reference repository \"linux\" \
+                 with \"side\": \"PARENT\""
+            ) && err.ends_with("set \"side\" to \"REVISION\""),
+            "{err}"
+        );
+        let mut review = repo_location(Some("review"), "vfio/dirty.c");
+        review["side"] = json!("PARENT");
+        assert_eq!(
+            validate_concerns_output(&concerns_with(vec![review]), &state),
+            Ok(())
+        );
+    }
+
+    /// A location written the prose way, "linux:path" in its file, passes
+    /// every stage's check, and is stored with the name moved into repo.
+    #[test]
+    fn a_prefixed_file_passes_the_check_and_is_stored_split() {
+        let state = state_with_module_references();
+        let good = || {
+            vec![
+                repo_location(Some("review"), "vfio/dirty.c"),
+                repo_location(None, "linux:include/linux/kref.h"),
+                repo_location(Some("rdma-core"), "providers/ionic/ionic.h"),
+            ]
+        };
+        assert_eq!(
+            validate_concerns_output(&concerns_with(good()), &state),
+            Ok(())
+        );
+        assert_eq!(
+            validate_verification_location_repos(&verification_with(good()), &state),
+            Ok(())
+        );
+        assert_eq!(
+            validate_post_verification_location_repos(&post_verification_with(good()), &state),
+            Ok(())
+        );
+
+        let mut verified = verification_with(good());
+        normalize_verification_locations(&mut verified, &state.references);
+        let stored = &verified.inconclusive_concerns[0]["locations"][1];
+        assert_eq!(stored["repo"], "linux");
+        assert_eq!(stored["file"], "include/linux/kref.h");
+
+        let mut items = concerns_with(good()).dismissed_concerns;
+        normalize_item_locations(items.iter_mut(), &state.references);
+        assert_eq!(items[0]["locations"][1]["repo"], "linux");
+        assert_eq!(items[0]["locations"][1]["file"], "include/linux/kref.h");
+    }
+
+    /// Without references nothing about a location's repository is checked
+    /// or rewritten: an unlabelled location passes, and a prefixed file is
+    /// stored as written.
+    #[test]
+    fn without_references_locations_are_neither_checked_nor_rewritten() {
+        let state = LinuxPatchReviewState::default();
+        let unlabelled = || vec![repo_location(None, "linux:include/linux/kref.h")];
+        assert_eq!(
+            validate_concerns_output(&concerns_with(unlabelled()), &state),
+            Ok(())
+        );
+        assert_eq!(
+            validate_verification_location_repos(&verification_with(unlabelled()), &state),
+            Ok(())
+        );
+        assert_eq!(
+            validate_post_verification_location_repos(
+                &post_verification_with(unlabelled()),
+                &state
+            ),
+            Ok(())
+        );
+        let mut verified = verification_with(unlabelled());
+        normalize_verification_locations(&mut verified, &state.references);
+        assert_eq!(
+            verified.inconclusive_concerns[0]["locations"][0],
+            unlabelled()[0]
+        );
+    }
+
+    /// The checks are wired into the stages the workflow runs: a Linux
+    /// verification shard and a post-verification batch reject an unattached
+    /// repository, while the Sashiko workflow's shard, which shares the stage
+    /// but never asks for the key, accepts the same output.
+    #[test]
+    fn the_running_stages_check_a_locations_repository() {
+        let state = state_with_module_references();
+        let cluster = || {
+            vec![json!({
+                "id": "G1",
+                "concerns": [{"id": "C1", "description": "stale PF"}],
+                "dismissed_concerns": []
+            })]
+        };
+        let shard_output = |repo: &str| {
+            json!({
+                "findings": [{
+                    "source_ids": ["G1"],
+                    "problem": "pds-vfio-pci: reset marks every PF stale",
+                    "speculative": false,
+                    "severity": "Medium",
+                    "severity_explanation": "Consequence: stale containers.",
+                    "preexisting": false,
+                    "locations": [repo_location(Some(repo), "vfio/dirty.c")]
+                }],
+                "inconclusive_concerns": [],
+                "dismissed_ids": []
+            })
+            .to_string()
+        };
+        let linux = verification_shard_stage_with_effort("verification", cluster(), 10, 1.0, None);
+        assert!(
+            linux
+                .output_format
+                .validate(&shard_output("review"), &state)
+                .is_ok()
+        );
+        let err = linux
+            .output_format
+            .validate(&shard_output("kernel"), &state)
+            .unwrap_err();
+        assert!(err.contains("has repo \"kernel\""), "{err}");
+        let sashiko = crate::workflows::sashiko_patch_review::verification_shard_stage_with_effort(
+            "verification",
+            cluster(),
+            10,
+            1.0,
+            None,
+        );
+        assert!(
+            sashiko
+                .output_format
+                .validate(&shard_output("kernel"), &state)
+                .is_ok(),
+            "the Sashiko workflow asks for no location repository"
+        );
+
+        let pv = POST_VERIFICATION_STAGE_NAMES[0];
+        let batch = vec![json!({"id": "I1", "description": "x", "estimated_severity": "High"})];
+        let post = post_verification_stage(pv, batch, 10, 1.0);
+        let post_output = |repo: &str| {
+            serde_json::to_string(&post_verification_with(vec![repo_location(
+                Some(repo),
+                "vfio/dirty.c",
+            )]))
+            .unwrap()
+        };
+        assert!(
+            post.output_format
+                .validate(&post_output("review"), &state)
+                .is_ok()
+        );
+        let err = post
+            .output_format
+            .validate(&post_output("kernel"), &state)
+            .unwrap_err();
+        assert!(err.contains("has repo \"kernel\""), "{err}");
     }
 }

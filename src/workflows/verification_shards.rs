@@ -28,7 +28,8 @@ use crate::workflows::linux_patch_review::{
     VERIFICATION_STAGE_NAMES, VerificationOutput, apply_verification_shard_output,
     batch_clusters_for_verification, effective_clusters, extra_prompt_paths_for_clusters,
     format_verification_shard_feedback, kernel_threat_model_severity_section,
-    render_clusters_with_untrusted_prior_context, validate_verification_shard_output,
+    normalize_verification_locations, render_clusters_with_untrusted_prior_context,
+    validate_verification_location_repos, validate_verification_shard_output,
 };
 
 /// Project-specific inputs of a verification shard stage.
@@ -120,6 +121,7 @@ pub fn verification_shard_stage(
     let clusters_for_reduce = shard_clusters;
     let stage_lookup = profile.stage_lookup;
     let speculative = profile.speculative;
+    let asks_location_repo = profile.asks_location_repo;
 
     let mut user_template =
         PromptTemplate::<LinuxPatchReviewState>::new(shard_user_template(profile))
@@ -157,9 +159,19 @@ pub fn verification_shard_stage(
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
-                .with_validator(move |out: &VerificationOutput, _: &LinuxPatchReviewState| {
-                    validate_verification_shard_output(out, &clusters_for_validate, speculative)
-                })
+                .with_validator(
+                    move |out: &VerificationOutput, state: &LinuxPatchReviewState| {
+                        validate_verification_shard_output(
+                            out,
+                            &clusters_for_validate,
+                            speculative,
+                        )?;
+                        if asks_location_repo {
+                            validate_verification_location_repos(out, state)?;
+                        }
+                        Ok(())
+                    },
+                )
                 .with_feedback_formatter(format_verification_shard_feedback),
         )
         .policy(StagePolicy {
@@ -170,7 +182,10 @@ pub fn verification_shard_stage(
             ..Default::default()
         })
         .skip_if(|s| s.all_concerns.is_empty() && s.all_dismissed_concerns.is_empty())
-        .reduce(move |state, out: VerificationOutput| {
+        .reduce(move |state, mut out: VerificationOutput| {
+            if asks_location_repo {
+                normalize_verification_locations(&mut out, &state.references);
+            }
             apply_verification_shard_output(
                 state,
                 stage_name,
