@@ -252,6 +252,26 @@ impl TreeIndex {
     /// stores it. A location without a usable `repo` or `file` is left to the
     /// checks that report those, and a tree that was not listed or scanned
     /// passes, so the index can only ever reject what it knows.
+    /// `file` as the index spells it. A model often copies a path from the
+    /// diff with its `a/` or `b/` side prefix, or writes a leading `./`;
+    /// the location resolver drops those, so the tree checks do too, but only
+    /// when the path as written is not in the repository and the path without
+    /// the prefix is, so a real directory named `a` or `b` keeps its name.
+    fn indexed_spelling<'a>(&self, repo: &LocationRepo, file: &'a str) -> &'a str {
+        let stripped = ["a/", "b/", "./"]
+            .into_iter()
+            .find_map(|prefix| file.strip_prefix(prefix));
+        match stripped {
+            Some(stripped)
+                if self.contains_path(repo, file) == Some(false)
+                    && self.contains_path(repo, stripped) == Some(true) =>
+            {
+                stripped
+            }
+            _ => file,
+        }
+    }
+
     pub fn check_location(
         &self,
         location: &Value,
@@ -269,6 +289,7 @@ impl TreeIndex {
         let Some(file) = location.get(LOCATION_FILE_KEY).and_then(Value::as_str) else {
             return Ok(());
         };
+        let file = self.indexed_spelling(&repo, file);
         if self.contains_path(&repo, file) == Some(false) {
             return Err(self.missing_path_fault(repo, file, references));
         }
@@ -1820,6 +1841,35 @@ mod tests {
         ] {
             assert_eq!(index.check_location(&location, refs), Ok(()), "{location}");
         }
+    }
+
+    /// A path copied from the diff with its side prefix, or written with a
+    /// leading "./", is read as the resolver reads it, so a module file is
+    /// not reported missing and a shipped kernel copy is still caught; a
+    /// path that is not in the tree either way is reported as written.
+    #[test]
+    fn a_diff_prefixed_path_is_read_without_its_prefix() {
+        let t = trees();
+        let index = t.index();
+        let refs = std::slice::from_ref(&t.kernel);
+        for file in ["b/core/core.c", "a/core/core.c", "./core/core.c"] {
+            assert_eq!(
+                index.check_location(&loc("review", file, "x"), refs),
+                Ok(()),
+                "{file}"
+            );
+        }
+        let fault = index
+            .check_location(
+                &loc("kernel", "a/include/linux/pds/pds_adminq.h", "x"),
+                refs,
+            )
+            .unwrap_err();
+        assert_eq!(fault.flag(), LocationFlag::RepoConflict, "{fault}");
+        let fault = index
+            .check_location(&loc("review", "b/nope.c", "x"), refs)
+            .unwrap_err();
+        assert!(fault.to_string().contains("\"b/nope.c\""), "{fault}");
     }
 
     #[test]
