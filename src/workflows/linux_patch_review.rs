@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::location_repo::LOCATION_REPO_KEY;
 use crate::settings::ReferenceKind;
 use crate::toolbox::{REPO_ARG, REPO_ARG_REVIEW, ReferenceRepo};
 use crate::workflow::graph::Workflow;
@@ -82,9 +83,14 @@ fn reference_context_block(references: &[ReferenceRepo]) -> String {
         ));
     }
     block.push_str(
-        "When you claim a contract with one of these repositories, cite repo:file:line. A \
-         mismatch is a finding only if this patch introduces it, or changes one side of an \
-         interface without accounting for existing users of the other side.\n\
+        "Set every location's repo to the repository you read it in (\"review\" or a \
+         reference name). When you claim a contract with one of these repositories, cite \
+         repo:file:line in prose. A location in a reference repository is evidence only for \
+         code the code under review does not carry; a comparison with a reference's copy of \
+         code the module carries belongs in the prose, labelled as a comparison, never in \
+         locations. A contract mismatch is a finding only if this patch introduces it, or \
+         changes one side of an interface without accounting for existing users of the other \
+         side.\n\
          ===========================",
     );
 
@@ -113,8 +119,9 @@ fn reference_context_block(references: &[ReferenceRepo]) -> String {
              the kernel's version of a module function describes code that never executes, \
              and cannot support or refute a finding.\n\
              - The kernel's version may still be cited as a comparison: a fix or improvement \
-             it has that the module lacks and could adopt. Label it as such; it is never \
-             evidence of what the module does.\n\n\
+             it has that the module lacks and could adopt. Label it as such in the prose and \
+             never list it in a finding's locations; it is never evidence of what the module \
+             does.\n\n\
              Consequences of being out-of-tree, all of which change what counts as a \
              finding:\n\
              - Fixes: tags name commits in this repository's own history, not mainline \
@@ -132,6 +139,192 @@ fn reference_context_block(references: &[ReferenceRepo]) -> String {
         ));
     }
     block
+}
+
+/// The rule that tells the stages deciding findings to re-read each location
+/// in the repository it names. Shared by verification and post-verification,
+/// which decide what a finding's evidence is.
+pub(crate) const LOCATION_REPO_RULE: &str = "LOCATIONS NAME THEIR REPOSITORY. Re-read every \
+     location you keep in the repository its \"repo\" names, with that \"repo\" passed to the \
+     tool. A location in a reference repository is evidence only for code the code under review \
+     does not carry. When the code under review has its own copy of the file, function or struct \
+     a location cites from a reference, re-check the claim in that copy: the reference's copy \
+     does not run. A claim whose call chain passes from the code under review into a reference's \
+     copy of code under review is not established.";
+
+/// Placeholders that ask for a location's repository. [`with_location_repo`]
+/// binds each one, and each renders empty when no reference is attached.
+const LOCATION_REPO_KEY_VAR: &str = "location_repo_key";
+const LOCATION_REPO_EXAMPLE_VAR: &str = "location_repo_example";
+const LOCATION_REPO_RULE_VAR: &str = "location_repo_rule";
+const LOCATION_REPO_REPORT_VAR: &str = "location_repo_report";
+
+/// The definition of a location's repository key, as a key list gives it.
+fn location_repo_key_definition() -> String {
+    format!(
+        "\"{LOCATION_REPO_KEY}\" (\"{REPO_ARG_REVIEW}\" for the code under review, or the name \
+         of the reference repository you read the code in; a location in a reference repository \
+         always has \"side\": \"REVISION\")"
+    )
+}
+
+/// The example item each stage's example adds when a kernel reference is
+/// attached: an item whose claim rests on a core kernel API contract
+/// (kref_put() calls release() only when the count drops to zero), with the
+/// kernel's kref.h cited from the reference as the evidence for it. Each
+/// stage renders the item in its own output shape, under its own placeholder.
+#[derive(Debug, Clone, Copy)]
+enum ReferenceExample {
+    /// An analysis stage's dismissed concern.
+    Analysis,
+    /// An inconclusive concern of the single verification stage, which
+    /// names its inputs C* and D*.
+    Verification,
+    /// An inconclusive concern of a verification shard, which names its
+    /// input clusters G*.
+    VerificationShard,
+    /// A post-verification dismissed concern.
+    PostVerification,
+}
+
+impl ReferenceExample {
+    const ALL: [Self; 4] = [
+        Self::Analysis,
+        Self::Verification,
+        Self::VerificationShard,
+        Self::PostVerification,
+    ];
+
+    /// The placeholder the stage's example holds the item at.
+    fn var(self) -> &'static str {
+        match self {
+            Self::Analysis => "location_reference_analysis_example",
+            Self::Verification => "location_reference_verification_example",
+            Self::VerificationShard => "location_reference_verification_shard_example",
+            Self::PostVerification => "location_reference_post_verification_example",
+        }
+    }
+
+    /// The item, with its leading comma, citing kref_put() from the kernel
+    /// entry named `kernel`. The name is configured, so it is JSON-encoded to
+    /// keep the example valid JSON whatever it holds.
+    fn render(self, kernel: &str) -> String {
+        let inconclusive = |source_ids: &str| {
+            format!(
+                "\"source_ids\": {source_ids},\n      \
+                 \"type\": \"Use-After-Free\",\n      \
+                 \"description\": \"Possible use-after-free of foo in foo_remove() after foo_put()\",\n      \
+                 \"estimated_severity\": \"High\",\n      \
+                 \"signal_reason\": \"mixed_signals\",\n      \
+                 \"concern_arguments\": \"foo_remove() reads foo->state after foo_put(foo), which may free foo.\",\n      \
+                 \"dismissal_arguments\": \"foo_probe() holds a second reference, so kref_put() does not call foo_release() here.\",\n      \
+                 \"verification_question\": \"Count the references to foo held when foo_remove() runs, and check whether kref_put() can call foo_release() before foo->state is read.\",\n      \
+                 \"preexisting\": false,\n      "
+            )
+        };
+        let fields = match self {
+            Self::Analysis => "\"type\": \"Use-After-Free\",\n      \
+                 \"description\": \"Possible use-after-free of foo in foo_remove() after foo_put().\",\n      \
+                 \"reasoning\": \"foo_probe() takes a second reference with kref_get() that only foo_shutdown() drops, and kref_put() calls foo_release() only when the count drops to zero, so foo is still live when foo_remove() reads foo->state.\",\n      "
+                .to_string(),
+            Self::Verification => inconclusive("[\"C2\", \"D2\"]"),
+            Self::VerificationShard => inconclusive("[\"G2\"]"),
+            Self::PostVerification => "\"source_ids\": [\"I3\"],\n      \
+                 \"description\": \"Possible use-after-free of foo in foo_remove() after foo_put().\",\n      \
+                 \"reasoning\": \"Inspecting foo_probe() confirms it takes a second reference with kref_get() that only foo_shutdown() drops, and kref_put() calls foo_release() only when the count drops to zero, so foo is still live when foo_remove() reads foo->state.\",\n      "
+                .to_string(),
+        };
+        // An inconclusive concern cites the suspected code; a dismissed
+        // concern cites the code that disproves it, as the stages' rules for
+        // each require.
+        let review_location = match self {
+            Self::Verification | Self::VerificationShard => {
+                "\"function_or_symbol\": \"foo_remove\",\n          \
+                 \"line\": 140,\n          \
+                 \"code_snippet\": \"foo_put(foo);\\n\\tstate = foo->state;\",\n          \
+                 \"side\": \"REVISION\",\n          \
+                 \"why_this_location_matters\": \"foo is read after the module drops a reference through the kernel's kref API.\""
+            }
+            Self::Analysis | Self::PostVerification => {
+                "\"function_or_symbol\": \"foo_probe\",\n          \
+                 \"line\": 88,\n          \
+                 \"code_snippet\": \"kref_get(&foo->ref);\",\n          \
+                 \"side\": \"REVISION\",\n          \
+                 \"why_this_location_matters\": \"The second reference that keeps foo live until foo_shutdown() drops it, so the foo_put() in foo_remove() cannot free foo.\""
+            }
+        };
+        format!(
+            ",\n    {{\n      {fields}\"locations\": [\n        {{\n          \
+             \"{LOCATION_REPO_KEY}\": \"{REPO_ARG_REVIEW}\",\n          \
+             \"file\": \"path/to/file.c\",\n          \
+             {review_location}\n        }},\n        {{\n          \
+             \"{LOCATION_REPO_KEY}\": {},\n          \
+             \"file\": \"include/linux/kref.h\",\n          \
+             \"function_or_symbol\": \"kref_put\",\n          \
+             \"line\": null,\n          \
+             \"code_snippet\": \"if (refcount_dec_and_test(&kref->refcount)) {{\\n\\t\\trelease(kref);\",\n          \
+             \"side\": \"REVISION\",\n          \
+             \"why_this_location_matters\": \"The kernel API contract: kref_put() calls release() only when the count drops to zero. The code under review ships no kref.h of its own, so the kernel's copy is the one that runs.\"\n        }}\n      ]\n    }}",
+            Value::String(kernel.to_string())
+        )
+    }
+}
+
+/// What the report is told about a location in a reference repository,
+/// with the first attached reference's name as the example.
+fn location_repo_report_rule(example: &str) -> String {
+    format!(
+        "\n\nREFERENCE LOCATIONS: A location whose \"{LOCATION_REPO_KEY}\" is not \
+         \"{REPO_ARG_REVIEW}\" is code in a read-only reference repository, not in the code \
+         under review. Cite such a location in the comment as <repo>:<file> (for example \
+         {example}:path/to/file.h), never as a bare path, so a reader can tell it from a \
+         file of the patch."
+    )
+}
+
+/// `text()` when a reference is attached to the patch, and nothing otherwise,
+/// so a review of a single tree renders the prompts it always did.
+fn when_referenced(s: &LinuxPatchReviewState, text: impl FnOnce() -> String) -> String {
+    if s.references.is_empty() {
+        String::new()
+    } else {
+        text()
+    }
+}
+
+/// Binds the placeholders that ask every location for its repository
+/// (design §4.5 of DESIGN_LOCATION_REPOSITORY_LABELS.md). A template that
+/// lacks one of them is unaffected by its binding.
+pub(crate) fn with_location_repo(
+    template: PromptTemplate<LinuxPatchReviewState>,
+) -> PromptTemplate<LinuxPatchReviewState> {
+    let template = ReferenceExample::ALL
+        .into_iter()
+        .fold(template, |template, example| {
+            template.with_var(example.var(), move |s: &LinuxPatchReviewState| {
+                s.references
+                    .iter()
+                    .find(|r| r.kind == ReferenceKind::Kernel)
+                    .map_or_else(String::new, |kernel| example.render(&kernel.name))
+            })
+        });
+    template
+        .with_var(LOCATION_REPO_KEY_VAR, |s: &LinuxPatchReviewState| {
+            when_referenced(s, || format!("{}, ", location_repo_key_definition()))
+        })
+        .with_var(LOCATION_REPO_EXAMPLE_VAR, |s: &LinuxPatchReviewState| {
+            when_referenced(s, || {
+                format!("\"{LOCATION_REPO_KEY}\": \"{REPO_ARG_REVIEW}\",\n          ")
+            })
+        })
+        .with_var(LOCATION_REPO_RULE_VAR, |s: &LinuxPatchReviewState| {
+            when_referenced(s, || format!("\n\n{LOCATION_REPO_RULE}"))
+        })
+        .with_var(LOCATION_REPO_REPORT_VAR, |s: &LinuxPatchReviewState| {
+            s.references
+                .first()
+                .map_or_else(String::new, |r| location_repo_report_rule(&r.name))
+        })
 }
 
 /// Complete execution state of a Linux kernel patch review.
@@ -586,7 +779,7 @@ Each object in the 'concerns' array MUST use exactly the following keys: "type",
 - "description": A clear plain-text description of the problem (never use markdown backticks).
 - "reasoning": A step-by-step explanation. Never use markdown backticks.
 - "preexisting": true if this bug already existed in the codebase before these patches were applied, false if the issue was newly introduced by the reviewed patchset.
-- "locations": An array of objects, each containing "file", "function_or_symbol", "line", "code_snippet", "side" and "why_this_location_matters".
+- "locations": An array of objects, each containing {{location_repo_key}}"file", "function_or_symbol", "line", "code_snippet", "side" and "why_this_location_matters".
 - "side": "PARENT" if commenting on deleted or pre-patch code (e.g., '-' lines in the diff or baseline code), or "REVISION" if commenting on newly added or modified code (e.g., '+' lines in the diff or post-patch code). Default to "REVISION" when commenting on unchanged context lines.
 Each object in the 'dismissed_concerns' array MUST use exactly the following keys: "type", "description", "reasoning", "locations". They mean the same as above, except that "description" is the candidate concern that was investigated and disproved (plain text, never use markdown backticks), "reasoning" is the plain-text evidence proving it does not apply (never use markdown backticks), and "locations" MUST cite the concrete disproving code (the exact guard, lock, cleanup path, or caller/callee implementation that proves the issue cannot occur — not merely repeating the suspected line from the diff).
 
@@ -621,7 +814,7 @@ Example Output:
       "preexisting": false,
       "locations": [
         {
-          "file": "path/to/file.c",
+          {{location_repo_example}}"file": "path/to/file.c",
           "function_or_symbol": "function_name",
           "line": 123,
           "code_snippet": "problematic_code();",
@@ -638,7 +831,7 @@ Example Output:
       "reasoning": "The concrete code path or ordering that proves this candidate concern does not apply.",
       "locations": [
         {
-          "file": "path/to/file.c",
+          {{location_repo_example}}"file": "path/to/file.c",
           "function_or_symbol": "function_name",
           "line": 125,
           "code_snippet": "safe_code_path();",
@@ -646,7 +839,7 @@ Example Output:
           "why_this_location_matters": "This is where the cleanup path proves the candidate leak does not apply."
         }
       ]
-    }
+    }{{location_reference_analysis_example}}
   ]
 }
 ```"#;
@@ -2964,7 +3157,7 @@ fn analysis_stage_user_prompt(
             },
         );
     }
-    with_series_context(user_template, def.wants_series_context)
+    with_location_repo(with_series_context(user_template, def.wants_series_context))
 }
 
 fn analysis_stage(
@@ -3098,7 +3291,10 @@ pub fn build_combined_analysis_stage(
             },
         );
     }
-    let user_template = with_series_context(user_template, wants_series_context);
+    // The location placeholders are in the Linux schema only; binding them
+    // leaves another project's schema, which has none, unchanged.
+    let user_template =
+        with_location_repo(with_series_context(user_template, wants_series_context));
 
     Box::new(
         Stage::builder(COMBINED_ANALYSIS_STAGE_NAME)
@@ -4022,7 +4218,7 @@ const LINUX_VERIFICATION_EXAMPLE: &str = r#"Example Output:
       "preexisting": false,
       "locations": [
         {
-          "file": "path/to/file.c",
+          {{location_repo_example}}"file": "path/to/file.c",
           "function_or_symbol": "function_name",
           "line": 123,
           "code_snippet": "problematic_code();",
@@ -4045,7 +4241,7 @@ const LINUX_VERIFICATION_EXAMPLE: &str = r#"Example Output:
       "preexisting": false,
       "locations": [
         {
-          "file": "path/to/file.c",
+          {{location_repo_example}}"file": "path/to/file.c",
           "function_or_symbol": "parse_tree",
           "line": 88,
           "code_snippet": "return -EINVAL;",
@@ -4053,7 +4249,7 @@ const LINUX_VERIFICATION_EXAMPLE: &str = r#"Example Output:
           "why_this_location_matters": "Early error return after allocation without local kfree."
         }
       ]
-    }
+    }{{location_reference_verification_shard_example}}
   ],
   "dismissed_ids": ["G3"]
 }
@@ -4068,6 +4264,7 @@ pub static LINUX_VERIFICATION_PROFILE:
         problem_rule: "\"problem\" (short naming string under 80 characters, preferably starting with a subsystem prefix like 'mm:' or 'bpf:', NEVER using backquotes, using fn_name() format for functions, describing the root cause)",
         speculative: SpeculativeMark::Required,
         example_output: LINUX_VERIFICATION_EXAMPLE,
+        asks_location_repo: true,
         wants_series_context: true,
         system_prompt: linux_system_prompt,
         stage_lookup: analysis_stage_by_name,
@@ -4116,7 +4313,7 @@ pub fn verification_stage_with_effort(
     effort: Option<crate::ai::EffortMode>,
 ) -> Stage<LinuxPatchReviewState, VerificationOutput> {
     let series_context = series_context_placeholder(VERIFICATION.wants_series_context);
-    let user_template = with_series_context(
+    let user_template = with_location_repo(with_series_context(
         PromptTemplate::<LinuxPatchReviewState>::new(format!(
             r#"{STAGE_VERIFICATION_INSTRUCTION}
 
@@ -4128,7 +4325,7 @@ pub fn verification_stage_with_effort(
 @include("severity.md")
 </severity_guidelines>@includes{KERNEL_THREAT_MODEL_PLACEHOLDER}
 
-CRITICAL REVIEW DIRECTIVE: To dismiss a concern as a false positive, you must have concrete evidence in the code that proves the concern is invalid. Never drop a raised concern into 'dismissed_concerns' in this stage: every consolidated concern must be placed either in 'findings' (if well-justified with concrete code proof and no competing dismissal) or in 'inconclusive_concerns' (if contested, speculative, or requiring tool verification). Also inspect every standalone dismissed_concern: if it dismissed a plausible bug using an unverified assumption, promote it into 'inconclusive_concerns' with '"signal_reason": "speculative_dismissal"'.{series_context}
+CRITICAL REVIEW DIRECTIVE: To dismiss a concern as a false positive, you must have concrete evidence in the code that proves the concern is invalid. Never drop a raised concern into 'dismissed_concerns' in this stage: every consolidated concern must be placed either in 'findings' (if well-justified with concrete code proof and no competing dismissal) or in 'inconclusive_concerns' (if contested, speculative, or requiring tool verification). Also inspect every standalone dismissed_concern: if it dismissed a plausible bug using an unverified assumption, promote it into 'inconclusive_concerns' with '"signal_reason": "speculative_dismissal"'.{{{{location_repo_rule}}}}{series_context}
 
 Aggregated Concerns:
 {{{{aggregated_concerns}}}}
@@ -4138,9 +4335,9 @@ Aggregated Dismissed Concerns:
 
 Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismissed_concerns' arrays.
 - LINEAGE REQUIREMENT ('source_ids'): Every input item in Aggregated Concerns has an "id" ("C1", "C2", ...) and every input item in Aggregated Dismissed Concerns has an "id" ("D1", "D2", ...). Every output object across 'findings', 'inconclusive_concerns', and 'dismissed_concerns' MUST include a non-empty "source_ids" array listing the exact input "id" string(s) merged into that item (e.g. ["C1", "D2"]). Every input "id" (all C* and D* IDs) MUST appear in at least one output item's "source_ids". Category 1a 'findings' may ONLY reference C* IDs (any contested C* + D* or promoted D* must go to 'inconclusive_concerns'), and Category 1b 'dismissed_concerns' may ONLY reference D* IDs (never C* IDs).
-- Each object in 'findings' (Category 1a: Well-Justified Concerns) MUST use the keys: "source_ids" (non-empty array of C* input IDs), "problem" (a short naming string under 80 characters, preferably starting with a subsystem prefix like 'mm:' or 'bpf:', NEVER using backquotes, using fn_name() format for functions, describing the root cause), {SPECULATIVE_VERIFICATION_KEY}, "severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "severity_explanation" (detailed plain-text reasoning and proof, never using markdown backticks), "preexisting" (boolean), and "locations" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code), and may include "stages" (array of stage names that raised the merged concern) and "prompts" (array of prompt files from the merged concern).
-- Each object in 'inconclusive_concerns' (Category 2: Inconclusive) MUST use the keys: "source_ids" (non-empty array of input IDs), "type", "description" (plain text, never use markdown backticks), "estimated_severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "signal_reason" ("mixed_signals", "speculative_concern", "speculative_dismissal", "series_interaction", or "other"), "concern_arguments" (consolidated plain-text arguments for why the bug can occur, no backticks), "dismissal_arguments" (consolidated plain-text arguments/snippets from any competing or standalone dismissal, or "" if none, no backticks), "verification_question" (the specific plain-text code question post-verification must answer with tools, no backticks), "preexisting" (boolean), and "locations" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION"), and may include "stages" and "prompts".
-- Each object in 'dismissed_concerns' (Category 1b: Well-Justified Dismissals) MUST use the keys: "source_ids" (non-empty array of D* input IDs), "type", "description" (plain text, never use markdown backticks), "reasoning" (plain text, never use markdown backticks), and "locations" (array of location objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION"), and may include "stages" and "prompts".
+- Each object in 'findings' (Category 1a: Well-Justified Concerns) MUST use the keys: "source_ids" (non-empty array of C* input IDs), "problem" (a short naming string under 80 characters, preferably starting with a subsystem prefix like 'mm:' or 'bpf:', NEVER using backquotes, using fn_name() format for functions, describing the root cause), {SPECULATIVE_VERIFICATION_KEY}, "severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "severity_explanation" (detailed plain-text reasoning and proof, never using markdown backticks), "preexisting" (boolean), and "locations" (array of location objects with {{{{location_repo_key}}}}file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code), and may include "stages" (array of stage names that raised the merged concern) and "prompts" (array of prompt files from the merged concern).
+- Each object in 'inconclusive_concerns' (Category 2: Inconclusive) MUST use the keys: "source_ids" (non-empty array of input IDs), "type", "description" (plain text, never use markdown backticks), "estimated_severity" ("Low", "Medium", "High", "Critical", or "Unknown"), "signal_reason" ("mixed_signals", "speculative_concern", "speculative_dismissal", "series_interaction", or "other"), "concern_arguments" (consolidated plain-text arguments for why the bug can occur, no backticks), "dismissal_arguments" (consolidated plain-text arguments/snippets from any competing or standalone dismissal, or "" if none, no backticks), "verification_question" (the specific plain-text code question post-verification must answer with tools, no backticks), "preexisting" (boolean), and "locations" (array of location objects with {{{{location_repo_key}}}}file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION"), and may include "stages" and "prompts".
+- Each object in 'dismissed_concerns' (Category 1b: Well-Justified Dismissals) MUST use the keys: "source_ids" (non-empty array of D* input IDs), "type", "description" (plain text, never use markdown backticks), "reasoning" (plain text, never use markdown backticks), and "locations" (array of location objects with {{{{location_repo_key}}}}file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION"), and may include "stages" and "prompts".
 
 Example Output:
 ```json
@@ -4155,7 +4352,7 @@ Example Output:
       "preexisting": false,
       "locations": [
         {{
-          "file": "path/to/file.c",
+          {{{{location_repo_example}}}}"file": "path/to/file.c",
           "function_or_symbol": "function_name",
           "line": 123,
           "code_snippet": "problematic_code();",
@@ -4178,7 +4375,7 @@ Example Output:
       "preexisting": false,
       "locations": [
         {{
-          "file": "path/to/file.c",
+          {{{{location_repo_example}}}}"file": "path/to/file.c",
           "function_or_symbol": "parse_tree",
           "line": 88,
           "code_snippet": "return -EINVAL;",
@@ -4186,7 +4383,7 @@ Example Output:
           "why_this_location_matters": "Early error return after allocation without local kfree."
         }}
       ]
-    }}
+    }}{{{{location_reference_verification_example}}}}
   ],
   "dismissed_concerns": []
 }}
@@ -4198,7 +4395,7 @@ Example Output:
             extra_prompt_paths_for_state(s, analysis_stage_by_name)
         }),
         VERIFICATION.wants_series_context,
-    )
+    ))
     .with_var("aggregated_concerns", |s: &LinuxPatchReviewState| {
         render_items_with_untrusted_prior_context(&s.all_concerns)
     })
@@ -4257,7 +4454,7 @@ pub fn post_verification_stage_with_effort(
     let batch_for_validate = batch.clone();
     let batch_for_reduce = batch;
     let series_context = series_context_placeholder(POST_VERIFICATION.wants_series_context);
-    let user_template = with_series_context(
+    let user_template = with_location_repo(with_series_context(
         PromptTemplate::<LinuxPatchReviewState>::new(format!(
             r#"{STAGE_POST_VERIFICATION_INSTRUCTION}
 
@@ -4269,15 +4466,15 @@ pub fn post_verification_stage_with_effort(
 @include("severity.md")
 </severity_guidelines>@includes{KERNEL_THREAT_MODEL_PLACEHOLDER}
 
-CRITICAL REVIEW DIRECTIVE: To dismiss a candidate issue as a false positive, you must find concrete evidence in the code that proves the issue is invalid (e.g., verifying with tools that the caller or callee prevents the exact failure mode) and quote that disproving code in `dismissed_concerns[].locations`. If you cannot find concrete proof of safety, you must validate and report the finding in `findings`.{series_context}
+CRITICAL REVIEW DIRECTIVE: To dismiss a candidate issue as a false positive, you must find concrete evidence in the code that proves the issue is invalid (e.g., verifying with tools that the caller or callee prevents the exact failure mode) and quote that disproving code in `dismissed_concerns[].locations`. If you cannot find concrete proof of safety, you must validate and report the finding in `findings`.{{{{location_repo_rule}}}}{series_context}
 
 Inconclusive Concern(s) to Verify:
 {{{{candidate_inconclusive_concerns}}}}
 
 Return ONLY a JSON object with 'findings' and 'dismissed_concerns' arrays. Every candidate in this batch MUST be accounted for in either 'findings' (if validated) or 'dismissed_concerns' (ONLY if concrete code disproves the candidate; never return both empty arrays).
 - LINEAGE REQUIREMENT ('source_ids'): Each inconclusive concern in this batch has an "id" (e.g. "I1"). Every object in 'findings' and 'dismissed_concerns' MUST include a non-empty "source_ids" array listing the candidate "id"(s) from this batch that it resolves (e.g. ["I1"]), and every candidate "id" in this batch must be accounted for.
-- Each object in 'findings' MUST use: "source_ids" (non-empty array of candidate I* IDs from this batch), "problem" (a short naming string containing the vulnerability description. BUG NAME RULES: 1) less than 80 characters, 2) preferably start with a short subsystem prefix like 'mm:' or 'bpf:', 3) NEVER use backquotes, 4) if referring to a function, use fn_name() format, 5) try to describe the root cause instead of the consequence of the problem), {SPECULATIVE_POST_VERIFICATION_KEY}, "severity" (a string: Low, Medium, High, Critical, or Unknown), "severity_explanation" (a plain-text string detailing the reasoning and proof, never using markdown backticks), "preexisting" (a boolean: false whenever the patch introduces the bug or newly exposes, triggers, or makes reachable a latent defect that could not be triggered before the patch; true when the bug already existed at Baseline SHA before the patch series and was already triggerable before the patch, even if it lives in the same function, caller/callee, or cleanup path modified by the patch), "locations" (an array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code). Carry forward the locations from the validated candidate; if you gather better evidence, replace vague locations with the most precise verified locations. Do not invent line numbers; use null when exact values are unknown.
-- Each object in 'dismissed_concerns' MUST use: "source_ids" (non-empty array of candidate I* IDs from this batch), "description" (the candidate issue that was disproved, plain text, never use markdown backticks), "reasoning" (step-by-step plain-text explanation of how the inspected code disproves the candidate, never use markdown backticks), and "locations" (a non-empty array of objects with file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION", quoting the verbatim disproving guard, lock, cleanup path, or caller/callee implementation).
+- Each object in 'findings' MUST use: "source_ids" (non-empty array of candidate I* IDs from this batch), "problem" (a short naming string containing the vulnerability description. BUG NAME RULES: 1) less than 80 characters, 2) preferably start with a short subsystem prefix like 'mm:' or 'bpf:', 3) NEVER use backquotes, 4) if referring to a function, use fn_name() format, 5) try to describe the root cause instead of the consequence of the problem), {SPECULATIVE_POST_VERIFICATION_KEY}, "severity" (a string: Low, Medium, High, Critical, or Unknown), "severity_explanation" (a plain-text string detailing the reasoning and proof, never using markdown backticks), "preexisting" (a boolean: false whenever the patch introduces the bug or newly exposes, triggers, or makes reachable a latent defect that could not be triggered before the patch; true when the bug already existed at Baseline SHA before the patch series and was already triggerable before the patch, even if it lives in the same function, caller/callee, or cleanup path modified by the patch), "locations" (an array of objects with {{{{location_repo_key}}}}file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" for deleted/pre-patch code or "REVISION" for added/modified/context code). Carry forward the locations from the validated candidate; if you gather better evidence, replace vague locations with the most precise verified locations. Do not invent line numbers; use null when exact values are unknown.
+- Each object in 'dismissed_concerns' MUST use: "source_ids" (non-empty array of candidate I* IDs from this batch), "description" (the candidate issue that was disproved, plain text, never use markdown backticks), "reasoning" (step-by-step plain-text explanation of how the inspected code disproves the candidate, never use markdown backticks), and "locations" (a non-empty array of objects with {{{{location_repo_key}}}}file, function_or_symbol, line, code_snippet, side, and why_this_location_matters; side MUST be "PARENT" or "REVISION", quoting the verbatim disproving guard, lock, cleanup path, or caller/callee implementation).
 
 Example Output:
 ```json
@@ -4292,7 +4489,7 @@ Example Output:
       "preexisting": false,
       "locations": [
         {{
-          "file": "path/to/file.c",
+          {{{{location_repo_example}}}}"file": "path/to/file.c",
           "function_or_symbol": "function_name",
           "line": 123,
           "code_snippet": "problematic_code();",
@@ -4309,7 +4506,7 @@ Example Output:
       "reasoning": "Inspecting caller_fn() confirms bar_free() is unconditionally invoked in the err_out cleanup path.",
       "locations": [
         {{
-          "file": "path/to/file.c",
+          {{{{location_repo_example}}}}"file": "path/to/file.c",
           "function_or_symbol": "caller_fn",
           "line": 125,
           "code_snippet": "err_out:\n\tbar_free(bar);",
@@ -4317,7 +4514,7 @@ Example Output:
           "why_this_location_matters": "This caller error path frees the resource when foo_init() returns an error."
         }}
       ]
-    }}
+    }}{{{{location_reference_post_verification_example}}}}
   ]
 }}
 ```"#
@@ -4328,7 +4525,7 @@ Example Output:
             extra_prompt_paths_for_items(&s.selected_guides, &batch_for_prompts, analysis_stage_by_name)
         }),
         POST_VERIFICATION.wants_series_context,
-    )
+    ))
     .with_var("candidate_inconclusive_concerns", move |_: &LinuxPatchReviewState| {
         candidate_json.clone()
     })
@@ -4420,14 +4617,14 @@ pub fn report_stage_with_effort(
     Stage::builder(REPORT.name)
         .system_prompt(linux_system_prompt(true))
         .user_prompt(
-            PromptTemplate::<LinuxPatchReviewState>::new(format!(
-                r#"{STAGE_REPORT_INSTRUCTION}
+            with_location_repo(PromptTemplate::<LinuxPatchReviewState>::new(format!(
+                r#"{STAGE_REPORT_INSTRUCTION}{{{{location_repo_report}}}}
 
 Findings:
 {{{{findings}}}}
 
 Return raw text output, not JSON."#
-            ))
+            )))
             .include_file("inline-template.md")
             .with_var("findings", |s: &LinuxPatchReviewState| {
                 crate::workflows::prior_attribution::report_findings_with_related_json(
@@ -5808,6 +6005,10 @@ mod tests {
             "Fixes:",
             // A kernel entry without a description gets the built-in text.
             "builds against",
+            "Set every location's repo to the repository you read it in (\"review\" or a \
+             reference name). When you claim a contract with one of these repositories, cite \
+             repo:file:line in prose.",
+            "A contract mismatch is a finding only if this patch introduces it",
         ] {
             assert!(grounded.contains(needle), "missing {needle}: {grounded}");
         }
@@ -5873,6 +6074,243 @@ mod tests {
         assert!(!caveats.contains("ionic-rdma-v59"), "{caveats}");
     }
 
+    /// A state whose user prompts include every Linux stage: a concern for
+    /// verification and a finding for the report.
+    fn every_stage_state(references: Vec<ReferenceRepo>) -> LinuxPatchReviewState {
+        LinuxPatchReviewState {
+            references,
+            all_concerns: vec![json!({"id": "C1", "description": "a concern"})],
+            findings: vec![json!({"problem": "frob: leak"})],
+            ..Default::default()
+        }
+    }
+
+    /// The user prompt of every Linux stage that writes or reads locations,
+    /// by stage name: each analysis stage, a verification shard (the path the
+    /// workflow runs), the single verification stage, a post-verification
+    /// batch and the report.
+    fn linux_stage_prompts(state: &LinuxPatchReviewState) -> Vec<(String, String)> {
+        let mut prompts: Vec<(String, String)> = ANALYSIS_STAGES
+            .iter()
+            .map(|def| {
+                let prompt = analysis_stage_user_prompt(def).render_for_log(state);
+                (def.name.to_string(), prompt)
+            })
+            .collect();
+        let pv = POST_VERIFICATION_STAGE_NAMES[0];
+        let batch = vec![json!({"id": "I1", "description": "x", "estimated_severity": "High"})];
+        prompts.extend([
+            (
+                "verification shard".to_string(),
+                verification_shard_stage_with_effort("verification", Vec::new(), 10, 1.0, None)
+                    .user_prompt
+                    .render_for_log(state),
+            ),
+            (
+                "verification".to_string(),
+                verification_stage(10, 1.0)
+                    .user_prompt
+                    .render_for_log(state),
+            ),
+            (
+                pv.to_string(),
+                post_verification_stage(pv, batch, 10, 1.0)
+                    .user_prompt
+                    .render_for_log(state),
+            ),
+            (
+                "report".to_string(),
+                report_stage(10, 1.0).user_prompt.render_for_log(state),
+            ),
+        ]);
+        prompts
+    }
+
+    /// The Sashiko workflow's prompts that share the verification shard and
+    /// the analysis schema machinery with Linux.
+    fn sashiko_stage_prompts(state: &LinuxPatchReviewState) -> Vec<String> {
+        use crate::workflows::sashiko_patch_review as sashiko;
+        let pv = POST_VERIFICATION_STAGE_NAMES[0];
+        vec![
+            sashiko::verification_shard_stage_with_effort(
+                "verification",
+                Vec::new(),
+                10,
+                1.0,
+                None,
+            )
+            .user_prompt
+            .render_for_log(state),
+            sashiko::verification_stage(10, 1.0)
+                .user_prompt
+                .render_for_log(state),
+            sashiko::post_verification_stage(pv, Vec::new(), 10, 1.0)
+                .user_prompt
+                .render_for_log(state),
+        ]
+    }
+
+    /// The references a location-repository test attaches: a userspace tree
+    /// first, so the report's example names it, and a kernel entry configured
+    /// under a name other than "kernel", so the examples have to read it from
+    /// the state.
+    fn module_references() -> Vec<ReferenceRepo> {
+        vec![
+            reference("rdma-core", ReferenceKind::Source, "ionic-rdma-v59"),
+            reference("linux", ReferenceKind::Kernel, "v6.18"),
+        ]
+    }
+
+    /// Every text the location-repository placeholders render for
+    /// [`module_references`].
+    fn location_repo_fragments() -> Vec<String> {
+        let definition = location_repo_key_definition();
+        let mut fragments: Vec<String> = ReferenceExample::ALL
+            .into_iter()
+            .map(|example| example.render("linux"))
+            .collect();
+        fragments.extend([
+            format!("{definition}, "),
+            "\"repo\": \"review\",\n          ".to_string(),
+            format!("\n\n{LOCATION_REPO_RULE}"),
+            location_repo_report_rule("rdma-core"),
+        ]);
+        fragments
+    }
+
+    /// A review with no reference attached renders the user prompts it
+    /// rendered before locations named a repository. With references
+    /// attached, taking the rendered location-repository texts back out gives
+    /// exactly those prompts, so the texts are the only change, and a Sashiko
+    /// review, which shares the verification shard, is not changed at all.
+    #[test]
+    fn location_repo_prompts_render_only_with_references() {
+        let single = every_stage_state(Vec::new());
+        let referenced = every_stage_state(module_references());
+        let plain = linux_stage_prompts(&single);
+        let labelled = linux_stage_prompts(&referenced);
+        assert_eq!(plain.len(), labelled.len());
+
+        for (name, prompt) in &plain {
+            for absent in [
+                "\"repo\"",
+                "LOCATIONS NAME THEIR REPOSITORY",
+                "REFERENCE LOCATIONS",
+                "{{location_",
+            ] {
+                assert!(
+                    !prompt.contains(absent),
+                    "{name} renders {absent}: {prompt}"
+                );
+            }
+        }
+        let fragments = location_repo_fragments();
+        for ((name, plain), (labelled_name, labelled)) in plain.iter().zip(&labelled) {
+            assert_eq!(name, labelled_name);
+            assert!(!labelled.contains("{{location_"), "{name}: {labelled}");
+            let stripped = fragments.iter().fold(labelled.clone(), |text, fragment| {
+                text.replace(fragment, "")
+            });
+            let at = stripped
+                .char_indices()
+                .zip(plain.chars())
+                .find(|((_, a), b)| a != b)
+                .map_or(stripped.len().min(plain.len()), |((at, _), _)| at);
+            assert_eq!(
+                &stripped,
+                plain,
+                "{name} differs beyond the repo texts at {:?}",
+                stripped[at..].chars().take(200).collect::<String>()
+            );
+        }
+
+        assert_eq!(
+            sashiko_stage_prompts(&single),
+            sashiko_stage_prompts(&referenced),
+            "the Sashiko workflow asks for no location repository"
+        );
+    }
+
+    /// With references attached, each stage that writes locations defines
+    /// "repo" first and shows it in its example, the stages that decide
+    /// findings get the rule, the report is told how to cite one, and every
+    /// example is still valid JSON whose locations all name an attached
+    /// repository, a reference location on the REVISION side.
+    #[test]
+    fn location_repo_prompts_ask_every_location_for_its_repository() {
+        let state = every_stage_state(module_references());
+        let prompts = linux_stage_prompts(&state);
+        let prompt = |stage: &str| {
+            prompts
+                .iter()
+                .find(|(name, _)| *name == stage)
+                .map(|(_, prompt)| prompt.as_str())
+                .unwrap_or_else(|| panic!("no {stage} prompt"))
+        };
+        let definition = location_repo_key_definition();
+        let mut examples = 0;
+        for (name, text) in &prompts {
+            let Some(start) = text.find("Example Output:\n```json") else {
+                continue;
+            };
+            let body = &text[start + "Example Output:\n```json".len()..];
+            let example: Value = serde_json::from_str(&body[..body.find("```").unwrap()])
+                .unwrap_or_else(|e| panic!("{name}: example is not JSON: {e}"));
+            assert!(text.contains(&definition), "{name}: {text}");
+            let locations: Vec<&Value> = example
+                .as_object()
+                .unwrap()
+                .values()
+                .filter_map(Value::as_array)
+                .flatten()
+                .filter_map(|item| item.get("locations").and_then(Value::as_array))
+                .flatten()
+                .collect();
+            let repos: Vec<&str> = locations
+                .iter()
+                .map(|location| location["repo"].as_str().unwrap_or("<missing>"))
+                .collect();
+            assert!(
+                repos.iter().all(|r| ["review", "linux"].contains(r)),
+                "{name}: {repos:?}"
+            );
+            assert_eq!(
+                repos.iter().filter(|r| **r == "linux").count(),
+                1,
+                "{name}: one example cites the kernel entry by its name"
+            );
+            assert!(
+                locations
+                    .iter()
+                    .filter(|l| l["repo"] == "linux")
+                    .all(|l| l["side"] == "REVISION"),
+                "{name}: a reference location is on the REVISION side"
+            );
+            examples += 1;
+        }
+        assert!(
+            examples >= ANALYSIS_STAGES.len() + 3,
+            "every analysis stage, both verification forms and post-verification"
+        );
+
+        for stage in [
+            "verification shard",
+            "verification",
+            POST_VERIFICATION_STAGE_NAMES[0],
+        ] {
+            assert!(prompt(stage).contains(LOCATION_REPO_RULE), "{stage}");
+        }
+        assert!(
+            !prompt("resources").contains(LOCATION_REPO_RULE),
+            "analysis candidates are re-checked later"
+        );
+        let report = prompt("report");
+        assert!(
+            report.contains("as <repo>:<file> (for example rdma-core:path/to/file.h)"),
+            "{report}"
+        );
+    }
+
     /// Out-of-tree modules keep their own history and cite their own commits
     /// in Fixes: tags, and the commit message audit checks them there, so the
     /// caveats must neither call a missing tag harmless nor send the model to
@@ -5911,9 +6349,18 @@ mod tests {
             r#"Build every call chain, execution path, and struct layout you use to verify a claim from repo="review""#,
             "Never mix the two in one argument",
             "a fix or improvement it has that the module lacks and could adopt",
+            "never list it in a finding's locations",
         ] {
             assert!(caveats.contains(needle), "missing {needle:?}: {caveats}");
         }
+        assert!(
+            prompt.contains(
+                "A location in a reference repository is evidence only for code the code under \
+                 review does not carry; a comparison with a reference's copy of code the module \
+                 carries belongs in the prose"
+            ),
+            "comparisons stay out of locations: {prompt}"
+        );
         assert!(!caveats.contains("no include/linux/"), "{caveats}");
         assert!(
             prompt.contains(
