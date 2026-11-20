@@ -227,6 +227,17 @@ impl std::error::Error for LocationRepoError {}
 /// `kernel:path` file is accepted exactly as the reduce will store it. A
 /// prefix that conflicts with `repo` is left to the checks that compare a path
 /// with the tree it names; here `repo` alone decides.
+/// Whether `location` names one of `references`, by its "repo" or by a
+/// `<repo>:` prefix on its file. False for the code under review, for a
+/// location naming no attached repository, and whenever nothing is attached.
+pub fn names_reference(location: &Value, references: &[ReferenceRepo]) -> bool {
+    !references.is_empty()
+        && matches!(
+            read_location_repo(location, references),
+            Ok(LocationRepo::Reference(_))
+        )
+}
+
 pub fn read_location_repo(
     location: &Value,
     references: &[ReferenceRepo],

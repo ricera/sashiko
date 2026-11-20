@@ -1964,15 +1964,27 @@ pub fn resolve_single_location(
 }
 
 /// Resolves and enriches finding locations using pre-parsed two-sided diff details.
+/// A location in one of `references` is code of that reference, not of the
+/// worktree, so it is neither grounded against the worktree nor matched
+/// against the patch's diff: a path the module shares with the kernel would
+/// otherwise have its line, side and snippet rewritten from the module's
+/// copy. It is marked as outside the diff and otherwise left as written.
 pub fn resolve_finding_locations_with_parsed_diff(
     worktree_path: &Path,
     revision: Option<&str>,
     parsed_diff: &ParsedDiff,
+    references: &[crate::toolbox::ReferenceRepo],
     findings: &mut [Value],
 ) {
     for finding in findings.iter_mut() {
         if let Some(locs) = finding.get_mut("locations").and_then(Value::as_array_mut) {
             for loc in locs.iter_mut() {
+                if crate::location_repo::names_reference(loc, references) {
+                    if let Some(map) = loc.as_object_mut() {
+                        map.insert("in_diff".to_string(), json!(false));
+                    }
+                    continue;
+                }
                 if let Some(resolved) =
                     resolve_single_location_two_sided(worktree_path, revision, parsed_diff, loc)
                     && let Some(map) = loc.as_object_mut()
@@ -2015,7 +2027,13 @@ pub fn resolve_finding_locations_with_ranges(
         post_ranges: diff_ranges.clone(),
         ..Default::default()
     };
-    resolve_finding_locations_with_parsed_diff(worktree_path, revision, &parsed_diff, findings);
+    resolve_finding_locations_with_parsed_diff(
+        worktree_path,
+        revision,
+        &parsed_diff,
+        &[],
+        findings,
+    );
 }
 
 /// Resolves and enriches all finding locations in place using the target worktree and diff.
@@ -2025,7 +2043,7 @@ pub fn resolve_finding_locations(
     findings: &mut [Value],
 ) {
     let parsed_diff = parse_two_sided_diff(target_commit_diff);
-    resolve_finding_locations_with_parsed_diff(worktree_path, None, &parsed_diff, findings);
+    resolve_finding_locations_with_parsed_diff(worktree_path, None, &parsed_diff, &[], findings);
 }
 
 #[cfg(test)]

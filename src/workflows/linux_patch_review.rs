@@ -481,6 +481,7 @@ impl LinuxPatchReviewState {
                 &worktree,
                 rev,
                 &parsed_diff,
+                &self.references,
                 collection,
             );
         }
@@ -493,6 +494,7 @@ impl LinuxPatchReviewState {
                         &worktree,
                         rev,
                         &parsed_diff,
+                        &self.references,
                         items,
                     );
                 }
@@ -9206,5 +9208,59 @@ mod tests {
             .validate(&post_output("kernel"), &state)
             .unwrap_err();
         assert!(err.contains("has repo \"kernel\""), "{err}");
+    }
+
+    /// A location in a reference repository is code of that reference, so
+    /// grounding it against the module's worktree would rewrite its line,
+    /// side and snippet from the module's copy of a shared path. It is left
+    /// as written and marked outside the diff, while the module's own
+    /// location of the same path is grounded as before.
+    #[test]
+    fn resolve_locations_leaves_a_reference_location_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = "include/linux/pds/pds_adminq.h";
+        let path = dir.path().join(header);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "struct a;\nstruct pds_core_reset_event {\n\tu8 ecode;\n};\n",
+        )
+        .unwrap();
+        let location = |repo: &str| {
+            json!({
+                "repo": repo,
+                "file": header,
+                "function_or_symbol": "pds_core_reset_event",
+                "line": 400,
+                "code_snippet": "struct pds_core_reset_event {",
+                "side": "REVISION"
+            })
+        };
+        let mut state = LinuxPatchReviewState {
+            worktree_path: Some(dir.path().to_path_buf()),
+            target_commit_diff: format!(
+                "diff --git a/{header} b/{header}\n--- a/{header}\n+++ b/{header}\n@@ -1,4 +1,4 @@\n struct a;\n-struct pds_core_reset_event {{\n+struct pds_core_reset_event {{\n \tu8 ecode;\n }};\n"
+            ),
+            references: module_references(),
+            findings: vec![json!({"locations": [location("review"), location("linux")]})],
+            ..Default::default()
+        };
+        state.resolve_locations();
+        let stored = &state.findings[0]["locations"];
+        assert_eq!(
+            stored[0]["line"], 2,
+            "the module's copy is grounded: {stored}"
+        );
+        assert_eq!(stored[0]["in_diff"], true, "{stored}");
+        let mut expected = location("linux");
+        expected["in_diff"] = json!(false);
+        assert_eq!(stored[1], expected, "the kernel's copy is left as written");
+
+        // Without references the same location is the module's own, and is
+        // grounded as it always was.
+        state.references.clear();
+        state.findings = vec![json!({"locations": [location("linux")]})];
+        state.resolve_locations();
+        assert_eq!(state.findings[0]["locations"][0]["line"], 2);
     }
 }
