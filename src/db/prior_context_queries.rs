@@ -1560,6 +1560,8 @@ fn extract_first_finding_file(locations: &Option<serde_json::Value>) -> Option<S
         .as_ref()?
         .as_array()?
         .iter()
+        // A reference's path is not a file of the code under review.
+        .filter(|loc| crate::finding_view::reference_repo_of(loc).is_none())
         .find_map(|loc| loc.get("file")?.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -4263,5 +4265,21 @@ mod tests {
             "Missing usb_put_dev() matching usb_get_dev()"
         );
         assert_eq!(r_row.get::<String>(2).unwrap(), "confirmed_finding");
+    }
+
+    /// The first file of a finding is a file of the code under review; a
+    /// kernel reference's path is skipped.
+    #[test]
+    fn the_first_finding_file_is_one_under_review() {
+        let locations = Some(serde_json::json!([
+            {"repo": "kernel", "file": "include/linux/kref.h"},
+            {"repo": "review", "file": " core/core.c "}
+        ]));
+        assert_eq!(
+            extract_first_finding_file(&locations).as_deref(),
+            Some("core/core.c")
+        );
+        let only_kernel = Some(serde_json::json!([{"repo": "kernel", "file": "a.h"}]));
+        assert_eq!(extract_first_finding_file(&only_kernel), None);
     }
 }

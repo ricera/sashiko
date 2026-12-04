@@ -22,6 +22,8 @@
 //! shows, so a summary of an earlier finding can say what it leads to.
 
 use crate::db::Severity;
+use crate::location_repo::LOCATION_REPO_KEY;
+use crate::toolbox::REPO_ARG_REVIEW;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -216,16 +218,19 @@ fn clip_title(problem: &str) -> String {
     }
 }
 
-/// Formats one location as `file:line (function)`, dropping absent parts.
-/// Returns `None` for an entry that is not an object or names neither a file
-/// nor a function, so the caller moves on to the next location. Only a
+/// Formats one location as `file:line (function)`, dropping absent parts,
+/// with `repo:` in front for a location in a reference repository, the form
+/// the report cites such a location in ([`reference_repo_of`]). Returns
+/// `None` for an entry that is not an object or names neither a file nor a
+/// function, so the caller moves on to the next location. Only a
 /// non-negative integer up to 2^53 - 1 is a line number, and an integral
 /// float such as 12.0 counts as 12; a string such as "45", a negative number,
 /// a fraction and a larger number are dropped, because the verification
 /// schema asks for an integer and a guessed conversion could print a line the
 /// model never named. The web page applies the same rule when it lists a
-/// finding's locations. The file and function are sanitised like a title.
-fn format_location(location: &Value) -> Option<String> {
+/// finding's locations. The repository, file and function are sanitised like
+/// a title, since all three come from the model.
+pub fn format_location(location: &Value) -> Option<String> {
     let text_of = |key: &str| {
         location
             .get(key)
@@ -236,7 +241,8 @@ fn format_location(location: &Value) -> Option<String> {
     let file = text_of("file");
     let function = text_of("function_or_symbol");
     let line = line_number(location.get("line"));
-    match (file, function) {
+    let repo = reference_repo_of(location).map_or_else(String::new, |repo| format!("{repo}:"));
+    let text = match (file, function) {
         (Some(mut text), function) => {
             if let Some(line) = line {
                 text.push_str(&format!(":{line}"));
@@ -248,7 +254,23 @@ fn format_location(location: &Value) -> Option<String> {
         }
         (None, Some(function)) => Some(function),
         (None, None) => None,
-    }
+    };
+    text.map(|text| format!("{repo}{text}"))
+}
+
+/// The reference repository a stored location names in its `repo` key,
+/// sanitised like the other parts of a location. `None` when the location
+/// is in the code under review: its `repo` is "review", or absent, as in
+/// every review without references attached and every review stored before
+/// locations named their repository, or not a non-empty string. Readers that
+/// take a location's file as a path of the patch's tree read only locations
+/// for which this is `None`.
+pub fn reference_repo_of(location: &Value) -> Option<String> {
+    location
+        .get(LOCATION_REPO_KEY)
+        .and_then(Value::as_str)
+        .map(sanitize_text)
+        .filter(|repo| !repo.is_empty() && repo != REPO_ARG_REVIEW)
 }
 
 /// A step of a severity rubric that a severity explanation may label: the
@@ -1211,5 +1233,47 @@ mod tests {
         );
         assert_eq!(note(&[json!({}), json!({"speculative": false})]), "");
         assert_eq!(note(&[]), "");
+    }
+
+    /// A location in a reference repository shows its repository in front;
+    /// one in the code under review, labelled or not, reads as it did before
+    /// locations named their repository.
+    #[test]
+    fn a_reference_location_is_shown_with_its_repository() {
+        let kernel = json!({
+            "repo": " kernel\u{202E}", "file": "include/linux/kref.h", "line": 64,
+            "function_or_symbol": "kref_put"
+        });
+        assert_eq!(reference_repo_of(&kernel).as_deref(), Some("kernel"));
+        assert_eq!(
+            format_location(&kernel).as_deref(),
+            Some("kernel:include/linux/kref.h:64 (kref_put)")
+        );
+        assert_eq!(
+            format_location(&json!({"repo": "kernel", "function_or_symbol": "kref_put"}))
+                .as_deref(),
+            Some("kernel:kref_put")
+        );
+        assert_eq!(format_location(&json!({"repo": "kernel", "line": 3})), None);
+
+        let plain = json!({"file": "vfio/dirty.c", "line": 681, "function_or_symbol": "reset"});
+        let mut labelled = plain.clone();
+        labelled["repo"] = json!("review");
+        for repo in [
+            json!(null),
+            json!(""),
+            json!(" \n"),
+            json!(7),
+            json!("review"),
+        ] {
+            let mut odd = plain.clone();
+            odd["repo"] = repo.clone();
+            assert_eq!(reference_repo_of(&odd), None, "{repo}");
+            assert_eq!(format_location(&odd), format_location(&plain), "{repo}");
+        }
+        assert_eq!(
+            format_location(&labelled).as_deref(),
+            Some("vfio/dirty.c:681 (reset)")
+        );
     }
 }

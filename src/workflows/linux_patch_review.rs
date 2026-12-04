@@ -2392,6 +2392,13 @@ fn lines_match(a: Option<u64>, b: Option<u64>) -> bool {
     }
 }
 
+/// Whether two locations are in the same repository, so a path they share
+/// is one file: the code under review's `pds_adminq.h` and a kernel
+/// reference's are different files of the same name.
+fn same_location_repo(a: &Value, b: &Value) -> bool {
+    crate::finding_view::reference_repo_of(a) == crate::finding_view::reference_repo_of(b)
+}
+
 fn items_share_precise_location(item: &Value, src: &Value) -> bool {
     let (Some(item_locs), Some(src_locs)) = (
         item.get("locations").and_then(Value::as_array),
@@ -2413,7 +2420,9 @@ fn items_share_precise_location(item: &Value, src: &Value) -> bool {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let sline = sloc.get("line").and_then(Value::as_u64);
-            if files_match(ifile, sfile) && (symbols_match(isym, ssym) || lines_match(iline, sline))
+            if same_location_repo(iloc, sloc)
+                && files_match(ifile, sfile)
+                && (symbols_match(isym, ssym) || lines_match(iline, sline))
             {
                 return true;
             }
@@ -2433,7 +2442,7 @@ fn items_share_file_location(item: &Value, src: &Value) -> bool {
         let ifile = iloc.get("file").and_then(Value::as_str).unwrap_or("");
         for sloc in src_locs {
             let sfile = sloc.get("file").and_then(Value::as_str).unwrap_or("");
-            if files_match(ifile, sfile) {
+            if same_location_repo(iloc, sloc) && files_match(ifile, sfile) {
                 return true;
             }
         }
@@ -3945,7 +3954,12 @@ fn first_cluster_file(cluster: &Value) -> String {
         if let Some(items) = cluster.get(array_key).and_then(Value::as_array) {
             for item in items {
                 if let Some(locs) = item.get("locations").and_then(Value::as_array) {
-                    for loc in locs {
+                    // The code under review's files order the clusters; a
+                    // reference's path says nothing about where the patch is.
+                    for loc in locs
+                        .iter()
+                        .filter(|loc| crate::finding_view::reference_repo_of(loc).is_none())
+                    {
                         if let Some(f) = loc
                             .get("file")
                             .and_then(Value::as_str)
@@ -9262,5 +9276,52 @@ mod tests {
         state.findings = vec![json!({"locations": [location("linux")]})];
         state.resolve_locations();
         assert_eq!(state.findings[0]["locations"][0]["line"], 2);
+    }
+
+    /// Two locations of one path are one file only in one repository, so
+    /// deduplication never merges a module concern with a kernel concern
+    /// over a shared header, and the clusters are ordered by the code under
+    /// review's files.
+    #[test]
+    fn locations_in_different_repositories_are_different_files() {
+        let item = |repo: Option<&str>| {
+            let mut location = json!({
+                "file": "include/linux/pds/pds_adminq.h",
+                "function_or_symbol": "pds_core_reset_event",
+                "line": 40
+            });
+            if let Some(repo) = repo {
+                location["repo"] = json!(repo);
+            }
+            json!({"locations": [location]})
+        };
+        assert!(items_share_file_location(
+            &item(None),
+            &item(Some("review"))
+        ));
+        assert!(items_share_precise_location(
+            &item(None),
+            &item(Some("review"))
+        ));
+        assert!(items_share_file_location(
+            &item(Some("kernel")),
+            &item(Some("kernel"))
+        ));
+        assert!(!items_share_file_location(
+            &item(None),
+            &item(Some("kernel"))
+        ));
+        assert!(!items_share_precise_location(
+            &item(None),
+            &item(Some("kernel"))
+        ));
+
+        let cluster = json!({
+            "concerns": [{"locations": [
+                {"repo": "kernel", "file": "include/linux/kref.h"},
+                {"repo": "review", "file": "core/core.c"}
+            ]}]
+        });
+        assert_eq!(first_cluster_file(&cluster), "core/core.c");
     }
 }
