@@ -2308,8 +2308,13 @@ impl Database {
                 "{}",
                 1.0,
             );
+            // A Partial series is finished but not fully reviewed, so it
+            // counts as done and never as clean, as a Failed one does.
             if embargo.is_none_or(|u| u <= now_ts)
-                && matches!(status.as_str(), "Reviewed" | "Failed" | "Failed To Apply")
+                && matches!(
+                    status.as_str(),
+                    "Reviewed" | "Partial" | "Failed" | "Failed To Apply"
+                )
             {
                 terminal_candidates.push((pid, ts));
             }
@@ -2841,7 +2846,10 @@ async fn record_single_patchset_release_in_tx(
     drop(ps_rows);
 
     if embargo_until.is_some_and(|u| u > now_ts)
-        || !matches!(status.as_str(), "Reviewed" | "Failed" | "Failed To Apply")
+        || !matches!(
+            status.as_str(),
+            "Reviewed" | "Partial" | "Failed" | "Failed To Apply"
+        )
     {
         return Ok(());
     }
