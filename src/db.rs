@@ -109,11 +109,22 @@ const RESUBMITTABLE_STATUSES_SQL: &str =
 #[cfg(feature = "server")]
 const EMBARGO_RELEASED_STATUSES_SQL: &str = "('Reviewed', 'Partial')";
 
-/// The patch verdicts of a review that ran out of time. Each is final when
-/// a patchset is processed again, and each is cleared by a rerun or a
-/// resubmission, which ask for the patch to be reviewed again.
+/// The patch verdicts that are final when a patchset is processed again, as
+/// after a restart: a review that ran out of time (`Partial`, `TimedOut`)
+/// and a review that failed for good (`Failed`). Each is cleared by a rerun
+/// or a resubmission, which ask for the patch to be reviewed again.
+///
+/// `Failed` is held by the patch status, not by the review row, because the
+/// row of an attempt that reached the model keeps an interaction with what
+/// it was billed, so the row cannot tell a final failure from a passing one.
+/// Reviewing such a patch again after a restart would spend another token
+/// budget, or another deadline, on a review that already used one up.
 #[cfg(feature = "server")]
-const DEADLINE_OUTCOMES: [PatchOutcome; 2] = [PatchOutcome::Partial, PatchOutcome::TimedOut];
+const HELD_OUTCOMES: [PatchOutcome; 3] = [
+    PatchOutcome::Partial,
+    PatchOutcome::TimedOut,
+    PatchOutcome::Failed,
+];
 
 /// The unspaced spelling of Failed To Apply. No writer uses it today, but the
 /// resubmittable statuses have always accepted it, so a row that carries it
@@ -4208,15 +4219,16 @@ impl Database {
     /// not be reviewed again when its patchset is processed again, as
     /// after a daemon restart.
     ///
-    /// A patch whose review ran out of time is final as the `Partial` or
-    /// `TimedOut` its status holds: reviewing it again from scratch would
-    /// spend another whole deadline on a review that has shown it does not
-    /// fit in one. The patch status is read, not the review row, because the
-    /// row is history that outlives a rerun, while a rerun or a resubmission
-    /// clears the patch status (see `reset_patchset_review_state`).
+    /// A patch is final as the `Partial`, `TimedOut` or `Failed` its status
+    /// holds (see [`HELD_OUTCOMES`]): reviewing it again from scratch would
+    /// spend another whole deadline or token budget on a review that has
+    /// shown it does not fit in one. The patch status is read, not the
+    /// review row, because the row is history that outlives a rerun, while a
+    /// rerun or a resubmission clears the patch status (see
+    /// `reset_patchset_review_state`).
     ///
-    /// A patch is final as `Failed` when it has a failed review row that
-    /// never reached the model (no interaction), so the failure stays
+    /// A patch is also final as `Failed` when it has a failed review row
+    /// that never reached the model (no interaction), so the failure stays
     /// visible instead of being retried on every restart.
     pub async fn prior_final_outcome(
         &self,
@@ -4235,7 +4247,7 @@ impl Database {
             None => None,
         };
         drop(rows);
-        if let Some(held) = DEADLINE_OUTCOMES
+        if let Some(held) = HELD_OUTCOMES
             .into_iter()
             .find(|outcome| status.as_deref() == Some(outcome.as_str()))
         {
@@ -16087,9 +16099,10 @@ impl Database {
 
         // 4. Reset active claim generation, non-terminal/failed patch statuses,
         // and associated failed/cancelled/interrupted review and outbox rows.
-        // Patches whose review ran out of time are reviewed again. The count
-        // is not raised for a Partial patchset, so the patches that already
-        // have a full review are not reviewed again with them.
+        // Patches whose review ran out of time or failed for good are
+        // reviewed again. The count is not raised for a Partial patchset, so
+        // the patches that already have a full review are not reviewed again
+        // with them.
         tx_db.reset_patchset_review_state(id).await?;
 
         tx.commit().await?;
@@ -22756,7 +22769,10 @@ mod tests {
         // Upstream releases Failed patchsets too (3f36cda11154); a status
         // that is not a finished review is still held.
         db.update_patchset_status(ps_id, "Cancelled").await.unwrap();
-        assert!(!due_at(until + 1).await, "a Cancelled patchset was released");
+        assert!(
+            !due_at(until + 1).await,
+            "a Cancelled patchset was released"
+        );
         assert!(
             !db.claim_patchset_embargo_release(ps_id, until + 1)
                 .await
@@ -23785,10 +23801,13 @@ mod tests {
             let stored: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
             assert_eq!(stored, outcome.as_str());
 
-            // A patch that ran out of time keeps its verdict on the patch
-            // itself. Any other patch status with no failed review behind it
-            // is not a prior final outcome: that rule reads review rows.
-            let held = matches!(outcome, PatchOutcome::Partial | PatchOutcome::TimedOut);
+            // A patch that ran out of time or failed keeps its verdict on
+            // the patch itself. Any other patch status with no failed review
+            // behind it is not a prior final outcome.
+            let held = matches!(
+                outcome,
+                PatchOutcome::Partial | PatchOutcome::TimedOut | PatchOutcome::Failed
+            );
             assert_eq!(
                 db.prior_final_outcome(ps_id, patch_id).await.unwrap(),
                 held.then_some(outcome),
