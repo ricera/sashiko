@@ -950,6 +950,7 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                     thinking,
                     effort,
                     client_cert,
+                    ai.api_timeout_secs,
                 )?
                 .with_stream(claude.is_some_and(|c| c.stream)),
             ))
