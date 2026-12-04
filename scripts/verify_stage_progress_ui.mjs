@@ -50,6 +50,9 @@ const NAMES = [
     // A stored log, which marks the stage of each entry that names one.
     'renderInteractionLogEntries', 'formatJsonExpandable', 'formatFuncCallExpandable',
     'formatSize', 'getToolPreview', 'sortToolArgs',
+    // Partial and timed-out reviews: the per-patch summary, the card's run
+    // notes and its list of the stages that did not complete.
+    'renderFindingsBadges', 'patchSummaryStatus', 'reviewRunNotes', 'renderStoppedStages',
 ];
 
 // Defines the named functions in a scope of their own and returns them, so a
@@ -418,6 +421,79 @@ check('every stored log check passes', storedFailures.length === 0, storedFailur
 const noStageMark = load({ ...sources, renderInteractionLogEntries:
     sources.renderInteractionLogEntries.replace("if (markStages && entry.stage != null && entry.stage !== '')", 'if (false)') });
 check('a log that drops its stage marks is caught', storedLogChecks(noStageMark).length > 0);
+
+// ---- partial and timed-out reviews -------------------------------------------
+// A Partial review shows the findings of the stages that finished, says so,
+// and never claims a clean review; a patch whose review timed out says so
+// instead of Failed; the stages that did not complete are listed with what
+// stopped them and how far they got.
+function partialChecks(fns) {
+    const failed = [];
+    const expect = (name, cond) => { if (!cond) failed.push(name); };
+    const guard = f => { try { return String(f()); } catch (e) { return `THREW ${e}`; } };
+    const text = html => html.replace(/<[^>]*>/g, '').replaceAll('&amp;', '&');
+    const withFindings = (status, n) => ({ status, output: JSON.stringify({
+        findings: Array.from({ length: n }, () => ({ severity: 'High' })) }) });
+
+    const partial = guard(() => fns.patchSummaryStatus([withFindings('Partial', 2)], { id: 1, status: 'Partial' }));
+    expect('summary: a Partial review shows its findings', text(partial).includes('2'));
+    expect('summary: tagged partial', text(partial).includes('partial'));
+    const over = guard(() => fns.patchSummaryStatus(
+        [withFindings('Partial', 2), withFindings('Reviewed', 1)], { id: 1, status: 'Reviewed' }));
+    expect('summary: a Reviewed review takes over', !text(over).includes('partial'));
+    const clean = guard(() => fns.patchSummaryStatus([withFindings('Partial', 0)], { id: 1, status: 'Partial' }));
+    expect('summary: a Partial review without findings is not a check mark', !clean.includes('✓'));
+    const timedOut = guard(() => fns.patchSummaryStatus(
+        [{ status: 'Failed', result: 'Tool error: Review tool timed out (active time exceeded)' }],
+        { id: 1, status: 'TimedOut' }));
+    expect('summary: a timed-out patch reads Timed out', text(timedOut).includes('Timed out')
+        && !text(timedOut).includes('Failed'));
+    const failedRun = guard(() => fns.patchSummaryStatus([{ status: 'Failed' }], { id: 1, status: 'Failed' }));
+    expect('summary: a failed patch still reads Failed', text(failedRun).includes('Failed'));
+    const runs = guard(() => fns.patchSummaryStatus(
+        [withFindings('Reviewed', 1), withFindings('Partial', 3), { status: 'Failed' }], { id: 1 }));
+    expect('summary: the runs note leaves out the Partial run', text(runs).includes('max of 2 runs'));
+
+    const card = guard(() => fns.renderReviewCard({ id: 9, patch_id: 1, ...withFindings('Partial', 1),
+        duration_seconds: 3700, attempt: 2,
+        stage_failures: [{ stage: 'security', reason: 'cut short', cause: 'cut_short' }],
+        stage_durations: [{ stage: 'security', seconds: 252, turns: 7, stopped_by: 'cut_short' }] }));
+    expect('card: a Partial card shows its findings', text(card).includes('High: 1'));
+    expect('card: says its findings come from the stages that finished',
+        text(card).includes('come only from the stages that finished'));
+    expect('card: lists the stopped stage once, with how far it got',
+        text(card).includes('security: cut short after 4m 12s and 7 turns')
+        && text(card).split('cut short').length - 1 === 1);
+    expect('card: the run notes say it stopped out of time, on its second attempt',
+        /Stopped \(out of time\) after \S.* total, on attempt 2/.test(text(card)), text(card).slice(0, 300));
+    const empty = guard(() => fns.renderReviewCard({ id: 9, patch_id: 1, ...withFindings('Partial', 0) }));
+    expect('card: no findings is not "No regressions" for a Partial review',
+        !text(empty).includes('No regressions') && text(empty).includes('No findings from the stages that finished'));
+    const reviewed = guard(() => fns.renderReviewCard({ id: 9, patch_id: 1, ...withFindings('Reviewed', 0),
+        duration_seconds: 60 }));
+    expect('card: a Reviewed review with no findings still reads No regressions',
+        text(reviewed).includes('No regressions') && !text(reviewed).includes('stages that finished'));
+    expect('card: a Reviewed review reads Reviewed in', text(reviewed).includes('Reviewed in 60s'));
+
+    const evil = '<img src=x onerror=alert(1)>';
+    const stopped = guard(() => fns.renderStoppedStages({ stage_failures: [
+        { stage: evil, reason: evil, cause: 'error' },
+        { stage: 'goal', stage_label: 'Goal', reason: 'boom', cause: 'out_of_time' }] }));
+    expect('stopped: escaped', !stopped.includes('<img') && stopped.includes('&lt;img'));
+    expect('stopped: counts the stages', text(stopped).includes('2 stage(s) did not complete'));
+    expect('stopped: names each cause', text(stopped).includes('Goal: stopped: out of time'));
+    expect('stopped: nothing for a complete review', guard(() => fns.renderStoppedStages({})) === '');
+    return failed;
+}
+console.log('partial and timed-out reviews');
+const partialFailures = partialChecks(ctx);
+check('every partial check passes', partialFailures.length === 0, partialFailures.join(', '));
+const ignoresPartial = load({ ...sources, patchSummaryStatus:
+    sources.patchSummaryStatus.replace("r.status === 'Partial'", "r.status === 'Partial-not'") });
+check('a summary that ignores Partial reviews is caught', partialChecks(ignoresPartial).length > 0);
+const cleanPartial = load({ ...sources, renderReviewCard:
+    sources.renderReviewCard.replace("const partial = String(r.status || '').toLowerCase() === 'partial';", 'const partial = false;') });
+check('a card that calls a Partial review clean is caught', partialChecks(cleanPartial).length > 0);
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL CHECKS PASSED');
 process.exit(failures ? 1 : 0);

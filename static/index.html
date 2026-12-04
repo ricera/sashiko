@@ -18,7 +18,7 @@
             --warn-bg: #fff3cd; --warn-border: #ffeeba; --warn-text: #856404;
             --error-bg: #fff0f0; --error-border: #ffcdd2; --error-text: #d73a49; --error-title: #b71c1c;
             --thought-color: #6a737d; --thought-border: #d0d7de; --log-color: #000; --th-bg: #fafafa;
-            --status-pending: #0366d6; --status-inreview: #d67f05; --status-reviewed: #22863a; --status-failed: #d73a49; --status-embargoed: #6f42c1;
+            --status-pending: #0366d6; --status-inreview: #d67f05; --status-reviewed: #22863a; --status-failed: #d73a49; --status-embargoed: #6f42c1; --status-partial: #9a6700; --status-timedout: #bf3989;
             --tag-bg: #e0f7fa; --tag-text: #006064;
             --lineage-bg: #f1f5f9; --lineage-text: #334155; --lineage-border: #cbd5e1;
             --diff-add-bg: #e6ffec; --diff-rm-bg: #ffebe9; --diff-header: #005cc5;
@@ -43,7 +43,7 @@
                 --warn-bg: #3a2a00; --warn-border: #755200; --warn-text: #e5b300;
                 --error-bg: #3a0000; --error-border: #750000; --error-text: #ff6b6b; --error-title: #ff8b8b;
                 --thought-color: #8b949e; --thought-border: #30363d; --log-color: #c9d1d9; --th-bg: #161b22;
-                --status-pending: #58a6ff; --status-inreview: #d29922; --status-reviewed: #3fb950; --status-failed: #f85149; --status-embargoed: #d2a8ff;
+                --status-pending: #58a6ff; --status-inreview: #d29922; --status-reviewed: #3fb950; --status-failed: #f85149; --status-embargoed: #d2a8ff; --status-partial: #f2cc60; --status-timedout: #db61a2;
                 --tag-bg: #032f62; --tag-text: #79c0ff;
                 --lineage-bg: rgba(148, 163, 184, 0.12); --lineage-text: #cbd5e1; --lineage-border: #475569;
                 --diff-add-bg: rgba(46, 160, 67, 0.15); --diff-rm-bg: rgba(248, 81, 73, 0.15); --diff-header: #79c0ff;
@@ -68,7 +68,7 @@
             --warn-bg: #3a2a00; --warn-border: #755200; --warn-text: #e5b300;
             --error-bg: #3a0000; --error-border: #750000; --error-text: #ff6b6b; --error-title: #ff8b8b;
             --thought-color: #8b949e; --thought-border: #30363d; --log-color: #c9d1d9; --th-bg: #161b22;
-            --status-pending: #58a6ff; --status-inreview: #d29922; --status-reviewed: #3fb950; --status-failed: #f85149; --status-embargoed: #d2a8ff;
+            --status-pending: #58a6ff; --status-inreview: #d29922; --status-reviewed: #3fb950; --status-failed: #f85149; --status-embargoed: #d2a8ff; --status-partial: #f2cc60; --status-timedout: #db61a2;
             --tag-bg: #032f62; --tag-text: #79c0ff;
             --lineage-bg: rgba(148, 163, 184, 0.12); --lineage-text: #cbd5e1; --lineage-border: #475569;
             --diff-add-bg: rgba(46, 160, 67, 0.15); --diff-rm-bg: rgba(248, 81, 73, 0.15); --diff-header: #79c0ff;
@@ -83,7 +83,7 @@
         }
         /* Colorblind Mode Overrides (Okabe-Ito inspired palette) */
         body.colorblind-mode, body.colorblind-mode.theme-light {
-            --status-pending: #336C8B; --status-inreview: #8A5F00; --status-reviewed: #004D73; --status-failed: #803800; --status-embargoed: #7A4864;
+            --status-pending: #336C8B; --status-inreview: #8A5F00; --status-reviewed: #004D73; --status-failed: #803800; --status-embargoed: #7A4864; --status-partial: #787221; --status-timedout: #00694D;
             --sev-critical: #803800; --sev-high: #8A5F00; --sev-medium: #787221; --sev-low: #336C8B; --sev-unknown: #6e7681;
             --bugs-btn-bg: rgba(51, 108, 139, 0.1); --bugs-btn-bg-hover: rgba(51, 108, 139, 0.18);
             --bugs-btn-text: #004D73; --bugs-btn-border: #336C8B; --bugs-btn-border-hover: #004D73;
@@ -93,7 +93,7 @@
         }
         @media (prefers-color-scheme: dark) {
             body.colorblind-mode:not(.theme-light) {
-                --status-pending: #56B4E9; --status-inreview: #E69F00; --status-reviewed: #0072B2; --status-failed: #D55E00; --status-embargoed: #CC79A7;
+                --status-pending: #56B4E9; --status-inreview: #E69F00; --status-reviewed: #0072B2; --status-failed: #D55E00; --status-embargoed: #CC79A7; --status-partial: #F0E442; --status-timedout: #009E73;
                 --sev-critical: #D55E00; --sev-high: #E69F00; --sev-medium: #F0E442; --sev-low: #56B4E9; --sev-unknown: #8b949e;
                 --bugs-btn-bg: rgba(86, 180, 233, 0.14); --bugs-btn-bg-hover: rgba(86, 180, 233, 0.24);
                 --bugs-btn-text: #79c0ff; --bugs-btn-border: #56B4E9; --bugs-btn-border-hover: #79c0ff;
@@ -103,7 +103,7 @@
             }
         }
         body.colorblind-mode.theme-dark {
-            --status-pending: #56B4E9; --status-inreview: #E69F00; --status-reviewed: #0072B2; --status-failed: #D55E00; --status-embargoed: #CC79A7;
+            --status-pending: #56B4E9; --status-inreview: #E69F00; --status-reviewed: #0072B2; --status-failed: #D55E00; --status-embargoed: #CC79A7; --status-partial: #F0E442; --status-timedout: #009E73;
             --sev-critical: #D55E00; --sev-high: #E69F00; --sev-medium: #F0E442; --sev-low: #56B4E9; --sev-unknown: #8b949e;
             --bugs-btn-bg: rgba(86, 180, 233, 0.14); --bugs-btn-bg-hover: rgba(86, 180, 233, 0.24);
             --bugs-btn-text: #79c0ff; --bugs-btn-border: #56B4E9; --bugs-btn-border-hover: #79c0ff;
@@ -289,6 +289,11 @@
         .status-Failed, .status-FailedToApply, .status-Abandoned { color: var(--status-failed); }
         .status-Cancelled, .status-Skipped, .status-Incomplete, .status-AwaitingReview { color: var(--thought-color); }
         .status-Embargoed { color: var(--status-embargoed); }
+        /* A review that ran out of time: its findings come from the stages
+           that finished. */
+        .status-Partial { color: var(--status-partial); }
+        /* A patch whose review ran out of time with nothing salvaged. */
+        .status-TimedOut { color: var(--status-timedout); }
         .status-Dismissed, .status-Duplicate, .status-Closed { color: var(--text-dim); border-color: var(--border); }
 
         .embargo-release-btn {
@@ -2497,52 +2502,6 @@
                 return reviews.map((r, i) => renderReviewCard(r, i === reviews.length - 1 ? emailHtml : '')).join('');
             };
 
-            const computeReviewSummaryStatus = (reviews, patch) => {
-                if (patch && (patch.status === 'error' || patch.status === 'failed')) return `<span class="text-error-bold">Apply Failed</span>`;
-                if (patch && patch.status === 'Skipped') {
-                    // A skipped patch may carry a review row saying why: the
-                    // ignored-files rule, or a clean review it inherits from.
-                    const skipped = (reviews || []).find(r => r.status === 'Skipped' && r.result);
-                    const title = skipped ? ` title="${escapeHtml(skipped.result)}"` : '';
-                    return `<span style="color:var(--text-dim)"${title}>Skipped</span>`;
-                }
-                if (!reviews || reviews.length === 0) return '<span style="color:var(--text-dim)">No reviews</span>';
-
-                const maxCounts = { low: 0, medium: 0, high: 0, critical: 0 };
-                let hasSuccessful = false, hasSkipped = false, hasInProgress = false, skippedReason = '', validRunCount = 0;
-                const errors = [];
-
-                reviews.forEach(r => {
-                    if (r.status !== 'Failed To Apply') validRunCount++;
-                    if (r.status === 'Reviewed') {
-                        hasSuccessful = true;
-                        try {
-                            const out = typeof r.output === 'string' ? JSON.parse(r.output) : r.output;
-                            if (out && Array.isArray(out.findings)) {
-                                const current = countFindingsBySeverity(out.findings, false);
-                                for (const k of ['critical', 'high', 'medium', 'low']) maxCounts[k] = Math.max(maxCounts[k], current[k]);
-                            }
-                        } catch (e) {}
-                    } else if (r.status === 'Skipped') {
-                        hasSkipped = true;
-                        skippedReason = r.result || 'Skipped';
-                    } else if (r.status && (r.status.toLowerCase().includes('failed') || r.status.toLowerCase().includes('error'))) {
-                        errors.push(r.status);
-                    } else if (r.status === 'Pending' || r.status === 'In Review') {
-                        hasInProgress = true;
-                    }
-                });
-
-                if (hasSuccessful) {
-                    let s = renderFindingsBadges(maxCounts, 'Reviewed');
-                    if (validRunCount > 1) s += ` <span style="color:var(--text-dim); font-size:0.85em; font-style:italic;">(max of ${validRunCount} runs)</span>`;
-                    return s;
-                }
-                if (errors.length > 0) return `<span class="text-error-bold">${escapeHtml(errors[0])}</span>`;
-                if (hasSkipped && !hasInProgress) return `<span style="color:var(--text-dim)" title="${escapeHtml(skippedReason)}">Skipped</span>`;
-                return liveStatusPlaceholder(patch);
-            };
-
             const generalReviews = reviewsByPatch.get(null) || [];
             if (generalReviews.length > 0) reviewsHtml += `<h3>General Reviews</h3>${renderReviewList(generalReviews)}`;
 
@@ -2607,7 +2566,7 @@
                 reviewsHtml += `<div id="patch-${pid}" ${patch ? `data-part="${patch.part_index}"` : ''} style="margin-top:12px;"><h3 style="display:flex; justify-content:space-between;"><span>${header}</span></h3>${statusHtml}${listHtml}</div>`;
 
                 if (showSummaryTable) {
-                    const summaryStatus = computeReviewSummaryStatus(reviews, patch);
+                    const summaryStatus = patchSummaryStatus(reviews, patch);
                     const patchLabel = patch ? `Patch ${patch.part_index}` : `Patch ${pid}`;
                     const patchSubject = patch ? escapeHtml(patch.subject || '(no subject)') : '';
                     const numericPid = Number(pid);
@@ -2878,11 +2837,142 @@
             }
         }
 
+        // One patch's cell in a patchset's per-patch summary table.
+        //
+        // A Reviewed run takes precedence, then a Partial one, then an error.
+        // A Partial review's findings are shown as a Reviewed review's are,
+        // tagged "partial": they were verified like any others, but come only
+        // from the stages that finished before the deadline. A patch whose
+        // review ran out of time with nothing salvaged says so, instead of
+        // showing its review row's Failed. "max of N runs" counts the runs
+        // whose findings are in the badges, and the failed runs, which found
+        // nothing.
+        function patchSummaryStatus(reviews, patch) {
+            if (patch && (patch.status === 'error' || patch.status === 'failed')) return `<span class="text-error-bold">Apply Failed</span>`;
+            if (patch && patch.status === 'Skipped') {
+                // A skipped patch may carry a review row saying why: the
+                // ignored-files rule, or a clean review it inherits from.
+                const skipped = (reviews || []).find(r => r.status === 'Skipped' && r.result);
+                const title = skipped ? ` title="${escapeHtml(skipped.result)}"` : '';
+                return `<span style="color:var(--text-dim)"${title}>Skipped</span>`;
+            }
+            if (!reviews || reviews.length === 0) return '<span style="color:var(--text-dim)">No reviews</span>';
+
+            const isError = r => /failed|error/i.test(String(r.status || ''));
+            const maxCountsOf = runs => {
+                const maxCounts = { low: 0, medium: 0, high: 0, critical: 0 };
+                runs.forEach(r => {
+                    try {
+                        const out = typeof r.output === 'string' ? JSON.parse(r.output) : r.output;
+                        if (out && Array.isArray(out.findings)) {
+                            const current = countFindingsBySeverity(out.findings, false);
+                            for (const k of ['critical', 'high', 'medium', 'low']) maxCounts[k] = Math.max(maxCounts[k], current[k]);
+                        }
+                    } catch (e) {}
+                });
+                return maxCounts;
+            };
+            const runsNote = runs => runs > 1
+                ? ` <span style="color:var(--text-dim); font-size:0.85em; font-style:italic;">(max of ${runs} runs)</span>` : '';
+            const errors = reviews.filter(isError);
+            // A run that did not apply did not review anything.
+            const failedRuns = errors.filter(r => r.status !== 'Failed To Apply').length;
+
+            const reviewed = reviews.filter(r => r.status === 'Reviewed');
+            if (reviewed.length > 0) {
+                return renderFindingsBadges(maxCountsOf(reviewed), 'Reviewed') + runsNote(reviewed.length + failedRuns);
+            }
+            const partial = reviews.filter(r => r.status === 'Partial');
+            if (partial.length > 0) {
+                return renderFindingsBadges(maxCountsOf(partial), 'Partial') + runsNote(partial.length + failedRuns)
+                    + ' <span class="status-Partial" style="font-size:0.85em; font-style:italic;"'
+                    + ' title="The review ran out of time; these findings come only from the stages that finished.">'
+                    + 'partial</span>';
+            }
+            if (errors.length > 0) {
+                if (patch && patch.status === 'TimedOut') {
+                    return '<span class="status-TimedOut" style="font-weight:bold;"'
+                        + ' title="The review ran out of time before anything could be salvaged.">Timed out</span>';
+                }
+                return `<span class="text-error-bold">${escapeHtml(String(errors[0].status))}</span>`;
+            }
+            const inProgress = reviews.some(r => r.status === 'Pending' || r.status === 'In Review');
+            const skipped = reviews.filter(r => r.status === 'Skipped').pop();
+            if (skipped && !inProgress) {
+                return `<span style="color:var(--text-dim)" title="${escapeHtml(skipped.result || 'Skipped')}">Skipped</span>`;
+            }
+            return liveStatusPlaceholder(patch);
+        }
+
+        // How long a finished review ran and on which attempt. A retry reuses
+        // the review row, so the duration covers every attempt, and a review
+        // that took more than one says so. The verb follows the status: a
+        // failed or partial review did not "succeed".
+        function reviewRunNotes(r) {
+            const s = String(r.status || '').toLowerCase();
+            const failed = s === 'failed';
+            const partial = s === 'partial';
+            const notes = [];
+            if (typeof r.duration_seconds === 'number') {
+                const total = typeof r.attempt === 'number' && r.attempt > 1 ? ' total' : '';
+                const verb = failed ? 'Failed after' : partial ? 'Stopped (out of time) after' : 'Reviewed in';
+                notes.push(`${verb} ${formatDuration(r.duration_seconds)}${total}`);
+            }
+            if (typeof r.attempt === 'number' && r.attempt > 1) {
+                notes.push(failed || partial ? `on attempt ${r.attempt}` : `succeeded on attempt ${r.attempt}`);
+            }
+            return notes.join(', ');
+        }
+
+        // The stages of a finished review that did not run to completion, and
+        // what stopped each, from the review's stored stage failures. A
+        // stage's stored timing, when it has one with what stopped it, gives
+        // how far it got. Incomplete coverage must be stated, not inferred: a
+        // review missing a stage but presenting as clean is worse than one
+        // that failed outright. "did not complete" rather than "did not run":
+        // a stage killed by the deadline did run.
+        function renderStoppedStages(r) {
+            const failures = Array.isArray(r.stage_failures) ? r.stage_failures : [];
+            if (failures.length === 0) return '';
+            const timings = new Map((Array.isArray(r.stage_durations) ? r.stage_durations : [])
+                .filter(t => t && t.stage != null && t.stopped_by != null)
+                .map(t => [String(t.stage), t]));
+            const items = failures.map(f => {
+                const stage = String(f && f.stage != null ? f.stage : '?');
+                const label = f && f.stage_label ? String(f.stage_label) : stage;
+                const cause = stageStopCause(f || {});
+                const timing = timings.get(stage);
+                const ran = timing ? ` after ${formatDuration(timing.seconds)}`
+                    + (timing.turns ? ` and ${Number(timing.turns) || 0} turns` : '') : '';
+                const colour = cause === 'error' ? 'var(--status-failed)' : 'var(--text-muted)';
+                return `<li title="${escapeHtml(String((f && f.reason) || ''))}">`
+                    + `<span title="${escapeHtml(stage)}">${escapeHtml(label)}</span>: `
+                    + `<span style="color:${colour}">${escapeHtml(stageStopLabel(cause) + ran)}</span>`
+                    + (cause === 'cut_short' || !f || !f.reason ? '' : ` — ${escapeHtml(summarizeReason(f.reason))}`)
+                    + `</li>`;
+            }).join('');
+            return `<details class="stopped-stages" style="margin:8px 0; padding:8px; border-radius:6px;`
+                + ` border:1px solid var(--status-failed);">`
+                + `<summary style="cursor:pointer; color:var(--status-failed); font-weight:bold;">`
+                + `Incomplete coverage — ${failures.length} stage(s) did not complete</summary>`
+                + `<ul style="margin:6px 0 0; padding-left:20px;">${items}</ul></details>`;
+        }
+
         function renderReviewCard(r, emailHtml = '') {
             const uniqueId = Math.random().toString(36).substr(2, 9);
             let displayResult = '';
             let parsedFindings = false;
             let outputJson = null;
+            // A Partial review ran out of time and kept the findings of the
+            // stages that finished, so it shows them as a finished review
+            // does. No findings is "No regressions" only for a review that
+            // ran to the end; a Partial one has only shown that the stages
+            // that finished found nothing.
+            const partial = String(r.status || '').toLowerCase() === 'partial';
+            const noFindingsHtml = partial
+                ? '<span style="color:var(--text-muted); font-style:italic;">No findings from the stages that finished</span>'
+                : '<span class="text-success-bold">No regressions</span>';
+            let foundNothing = false;
 
             try {
                 if (r.output) {
@@ -2897,7 +2987,8 @@
                             preCounts.low + preCounts.medium + preCounts.high + preCounts.critical;
 
                         if (total === 0) {
-                            displayResult = '<span class="text-success-bold">No regressions</span>';
+                            displayResult = noFindingsHtml;
+                            foundNothing = true;
                         } else {
                             const sevs = [
                                 ['Critical', 'critical', 'var(--sev-critical)'],
@@ -2921,7 +3012,8 @@
             if (!parsedFindings) {
                 const rawResult = r.result || 'Finished';
                 if (rawResult === "Review completed successfully.") {
-                    displayResult = '<span class="text-success-bold">No regressions</span>';
+                    displayResult = noFindingsHtml;
+                    foundNothing = true;
                 } else if (rawResult.trim().startsWith('{') || rawResult.length > 60) {
                     displayResult = `<span style="color:var(--text-muted); font-style:italic;" title="${escapeHtml(rawResult)}">See log for details</span>`;
                 } else {
@@ -2937,12 +3029,22 @@
             const summaryText = (r.summary || (outputJson && outputJson.summary) || '').trim();
             const summaryHtml = renderCollapsibleBlock(`summary-${uniqueId}`, 'Summary', summaryText, true, false);
             const inlineReview = r.inline_review || r.description;
-            const hasIssues = parsedFindings && !displayResult.includes('No regressions');
+            const hasIssues = parsedFindings && !foundNothing;
             const inlineHtml = renderCollapsibleBlock(`inline-${uniqueId}`, 'Inline Review', inlineReview, hasIssues, true);
 
             const statusRaw = r.status || 'Finished';
             const s = statusRaw.toLowerCase();
-            const showDetails = s === 'reviewed' || s === 'finished' || s === 'failed' || s === 'skipped';
+            const showDetails = s === 'reviewed' || s === 'finished' || s === 'failed' || s === 'skipped'
+                || partial;
+            const runNotes = reviewRunNotes(r);
+            const runNotesHtml = runNotes
+                ? `<div style="color:var(--text-muted); font-size:0.9em;">${escapeHtml(runNotes)}</div>` : '';
+            // The list says which stages stopped; this says what that means
+            // for the findings a Partial card shows.
+            const coverageHtml = renderStoppedStages(r) + (partial
+                ? `<div style="margin:0 0 8px; color:var(--text-muted); font-size:0.9em;">`
+                    + `Any findings below come only from the stages that finished.</div>`
+                : '');
             // Outside the details block: a review still running, or one that was
             // cancelled, already has the record its worker sent early.
             // A running review says what it is doing now, filled in by
@@ -2967,6 +3069,8 @@
                         `}
                     </div>${referencesHtml}
                     ${showDetails ? `
+                    ${runNotesHtml}
+                    ${coverageHtml}
                     ${summaryHtml}
                     ${inlineHtml}
                     <div style="margin-top: 24px; margin-bottom: 0;">
