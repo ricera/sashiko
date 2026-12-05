@@ -2106,12 +2106,22 @@ async fn get_review(
     match result {
         Ok(Some(mut details)) => {
             enforce_review_embargo(&state, &headers, auth.0.as_ref(), &principal, &details).await?;
+            // Read before the redaction drops the bugs the caller may not
+            // read: embedding any is what withholds the transcripts.
+            let embeds_bugs = embeds_bugs(&details);
             redact_embedded_bugs(&state, &principal, &mut details).await?;
             crate::activity::annotate_stage_records(
                 &mut details,
                 state.settings.project.kind.unwrap_or_default(),
             );
-            attach_live_log(&state, &mut details, query.after_seq).await?;
+            attach_live_log(
+                &state,
+                &principal,
+                embeds_bugs,
+                &mut details,
+                query.after_seq,
+            )
+            .await?;
             Ok(Json(details))
         }
         Ok(None) => {
@@ -2376,7 +2386,12 @@ fn annotate_review_stages(state: &AppState, details: &mut serde_json::Value) {
 /// `/api/review_log` and `/api/patch` to anyone who can read the review.
 /// `live_log` follows the review-transcript rule: it is served only by
 /// `/api/review` and `/api/review_log`, behind the same extractor as `logs`,
-/// so it is no more exposed than the finished log is. It is deliberately not
+/// so it is no more exposed than the finished log is. That includes
+/// [`redact_embedded_bugs`]: a caller without global bug visibility gets no
+/// live log once any streamed entry, or the review's embedded bugs, would
+/// make it withhold `logs`. The whole stream is tested on every poll, not only
+/// the entries after `after_seq`, so a later poll cannot append to a
+/// conversation an earlier one withheld. It is deliberately not
 /// added to `/api/patch`, `/api/patchset` or the activity routes. When the
 /// transcript enforcement of DESIGN_PATCHSET_SUBSYSTEM_ACCESS_CONTROL §4.6
 /// lands, `live_log`, `live_log_capped` and `live_log_first_seq` must be
@@ -2386,6 +2401,8 @@ fn annotate_review_stages(state: &AppState, details: &mut serde_json::Value) {
 /// too, which reads `/api/review?id=&after_seq=` today.
 async fn attach_live_log(
     state: &AppState,
+    principal: &Principal,
+    embeds_bugs: bool,
     details: &mut serde_json::Value,
     after_seq: Option<i64>,
 ) -> Result<(), StatusCode> {
@@ -2410,6 +2427,14 @@ async fn attach_live_log(
         info!("Database error: {}", e);
         StatusCode::INTERNAL_SERVER_ERROR
     };
+    if !principal.has_global_bug_visibility()
+        && (embeds_bugs
+            || live_log_may_contain_private_bugs(state, id)
+                .await
+                .map_err(db_error)?)
+    {
+        return Ok(());
+    }
     let mut entries = state
         .db
         .get_review_log_entries(id, after_seq)
@@ -2437,6 +2462,29 @@ async fn attach_live_log(
     Ok(())
 }
 
+/// Whether a review payload embeds any bug, which makes
+/// [`redact_embedded_bugs`] withhold its transcripts from a caller without
+/// global bug visibility.
+fn embeds_bugs(details: &serde_json::Value) -> bool {
+    details
+        .get("bugs")
+        .and_then(|b| b.as_array())
+        .is_some_and(|b| !b.is_empty())
+}
+
+/// Whether a streamed entry of review `review_id` names a related
+/// pre-existing stage or private bug data, by the test
+/// [`redact_embedded_bugs`] applies to a finished log.
+async fn live_log_may_contain_private_bugs(
+    state: &AppState,
+    review_id: i64,
+) -> anyhow::Result<bool> {
+    let entries = state.db.get_review_log_entries(review_id, None).await?;
+    Ok(logs_value_may_contain_private_bugs(&serde_json::to_value(
+        entries,
+    )?))
+}
+
 async fn get_review_log(
     auth: crate::auth::OptionalAuthUser,
     OptionalPrincipal(principal): OptionalPrincipal,
@@ -2460,12 +2508,22 @@ async fn get_review_log(
     match result {
         Ok(Some(mut details)) => {
             enforce_review_embargo(&state, &headers, auth.0.as_ref(), &principal, &details).await?;
+            // Read before the redaction drops the bugs the caller may not
+            // read: embedding any is what withholds the transcripts.
+            let embeds_bugs = embeds_bugs(&details);
             redact_embedded_bugs(&state, &principal, &mut details).await?;
             crate::activity::annotate_stage_records(
                 &mut details,
                 state.settings.project.kind.unwrap_or_default(),
             );
-            attach_live_log(&state, &mut details, query.after_seq).await?;
+            attach_live_log(
+                &state,
+                &principal,
+                embeds_bugs,
+                &mut details,
+                query.after_seq,
+            )
+            .await?;
             Ok(Json(details))
         }
         Ok(None) => {
@@ -5532,6 +5590,61 @@ mod tests {
 
     fn message_json(role: &str, content: &str) -> String {
         serde_json::json!({ "role": role, "content": content }).to_string()
+    }
+
+    /// A running review's stream is a transcript like its finished log, so a
+    /// caller without global bug visibility gets none once an entry would
+    /// make the finished log withheld, on later polls too.
+    #[tokio::test]
+    async fn test_live_log_is_withheld_like_logs_from_callers_without_bug_visibility() {
+        let (addr, db, token) = serve_activity(crate::activity::ActivityRegistry::new()).await;
+        let (_, _, review) = reviewed(&db, "live_private").await;
+        db.update_review_status(review, "In Review", None)
+            .await
+            .unwrap();
+        db.append_review_log_entry(review, 0, Some("goal"), "user", &message_json("user", "go"))
+            .await
+            .unwrap();
+        let anonymous = |path: String| async move {
+            let resp = reqwest::get(format!("http://{addr}{path}")).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            resp.json::<serde_json::Value>().await.unwrap()
+        };
+
+        let body = anonymous(format!("/api/review?id={review}")).await;
+        assert_eq!(
+            body["live_log"].as_array().map(Vec::len),
+            Some(1),
+            "a stream with nothing private is served to anyone: {body}"
+        );
+
+        let stage = crate::workflows::related_preexisting::SELECTION_STAGE_NAME;
+        db.append_review_log_entry(
+            review,
+            1,
+            Some(stage),
+            "user",
+            &message_json("user", "pick"),
+        )
+        .await
+        .unwrap();
+        db.append_review_log_entry(review, 2, Some("goal"), "user", &message_json("user", "on"))
+            .await
+            .unwrap();
+        for route in ["review", "review_log"] {
+            for after in ["", "&after_seq=1"] {
+                let body = anonymous(format!("/api/{route}?id={review}{after}")).await;
+                assert!(
+                    body.get("live_log").is_none(),
+                    "{route}{after}: a related pre-existing stage withholds the stream: {body}"
+                );
+            }
+        }
+
+        // The local operator token reads as anonymous outside testing mode,
+        // for the finished log as for the stream.
+        let body = get_json(addr, &token, &format!("/api/review?id={review}")).await;
+        assert!(body.get("live_log").is_none(), "{body}");
     }
 
     /// A running review's conversation is served beside its (absent) final
