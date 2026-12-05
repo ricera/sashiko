@@ -2859,17 +2859,7 @@ fn redact_review_output_json(output: &mut serde_json::Value) -> bool {
         changed = true;
     }
 
-    if let Some(failed) = map.get_mut("failed_stages").and_then(|v| v.as_array_mut()) {
-        let before = failed.len();
-        failed.retain(|entry| {
-            !entry.get("stage").and_then(|v| v.as_str()).is_some_and(
-                crate::workflows::related_preexisting::is_related_preexisting_stage_name,
-            )
-        });
-        if failed.len() != before {
-            changed = true;
-        }
-    }
+    changed |= strip_related_preexisting_stage_failures(map);
 
     let private_ids = collect_private_preexisting_ids(map);
 
@@ -2884,6 +2874,25 @@ fn redact_review_output_json(output: &mut serde_json::Value) -> bool {
     }
 
     changed
+}
+
+/// Drops the entries of `stage_failures` that name a related pre-existing
+/// stage, whose existence is private to callers with global bug visibility.
+/// Returns whether any was dropped.
+fn strip_related_preexisting_stage_failures(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let Some(failed) = map.get_mut("stage_failures").and_then(|v| v.as_array_mut()) else {
+        return false;
+    };
+    let before = failed.len();
+    failed.retain(|entry| {
+        !entry
+            .get("stage")
+            .and_then(|v| v.as_str())
+            .is_some_and(crate::workflows::related_preexisting::is_related_preexisting_stage_name)
+    });
+    failed.len() != before
 }
 
 fn is_private_preexisting_item(item: &serde_json::Value) -> bool {
@@ -9550,8 +9559,8 @@ F:\tdrivers/custom/
         // production Vec<AiMessage> (no stage key, user message without bugid).
         let output_selection_stage_only = serde_json::json!({
             "findings": [],
-            "failed_stages": [
-                {"stage": "related-preexisting-selection", "error": "timeout"}
+            "stage_failures": [
+                {"stage": "related-preexisting-selection", "reason": "timeout", "cause": "error"}
             ],
             "review_map": {
                 "stages": [

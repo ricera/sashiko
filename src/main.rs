@@ -24,7 +24,7 @@ use sashiko::finding_view::{self, FindingLine};
 use sashiko::ingestor::Ingestor;
 use sashiko::local_review::{
     ProgressEvent, ReviewOptions, WorkerOptions, format_agent_review_output, print_worker_json,
-    result_failed_stages, result_has_high_or_critical_findings, result_is_incomplete,
+    result_has_high_or_critical_findings, result_is_incomplete, result_stage_failures,
     run_git_review, run_worker_from_stdin,
 };
 use sashiko::project::ProjectId;
@@ -4368,15 +4368,15 @@ fn write_review_result(
         write_colored(out, Color::Red, "Error: ")?;
         writeln!(out, "{}", error)?;
     }
-    for lost in result_failed_stages(result) {
-        let field = |key: &str| lost.get(key).and_then(Value::as_str).unwrap_or("?");
+    for stopped in result_stage_failures(result) {
         write_colored(out, Color::Red, "\nIncomplete: ")?;
         writeln!(
             out,
-            "patch {} lost stage '{}': {}",
-            lost.get("patch_index").and_then(Value::as_i64).unwrap_or(0),
-            field("stage"),
-            field("error")
+            "patch {} stage '{}' {}: {}",
+            stopped.patch_index.unwrap_or(0),
+            stopped.stage,
+            stopped.cause.label(),
+            stopped.reason
         )?;
     }
 
@@ -6706,9 +6706,10 @@ mod tests {
         let result = serde_json::json!({
             "review": {
                 "findings": [],
-                "failed_stages": [{
+                "stage_failures": [{
                     "stage": "execution-flow",
-                    "error": "LLM output was truncated by provider (e.g. hit max tokens)",
+                    "reason": "LLM output was truncated by provider (e.g. hit max tokens)",
+                    "cause": "error",
                     "patch_index": 1,
                 }],
             },
@@ -6718,7 +6719,7 @@ mod tests {
         let text = String::from_utf8(out.into_inner()).unwrap();
         assert!(
             text.contains(
-                "Incomplete: patch 1 lost stage 'execution-flow': LLM output was truncated"
+                "Incomplete: patch 1 stage 'execution-flow' failed: LLM output was truncated"
             ),
             "{text}"
         );

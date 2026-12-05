@@ -2414,7 +2414,6 @@ async fn run_worker_in_worktree(
     let mut combined_findings = Vec::new();
     let mut combined_concerns = Vec::new();
     let mut combined_dismissed_concerns = Vec::new();
-    let mut combined_failed_stages = Vec::new();
     let mut combined_related = Vec::new();
     let mut combined_related_dismissed = Vec::new();
     let mut combined_prior_resolutions = Vec::new();
@@ -2483,14 +2482,6 @@ async fn run_worker_in_worktree(
             }
             if let Some(dismissed) = review.get("dismissed_concerns").and_then(|v| v.as_array()) {
                 combined_dismissed_concerns.extend(dismissed.clone());
-            }
-            if let Some(failed) = review.get("failed_stages").and_then(|v| v.as_array()) {
-                for f in failed {
-                    let mut failed_val = f.clone();
-                    failed_val["patch_index"] = json!(p_idx);
-                    failed_val["patch_subject"] = json!(patch_subject);
-                    combined_failed_stages.push(failed_val);
-                }
             }
             merge_related_preexisting(
                 review,
@@ -2575,7 +2566,6 @@ async fn run_worker_in_worktree(
             "related_preexisting_dismissed".to_string(),
             json!(combined_related_dismissed),
         );
-        obj.insert("failed_stages".to_string(), json!(combined_failed_stages));
         if let Some(exec) = design_exec {
             total_tokens_in = total_tokens_in.saturating_add(exec.tokens_in);
             total_tokens_out = total_tokens_out.saturating_add(exec.tokens_out);
@@ -2733,18 +2723,23 @@ pub fn result_has_error(result: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// The failed stages of every patch review, each stamped with its patch.
-pub fn result_failed_stages(result: &Value) -> &[Value] {
+/// The stages of every patch review that did not complete, each marked with
+/// its patch: the ones that failed, and the ones the deadline stopped or cut
+/// short.
+pub fn result_stage_failures(result: &Value) -> Vec<StageFailureRecord> {
     result
         .get("review")
-        .and_then(|review| review.get("failed_stages"))
+        .and_then(|review| review.get("stage_failures"))
         .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
+        .into_iter()
+        .flatten()
+        .map(|f| StageFailureRecord::read_reported(f).0)
+        .collect()
 }
 
-/// True when a patch's review failed or had a failed stage.
+/// True when a patch's review failed or a stage of it did not complete.
 pub fn result_is_incomplete(result: &Value) -> bool {
-    result_has_error(result) || !result_failed_stages(result).is_empty()
+    result_has_error(result) || !result_stage_failures(result).is_empty()
 }
 
 pub fn result_has_high_or_critical_findings(result: &Value) -> bool {
@@ -2846,9 +2841,9 @@ pub fn format_agent_review_output(result: &Value) -> Value {
         if let Some(partial) = result.get("partial") {
             obj.insert("partial".into(), partial.clone());
         }
-        let failed_stages = result_failed_stages(result);
-        if !failed_stages.is_empty() {
-            obj.insert("failed_stages".into(), json!(failed_stages));
+        let stage_failures = result_stage_failures(result);
+        if !stage_failures.is_empty() {
+            obj.insert("stage_failures".into(), json!(stage_failures));
         }
         if let Some(err) = result.get("error")
             && !err.is_null()
@@ -4497,9 +4492,10 @@ mod tests {
             "review": {
                 "findings": [{"problem": "missing bounds check", "severity": "High"}],
                 "concerns": [],
-                "failed_stages": [{
+                "stage_failures": [{
                     "stage": "execution-flow",
-                    "error": "LLM output was truncated by provider (e.g. hit max tokens)",
+                    "reason": "LLM output was truncated by provider (e.g. hit max tokens)",
+                    "cause": "error",
                     "patch_index": 1,
                 }],
             },
@@ -4508,13 +4504,24 @@ mod tests {
         assert!(result_is_incomplete(&lost));
         let formatted = format_agent_review_output(&lost);
         assert_eq!(formatted["status"], "incomplete");
-        assert_eq!(formatted["failed_stages"][0]["stage"], "execution-flow");
+        assert_eq!(formatted["stage_failures"][0]["stage"], "execution-flow");
+        assert_eq!(formatted["stage_failures"][0]["cause"], "error");
 
-        let whole = json!({"review": {"findings": [], "failed_stages": []}});
+        // A stage the deadline cut short kept its output, but covers less
+        // than a full run, so the review is not complete either.
+        let cut = json!({"review": {"findings": [], "stage_failures": [{
+            "stage": "execution-flow",
+            "reason": "review deadline",
+            "cause": "cut_short",
+            "patch_index": 1,
+        }]}});
+        assert!(result_is_incomplete(&cut));
+
+        let whole = json!({"review": {"findings": [], "stage_failures": []}});
         assert!(!result_is_incomplete(&whole));
         assert!(
             format_agent_review_output(&whole)
-                .get("failed_stages")
+                .get("stage_failures")
                 .is_none()
         );
     }
