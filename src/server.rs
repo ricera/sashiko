@@ -2811,7 +2811,9 @@ fn redact_review_private_preexisting(review: &mut serde_json::Value, had_bugs: b
         return;
     };
 
-    let mut touched_private = false;
+    // The review row's own record of its stopped stages, beside the copy in
+    // its output.
+    let mut touched_private = strip_related_preexisting_stage_failures(obj);
     if let Some(output_str) = obj
         .get("output")
         .and_then(|v| v.as_str())
@@ -9620,11 +9622,15 @@ F:\tdrivers/custom/
         .await
         .unwrap();
         tx.execute(
-            "INSERT INTO reviews (id, patchset_id, patch_id, status, interaction_id, logs, created_at)
-             VALUES (1, 1, 1, 'Reviewed', 'ai-1', ?1, 1000),
-                    (2, 2, 2, 'Reviewed', 'ai-2', '[{\"role\":\"assistant\",\"content\":\"clean\"}]', 1001),
-                    (3, 3, 3, 'Reviewed', 'ai-3', ?2, 1002)",
-            libsql::params![logs_json, selection_only_logs],
+            "INSERT INTO reviews (id, patchset_id, patch_id, status, interaction_id, logs, created_at, stage_failures)
+             VALUES (1, 1, 1, 'Reviewed', 'ai-1', ?1, 1000, NULL),
+                    (2, 2, 2, 'Reviewed', 'ai-2', '[{\"role\":\"assistant\",\"content\":\"clean\"}]', 1001, NULL),
+                    (3, 3, 3, 'Reviewed', 'ai-3', ?2, 1002, ?3)",
+            libsql::params![
+                logs_json,
+                selection_only_logs,
+                r#"[{"stage":"related-preexisting-selection","reason":"timeout","cause":"error"}]"#
+            ],
         )
         .await
         .unwrap();
