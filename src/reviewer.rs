@@ -4127,6 +4127,16 @@ impl Reviewer {
                 patch.patchset_id, patch.index, patch.patch_id
             )));
         }
+        let tokens = telemetry_tokens(Some(output), relayed);
+        Self::record_finished_review_metrics(
+            ctx,
+            patch,
+            review_id,
+            ReviewStatus::Partial,
+            tokens,
+            &output["review"],
+        )
+        .await;
         ctx.db
             .set_patch_outcome(patch.patch_id, PatchOutcome::Partial)
             .await?;
@@ -4537,7 +4547,15 @@ impl Reviewer {
             )));
         }
         let tokens = telemetry_tokens(Some(output), relayed);
-        Self::record_reviewed_metrics(ctx, patch, review_id, tokens, review_content).await;
+        Self::record_finished_review_metrics(
+            ctx,
+            patch,
+            review_id,
+            ReviewStatus::Reviewed,
+            tokens,
+            review_content,
+        )
+        .await;
 
         if ctx.settings.linux_bug.enabled
             && let Some(concerns) = review_content.get("concerns").and_then(|f| f.as_array())
@@ -4556,15 +4574,22 @@ impl Reviewer {
         Ok(AttemptVerdict::Final(PatchResult::Success))
     }
 
-    /// Counts a completed review and stores its telemetry.
-    async fn record_reviewed_metrics(
+    /// Counts a review that stored findings, as `status` (`Reviewed`, or
+    /// `Partial` for one the deadline cut short), and stores its telemetry.
+    async fn record_finished_review_metrics(
         ctx: &ReviewContext,
         patch: &PatchUnderReview<'_>,
         review_id: i64,
+        status: ReviewStatus,
         tokens: StoredTokens,
         review_content: &Value,
     ) {
-        crate::metrics::inc_review_completed(crate::metrics::ReviewOutcomeMetric::Reviewed);
+        let outcome = if status == ReviewStatus::Partial {
+            crate::metrics::ReviewOutcomeMetric::Partial
+        } else {
+            crate::metrics::ReviewOutcomeMetric::Reviewed
+        };
+        crate::metrics::inc_review_completed(outcome);
         if let Ok(dur_secs) = ctx
             .db
             .record_completed_review_telemetry(
@@ -4572,7 +4597,7 @@ impl Reviewer {
                 patch.patchset_id,
                 &ctx.settings.ai.provider,
                 &ctx.settings.ai.model,
-                ReviewStatus::Reviewed.as_str(),
+                status.as_str(),
                 false,
                 tokens.input as i64,
                 tokens.output as i64,
@@ -15935,6 +15960,22 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             "the worker reported 5 in and 2 out: {}",
             reviews[0]
         );
+
+        // Its telemetry is counted as Partial, with the same tokens, so the
+        // statistics neither drop it nor count it as a full review.
+        let review_id = reviews[0]["id"].as_i64().expect("review id");
+        let mut rows = run
+            .db
+            .conn
+            .query(
+                "SELECT status, tokens_in, tokens_out FROM review_pipeline_stats
+                  WHERE review_id = ?",
+                libsql::params![review_id],
+            )
+            .await?;
+        let row = rows.next().await?.expect("a telemetry row for the review");
+        assert_eq!(row.get::<String>(0)?, "Partial");
+        assert_eq!((row.get::<i64>(1)?, row.get::<i64>(2)?), (2000, 200));
         Ok(())
     }
 

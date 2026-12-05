@@ -699,10 +699,13 @@ pub enum ReviewOutcomeMetric {
     SkippedUnchanged = 3,
     SkippedOther = 4,
     Cancelled = 5,
+    /// A review the deadline cut short that kept the findings of the stages
+    /// that finished: neither a full review nor a failure.
+    Partial = 6,
 }
 
 impl ReviewOutcomeMetric {
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 7;
     pub const ALL: [Self; Self::COUNT] = [
         Self::Reviewed,
         Self::Failed,
@@ -710,6 +713,7 @@ impl ReviewOutcomeMetric {
         Self::SkippedUnchanged,
         Self::SkippedOther,
         Self::Cancelled,
+        Self::Partial,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -720,6 +724,8 @@ impl ReviewOutcomeMetric {
             Self::SkippedUnchanged => "Skipped (Unchanged)",
             Self::SkippedOther => "Skipped",
             Self::Cancelled => "Cancelled",
+            // The review row's own status, as the backfill reads it.
+            Self::Partial => "Partial",
         }
     }
 }
