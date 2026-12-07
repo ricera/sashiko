@@ -100,6 +100,72 @@ const CLOSED_TO_NEW_PARTS_SQL: &str = "(status = 'Cancelled'
 const RESUBMITTABLE_STATUSES_SQL: &str =
     "('Partial', 'Failed', 'Cancelled', 'Failed To Apply', 'FailedToApply')";
 
+/// What [`Database::queue_fetching_patchset`] found under the placeholder
+/// id, before it changed anything.
+///
+/// A new row and one that was already Fetching both end up Fetching, so the
+/// row's status afterwards cannot tell a caller which of them it got; this
+/// records the status before.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaceholderState {
+    /// No row had the id; a Fetching row was created.
+    Created,
+    /// The row was resubmittable (Partial, Failed, Cancelled,
+    /// Failed To Apply) and is Fetching again.
+    Reset { was: ReviewStatus },
+    /// The row was already Fetching and stays so.
+    AlreadyFetching,
+    /// The row was left as it was: Incomplete, Pending, Awaiting Review,
+    /// In Review, Skipped or Reviewed.
+    Kept(ReviewStatus),
+    /// The row was left as it was, because its status is neither Fetching
+    /// nor any status [`ReviewStatus`] names. A NULL status reads as the
+    /// empty string.
+    KeptUnknown { status: String },
+}
+
+#[cfg(feature = "server")]
+impl PlaceholderState {
+    /// What an existing row's stored status means for a new fetch of it.
+    /// Whether the row is reset comes from
+    /// [`Database::is_resubmittable`], so the report and the write cannot
+    /// disagree.
+    fn of_stored(status: &str) -> Self {
+        if status == "Fetching" {
+            return Self::AlreadyFetching;
+        }
+        // The legacy spelling is resubmittable but parses as no status.
+        if status == LEGACY_FAILED_TO_APPLY {
+            return Self::Reset {
+                was: ReviewStatus::FailedToApply,
+            };
+        }
+        match ReviewStatus::from_str(status) {
+            Ok(was) if Database::is_resubmittable(status) => Self::Reset { was },
+            Ok(kept) => Self::Kept(kept),
+            Err(_) => Self::KeptUnknown {
+                status: status.to_string(),
+            },
+        }
+    }
+
+    /// Whether the existing row this state describes is rewritten with the
+    /// request's columns and set to Fetching. A Created row is inserted with
+    /// them instead.
+    fn resets_row(&self) -> bool {
+        matches!(self, Self::Reset { .. } | Self::AlreadyFetching)
+    }
+}
+
+/// The patchset a fetch request belongs to, and what queuing it found.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchingPlaceholder {
+    pub id: i64,
+    pub state: PlaceholderState,
+}
+
 /// The patchset statuses an embargo holds back and releases when it ends, as
 /// an SQL list for `status IN` tests. They are the finished reviews that
 /// [`shown_under_embargo`] masks as Embargoed, and a test below checks that
@@ -16996,6 +17062,10 @@ impl Database {
         Ok(false)
     }
 
+    /// Creates the Fetching placeholder patchset `root_msg_id` names, or
+    /// finds it, and returns its id. [`Self::queue_fetching_patchset`] does
+    /// the work and also says what it found; callers that need only the id
+    /// call this.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_fetching_patchset(
         &self,
@@ -17008,6 +17078,39 @@ impl Database {
         mr_number: Option<i64>,
         slug: Option<&str>,
     ) -> Result<i64> {
+        self.queue_fetching_patchset(
+            root_msg_id,
+            subject,
+            skip_filters,
+            only_filters,
+            mr_url,
+            mr_title,
+            mr_number,
+            slug,
+        )
+        .await
+        .map(|placeholder| placeholder.id)
+    }
+
+    /// Creates the Fetching placeholder patchset `root_msg_id` names, or
+    /// finds it, and reports what it found before it changed anything.
+    ///
+    /// An existing row is set to Fetching again only when it may be
+    /// resubmitted or is already Fetching; any other row is left as it was,
+    /// because its patches are already ingested or reviewed. Either way the
+    /// pull request's superseded revisions are reconciled again.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn queue_fetching_patchset(
+        &self,
+        root_msg_id: &str,
+        subject: &str,
+        skip_filters: Option<&Vec<String>>,
+        only_filters: Option<&Vec<String>>,
+        mr_url: Option<&str>,
+        mr_title: Option<&str>,
+        mr_number: Option<i64>,
+        slug: Option<&str>,
+    ) -> Result<FetchingPlaceholder> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
@@ -17222,7 +17325,8 @@ impl Database {
                 // Fetching is not one of the resubmittable statuses because
                 // has_patchset_by_msgid counts a fetching series as already
                 // ingested, so it is accepted here by a term of its own.
-                if Self::is_resubmittable(&status) || status == "Fetching" {
+                let state = PlaceholderState::of_stored(&status);
+                if state.resets_row() {
                     if let Some(s) = slug {
                         tx_db.rotate_mr_slug(s, Some(id)).await?;
                     }
@@ -17246,7 +17350,7 @@ impl Database {
                 tx.commit().await?;
                 self.reconcile_superseded_pr_patchsets(id, mr_url, mr_number)
                     .await?;
-                return Ok(id);
+                return Ok(FetchingPlaceholder { id, state });
             }
         }
 
@@ -17266,7 +17370,10 @@ impl Database {
         tx.commit().await?;
         self.reconcile_superseded_pr_patchsets(id, mr_url, mr_number)
             .await?;
-        Ok(id)
+        Ok(FetchingPlaceholder {
+            id,
+            state: PlaceholderState::Created,
+        })
     }
     pub async fn update_patchset_error(&self, root_msg_id: &str, error: &str) -> Result<()> {
         let candidates = Self::get_msgid_candidates(root_msg_id);
@@ -21168,6 +21275,196 @@ mod tests {
         let db = Database::new(&settings).await.unwrap();
         db.migrate().await.unwrap();
         Arc::new(db)
+    }
+
+    #[test]
+    fn placeholder_state_reads_every_stored_status() {
+        let expected = |status: ReviewStatus| match status {
+            ReviewStatus::Partial
+            | ReviewStatus::Failed
+            | ReviewStatus::Cancelled
+            | ReviewStatus::FailedToApply => PlaceholderState::Reset { was: status },
+            ReviewStatus::Incomplete
+            | ReviewStatus::Pending
+            | ReviewStatus::AwaitingReview
+            | ReviewStatus::InReview
+            | ReviewStatus::Skipped
+            | ReviewStatus::Reviewed => PlaceholderState::Kept(status),
+        };
+        for status in ReviewStatus::ALL {
+            let state = PlaceholderState::of_stored(status.as_str());
+            assert_eq!(state, expected(status), "{status}");
+            assert_eq!(
+                state.resets_row(),
+                Database::is_resubmittable(status.as_str()),
+                "{status} is reset exactly when it may be resubmitted"
+            );
+        }
+        assert_eq!(
+            PlaceholderState::of_stored("Fetching"),
+            PlaceholderState::AlreadyFetching
+        );
+        assert_eq!(
+            PlaceholderState::of_stored(LEGACY_FAILED_TO_APPLY),
+            PlaceholderState::Reset {
+                was: ReviewStatus::FailedToApply
+            }
+        );
+        assert!(PlaceholderState::of_stored(LEGACY_FAILED_TO_APPLY).resets_row());
+        for unknown in ["", "fetching", "Embargoed"] {
+            let state = PlaceholderState::of_stored(unknown);
+            assert_eq!(
+                state,
+                PlaceholderState::KeptUnknown {
+                    status: unknown.to_string()
+                }
+            );
+            assert!(!state.resets_row(), "{unknown:?} is left as it was");
+        }
+        // A row that is already Fetching is rewritten with the newest
+        // request's columns, as it always was; a created row is inserted
+        // with them and has nothing to reset.
+        assert!(PlaceholderState::AlreadyFetching.resets_row());
+        assert!(!PlaceholderState::Created.resets_row());
+    }
+
+    /// Queues the placeholder `cover` names with no pull request facts.
+    async fn queue_placeholder(db: &Database, cover: &str) -> FetchingPlaceholder {
+        db.queue_fetching_patchset(cover, "Fetching", None, None, None, None, None, None)
+            .await
+            .unwrap()
+    }
+
+    /// The subject a re-queue writes, different from queue_placeholder's.
+    const REQUEUED_SUBJECT: &str = "Requeued";
+
+    /// Queues the placeholder `cover` names again, with a subject and skip
+    /// filters that differ from queue_placeholder's, so that a test can
+    /// tell from the row whether the call rewrote it.
+    async fn requeue_placeholder(db: &Database, cover: &str) -> FetchingPlaceholder {
+        let skip = vec!["requeued".to_string()];
+        db.queue_fetching_patchset(
+            cover,
+            REQUEUED_SUBJECT,
+            Some(&skip),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The status, subject and skip filters of patchset `id`, NULL as None.
+    async fn stored_placeholder_columns(
+        db: &Database,
+        id: i64,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT status, subject, skip_filters FROM patchsets WHERE id = ?",
+                libsql::params![id],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        (
+            row.get(0).unwrap(),
+            row.get(1).unwrap(),
+            row.get(2).unwrap(),
+        )
+    }
+
+    /// Asserts that patchset `id` was rewritten by requeue_placeholder when
+    /// `state` is a reset or already fetching, and otherwise still holds
+    /// `status` and queue_placeholder's columns. The rule is spelled out
+    /// here rather than taken from resets_row, so that a change to that
+    /// gate shows up in the row.
+    async fn assert_requeue_effect(
+        db: &Database,
+        id: i64,
+        state: &PlaceholderState,
+        status: Option<&str>,
+    ) {
+        let (after, subject, skip_filters) = stored_placeholder_columns(db, id).await;
+        let rewritten = matches!(
+            state,
+            PlaceholderState::Reset { .. } | PlaceholderState::AlreadyFetching
+        );
+        if rewritten {
+            assert_eq!(after.as_deref(), Some("Fetching"), "{status:?}");
+            assert_eq!(subject.as_deref(), Some(REQUEUED_SUBJECT), "{status:?}");
+            assert_eq!(
+                skip_filters.as_deref(),
+                Some(r#"["requeued"]"#),
+                "{status:?}"
+            );
+        } else {
+            assert_eq!(after.as_deref(), status, "{status:?} is left as it was");
+            assert_eq!(subject.as_deref(), Some("Fetching"), "{status:?}");
+            assert_eq!(skip_filters, None, "{status:?}");
+        }
+    }
+
+    /// queue_fetching_patchset says what it found under the placeholder id
+    /// before it changed anything: Created for a new row, AlreadyFetching
+    /// on a second call, a reset from each resubmittable status and a kept
+    /// row for every other one. A reset or fetching row is rewritten with
+    /// the newest request's columns and is Fetching afterwards; a kept row
+    /// keeps its status and columns. The wrapper returns the same id.
+    #[tokio::test]
+    async fn queue_fetching_patchset_reports_what_it_found() {
+        let db = setup_db().await;
+
+        let first = queue_placeholder(&db, "queue-new@sashiko.local").await;
+        assert_eq!(first.state, PlaceholderState::Created);
+        let second = requeue_placeholder(&db, "queue-new@sashiko.local").await;
+        assert_eq!(
+            second,
+            FetchingPlaceholder {
+                id: first.id,
+                state: PlaceholderState::AlreadyFetching
+            }
+        );
+        assert_requeue_effect(&db, first.id, &second.state, Some("Fetching")).await;
+
+        let stored: Vec<Option<&str>> = ReviewStatus::ALL
+            .iter()
+            .map(|status| Some(status.as_str()))
+            .chain([Some(LEGACY_FAILED_TO_APPLY), Some("Embargoed"), None])
+            .collect();
+        for (index, status) in stored.into_iter().enumerate() {
+            let cover = format!("queue-{index}@sashiko.local");
+            let id = queue_placeholder(&db, &cover).await.id;
+            db.conn
+                .execute(
+                    "UPDATE patchsets SET status = ? WHERE id = ?",
+                    libsql::params![status, id],
+                )
+                .await
+                .unwrap();
+
+            let found = requeue_placeholder(&db, &cover).await;
+            let expected = PlaceholderState::of_stored(status.unwrap_or_default());
+            assert_eq!(
+                found,
+                FetchingPlaceholder {
+                    id,
+                    state: expected
+                },
+                "{status:?}"
+            );
+            assert_requeue_effect(&db, id, &found.state, status).await;
+            assert_eq!(
+                db.create_fetching_patchset(&cover, "Fetching", None, None, None, None, None, None)
+                    .await
+                    .unwrap(),
+                id
+            );
+        }
     }
 
     async fn insert_stored_prerequisite_series(db: &Database) -> Result<i64> {
