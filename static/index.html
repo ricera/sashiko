@@ -1794,6 +1794,16 @@
             try { return full ? d.toLocaleString() : localDateString(d); } catch (e) { return '-'; }
         }
 
+        // The header's version: the Cargo version, then the git description
+        // the build recorded (a deploy's tag, such as v0.9.7-ricera.1) unless
+        // it only repeats the version. Not versionLabel, which names a
+        // patchset's revision.
+        function buildVersionLabel(version, build) {
+            const label = `v${escapeHtml(String(version ?? ''))}`;
+            if (!build || build === version || build === `v${version}`) return label;
+            return `${label} (${escapeHtml(String(build))})`;
+        }
+
         function versionLabel(version, subject) {
             const ver = Number(version) || 1;
             const rfc = /^\s*\[[^\]]*\bRFC\b/i.test(subject || '');
@@ -2276,7 +2286,7 @@
                 statsEl.outerHTML = `
                     <div class="stats-container" id="stats">
                         <div class="stats-group">
-                            <span class="stats-label">${escapeHtml(config.project_name || 'Sashiko')}</span> v${escapeHtml(data.version)}
+                            <span class="stats-label">${escapeHtml(config.project_name || 'Sashiko')}</span> ${buildVersionLabel(data.version, data.build)}
                             <span class="stats-sep"></span>
                             <a href="#" onclick="event.preventDefault(); openAbout();" style="font-weight:500;">About</a>
                             <span class="stats-sep"></span>

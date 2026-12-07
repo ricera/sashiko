@@ -4023,6 +4023,7 @@ async fn get_stats(
     Ok(Json(serde_json::json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
+        "build": env!("BUILD_DESCRIBE"),
         "pending": pending,
         "reviewing": reviewing,
         "messages": messages,
@@ -4335,6 +4336,7 @@ async fn get_config(
             "is_authenticated": auth.0.is_some(),
         },
         "version": env!("CARGO_PKG_VERSION"),
+        "build": env!("BUILD_DESCRIBE"),
         "git_hash": env!("GIT_HASH"),
     })))
 }
@@ -6100,6 +6102,18 @@ mod tests {
         let literal = queue("d".repeat(40), "frob-7-bbbbbbb").await;
         let body = get_json(addr, &token, "/api/patchset?id=frob-7-bbbbbbb").await;
         assert_eq!(body["id"], literal);
+    }
+
+    /// The config and stats endpoints name the release the binary was built
+    /// from, which a deploy checks to know what it runs.
+    #[tokio::test]
+    async fn test_config_and_stats_name_the_build() {
+        let (addr, _db, token) = serve_activity(crate::activity::ActivityRegistry::new()).await;
+        for path in ["/api/config", "/api/stats"] {
+            let body = get_json(addr, &token, path).await;
+            assert_eq!(body["build"], env!("BUILD_DESCRIBE"), "{path}: {body}");
+            assert_eq!(body["version"], env!("CARGO_PKG_VERSION"), "{path}");
+        }
     }
 
     /// Stands in for GitHub: answers pull request N of any repository with

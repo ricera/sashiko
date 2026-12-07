@@ -31,19 +31,18 @@ fn main() {
 
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".to_string());
 
-    let git_hash_opt = std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                String::from_utf8(o.stdout).ok()
-            } else {
-                None
-            }
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let git_hash_opt = git_output(&["rev-parse", "HEAD"]);
+
+    // The deploy's tag when the build sits on one (v0.9.7-ricera.1), or the
+    // nearest tag plus the commits since it, so a running instance names the
+    // release it came from without an edit to Cargo.toml. It repeats the
+    // version only when nothing more is known, and is then left out below.
+    let describe = git_output(&["describe", "--tags", "--always"])
+        .filter(|d| *d != pkg_version && *d != format!("v{pkg_version}"));
+    println!(
+        "cargo:rustc-env=BUILD_DESCRIBE={}",
+        describe.as_deref().unwrap_or(&pkg_version)
+    );
 
     // GIT_HASH keeps its existing fallback for the server and benchmark
     // consumers that already read it.
@@ -53,9 +52,12 @@ fn main() {
     // A human-facing version string that appends the git SHA only when git
     // actually resolved one, so release source archives and `cargo install`
     // do not print a bogus "(git <version>)".
-    let cli_version = git_hash_opt
-        .map(|sha| format!("{pkg_version} (git {sha})"))
-        .unwrap_or(pkg_version);
+    let cli_version = match (describe, git_hash_opt) {
+        (Some(describe), Some(sha)) => format!("{pkg_version} ({describe}, git {sha})"),
+        (Some(describe), None) => format!("{pkg_version} ({describe})"),
+        (None, Some(sha)) => format!("{pkg_version} (git {sha})"),
+        (None, None) => pkg_version,
+    };
     println!("cargo:rustc-env=SASHIKO_VERSION_STRING={cli_version}");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -170,6 +172,17 @@ fn collect_projects_prompts(projects_dir: &Path) -> Vec<(String, PathBuf)> {
     files
 }
 
+/// One git command's trimmed standard output, or None when git is missing,
+/// fails, or prints nothing.
+fn git_output(args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git").args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
 fn track_git_changes() {
     let head_path = get_git_path("HEAD");
     if let Some(ref head) = head_path
@@ -186,6 +199,13 @@ fn track_git_changes() {
                 println!("cargo:rerun-if-changed={}", ref_path.display());
             }
         }
+    }
+    // A new loose tag changes what git describe reports without touching
+    // HEAD; Cargo scans a directory for any modified file.
+    if let Some(tags) = get_git_path("refs/tags")
+        && tags.exists()
+    {
+        println!("cargo:rerun-if-changed={}", tags.display());
     }
     if let Some(packed) = get_git_path("packed-refs")
         && packed.exists()

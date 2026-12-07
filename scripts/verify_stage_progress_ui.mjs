@@ -66,6 +66,8 @@ const NAMES = [
     // The patchset page's own links and its error line for an address that
     // found no revision.
     'patchsetPath', 'patchsetLinkId', 'renderPatchsetPagination', 'patchsetLoadError',
+    // The header's version and the release the build names.
+    'buildVersionLabel',
 ];
 
 // Top-level consts the functions above read.
@@ -1684,6 +1686,32 @@ console.log('the patchset page\'s address');
     for (const [name, broken] of addressMutations) {
         check(name, (await patchsetAddressChecks(broken)).length > 0);
     }
+}
+
+// ---- the page as a whole -------------------------------------------------
+console.log('the page as a whole');
+{
+    // A second top-level function of one name silently replaces the first in
+    // a classic script, so a port that brings a helper whose name upstream
+    // has since taken breaks the other caller with nothing to show for it.
+    const names = [...script.matchAll(/^ {8}(?:async )?function ([A-Za-z_$][\w$]*)\(/gm)].map(m => m[1]);
+    const seen = new Set();
+    const twice = [...new Set(names.filter(n => seen.has(n) || !seen.add(n)))];
+    check('no top-level function is defined twice', twice.length === 0, twice.join(', '));
+}
+
+console.log('the header\'s version');
+{
+    check('a build that names a tag is shown beside the version',
+        ctx.buildVersionLabel('0.9.7', 'v0.9.7-ricera.1') === 'v0.9.7 (v0.9.7-ricera.1)');
+    check('a build that only repeats the version is left out',
+        ctx.buildVersionLabel('0.9.7', '0.9.7') === 'v0.9.7'
+            && ctx.buildVersionLabel('0.9.7', 'v0.9.7') === 'v0.9.7'
+            && ctx.buildVersionLabel('0.9.7', undefined) === 'v0.9.7');
+    check('the build is escaped',
+        ctx.buildVersionLabel('0.9.7', '<b>x</b>') === 'v0.9.7 (&lt;b&gt;x&lt;/b&gt;)');
+    check('the header shows it',
+        script.includes('${buildVersionLabel(data.version, data.build)}'));
 }
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL CHECKS PASSED');
