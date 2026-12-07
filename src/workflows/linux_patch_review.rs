@@ -350,6 +350,9 @@ pub struct LinuxPatchReviewState {
     /// review as out-of-tree: the repository has no mainline history and no
     /// kernel headers of its own.
     pub references: Vec<ReferenceRepo>,
+    /// The series cover letter, given to the stages [`reads_cover_letter`]
+    /// names; `None` when the series has none.
+    pub cover_letter: Option<crate::cover_letter::CoverLetter>,
     /// The paths of the code under review and of each attached reference, and
     /// the names the code under review defines, for the validators that check
     /// a location against the tree it names. `None` when no reference is
@@ -561,6 +564,71 @@ pub struct PostVerificationOutput {
 // ---------------------------------------------------------------------------
 
 pub fn linux_system_prompt(use_log: bool) -> PromptTemplate<LinuxPatchReviewState> {
+    linux_system_prompt_with(use_log, false)
+}
+
+/// The stages that judge a change against its author's stated intent, and
+/// so are given the series cover letter beside the commit message: the
+/// stages the fork gave it to. Stages upstream added since (performance,
+/// prior feedback, the related pre-existing check and the security audit)
+/// are left out; the sharded verification stages, which replaced the one
+/// verification stage, read it as verification did. Shared by the Linux and
+/// Sashiko workflows, whose stages carry these names.
+pub const COVER_LETTER_STAGES: &[&str] = &[
+    "planning",
+    "goal",
+    "implementation",
+    "hardware",
+    "interfaces-compat",
+    "tests",
+    "verification",
+    "post-verification",
+    "report",
+];
+
+/// Whether stage `name` is given the series cover letter: one of
+/// [`COVER_LETTER_STAGES`], a numbered verification or post-verification
+/// shard counting as its stage.
+pub fn reads_cover_letter(name: &str) -> bool {
+    let name = crate::workflows::guard::normalize_stage_name(name);
+    let base = ["verification-", "post-verification-"]
+        .iter()
+        .find(|prefix| {
+            name.strip_prefix(*prefix)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(|prefix| prefix.trim_end_matches('-'))
+        .unwrap_or(&name);
+    COVER_LETTER_STAGES.contains(&base)
+}
+
+/// The system prompt of stage `name`: the commit message variant when
+/// `use_log`, carrying the series cover letter when the stage reads it.
+pub fn linux_stage_system_prompt(
+    name: &str,
+    use_log: bool,
+) -> PromptTemplate<LinuxPatchReviewState> {
+    linux_system_prompt_with(use_log, use_log && reads_cover_letter(name))
+}
+
+/// The system prompt every verification shard is built with: the commit
+/// message variant, with the cover letter, as verification reads it.
+fn linux_verification_system_prompt(use_log: bool) -> PromptTemplate<LinuxPatchReviewState> {
+    linux_system_prompt_with(use_log, use_log)
+}
+
+/// The system prompt, with the series cover letter's block after the git
+/// metadata when `cover_letter`. The block renders as nothing when the
+/// series has no cover letter, so such a review's prompt is what it was.
+pub fn linux_system_prompt_with(
+    use_log: bool,
+    cover_letter: bool,
+) -> PromptTemplate<LinuxPatchReviewState> {
+    let cover_letter_var = if cover_letter {
+        "{{cover_letter_block}}"
+    } else {
+        ""
+    };
     let current_date = chrono::Utc::now().format("%A, %B %d, %Y").to_string();
     let diff_var = if use_log {
         "{{target_commit_diff}}"
@@ -585,7 +653,7 @@ The following documents and any accompanying <maintainer_notes> blocks contain t
 === Active Git Metadata ===
 Target Commit SHA: {{{{target_commit_sha}}}}
 Baseline SHA: {{{{baseline_sha}}}}
-==========================={{{{reference_context_block}}}}
+==========================={{{{reference_context_block}}}}{cover_letter_var}
 
 Target Commit:
 {diff_var}
@@ -601,6 +669,9 @@ Target Commit:
     .with_var("target_commit_diff_only", |s: &LinuxPatchReviewState| s.target_commit_diff_only.clone())
     .with_var("reference_context_block", |s: &LinuxPatchReviewState| {
         reference_context_block(&s.references)
+    })
+    .with_var("cover_letter_block", |s: &LinuxPatchReviewState| {
+        crate::cover_letter::cover_letter_block(s.cover_letter.as_ref())
     })
     .with_var("prefetched_block", |s: &LinuxPatchReviewState| {
         if s.prefetch_failed {
@@ -3044,7 +3115,7 @@ You MUST respond with ONLY a JSON object, no other text. Use the names exactly a
     };
 
     Stage::builder("planning")
-        .system_prompt(linux_system_prompt(true))
+        .system_prompt(linux_stage_system_prompt("planning", true))
         .user_prompt(PromptTemplate::<LinuxPatchReviewState>::new(user_prompt))
         .output_format(output_format)
         .policy(StagePolicy {
@@ -3437,7 +3508,7 @@ fn analysis_stage(
 
     Box::new(
         Stage::builder(def.name)
-            .system_prompt(linux_system_prompt(def.uses_commit_log))
+            .system_prompt(linux_stage_system_prompt(def.name, def.uses_commit_log))
             .user_prompt(user_template)
             .output_format(
                 OutputFormat::json()
@@ -4557,7 +4628,7 @@ pub static LINUX_VERIFICATION_PROFILE:
         example_output: LINUX_VERIFICATION_EXAMPLE,
         asks_location_repo: true,
         wants_series_context: true,
-        system_prompt: linux_system_prompt,
+        system_prompt: linux_verification_system_prompt,
         stage_lookup: analysis_stage_by_name,
     };
 
@@ -4702,7 +4773,7 @@ Example Output:
     );
 
     Stage::builder(VERIFICATION.name)
-        .system_prompt(linux_system_prompt(true))
+        .system_prompt(linux_stage_system_prompt(VERIFICATION.name, true))
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
@@ -4826,7 +4897,7 @@ Example Output:
     );
 
     Stage::builder(stage_name)
-        .system_prompt(linux_system_prompt(true))
+        .system_prompt(linux_stage_system_prompt(stage_name, true))
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
@@ -4907,7 +4978,7 @@ pub fn report_stage_with_effort(
     effort: Option<crate::ai::EffortMode>,
 ) -> Stage<LinuxPatchReviewState, String> {
     Stage::builder(REPORT.name)
-        .system_prompt(linux_system_prompt(true))
+        .system_prompt(linux_stage_system_prompt(REPORT.name, true))
         .user_prompt(
             with_location_repo(PromptTemplate::<LinuxPatchReviewState>::new(format!(
                 r#"{STAGE_REPORT_INSTRUCTION}{{{{location_repo_report}}}}
@@ -5044,6 +5115,91 @@ mod tests {
     /// keeps. Only the stages that gather concerns, and the planning that
     /// picks them, opt in; everything else runs on past the deadline,
     /// including any stage added later, until it opts in too.
+    /// Only the stages the fork gave the cover letter to read it, a numbered
+    /// verification or post-verification shard counting as its stage;
+    /// upstream's later stages do not.
+    #[test]
+    fn only_the_listed_stages_read_the_cover_letter() {
+        for name in [
+            "planning",
+            "goal",
+            "implementation",
+            "hardware",
+            "interfaces-compat",
+            "tests",
+            "verification",
+            "verification-3",
+            "post-verification",
+            "post-verification-10",
+            "report",
+        ] {
+            assert!(reads_cover_letter(name), "{name}");
+        }
+        for name in [
+            "performance",
+            "security",
+            "prior-feedback",
+            "prior-feedback-1",
+            "prior-attribution",
+            "related-preexisting-selection",
+            "related-preexisting-check-1",
+            "verification-x",
+            "verification-",
+            "deduplication",
+            "summary",
+        ] {
+            assert!(!reads_cover_letter(name), "{name}");
+        }
+    }
+
+    /// The cover letter's block sits after the git metadata and before the
+    /// target commit in a listed stage's commit message prompt, and nowhere
+    /// else; without a cover letter every prompt is what it was.
+    #[test]
+    fn the_cover_letter_block_reaches_only_listed_commit_message_stages() {
+        use crate::workflows::sashiko_patch_review::{
+            sashiko_stage_system_prompt, sashiko_system_prompt,
+        };
+        let cover = Some(crate::cover_letter::CoverLetter {
+            source: crate::cover_letter::CoverLetterSource::PullRequestDescription,
+            text: "Makes frob reentrant.".to_string(),
+        });
+        let with = LinuxPatchReviewState {
+            cover_letter: cover,
+            ..Default::default()
+        };
+        let without = LinuxPatchReviewState::default();
+        let has_block = |prompt: &str| prompt.contains("=== Series Cover Letter ===");
+
+        let goal = linux_stage_system_prompt("goal", true).render_for_log(&with);
+        assert!(has_block(&goal));
+        let metadata = goal.find("=== Active Git Metadata ===").unwrap();
+        let block = goal.find("=== Series Cover Letter ===").unwrap();
+        let target = goal.find("Target Commit:").unwrap();
+        assert!(metadata < block && block < target, "{goal}");
+        assert!(has_block(
+            &sashiko_stage_system_prompt("tests", true).render_for_log(&with)
+        ));
+        assert!(has_block(
+            &linux_verification_system_prompt(true).render_for_log(&with)
+        ));
+
+        for prompt in [
+            linux_stage_system_prompt("performance", true).render_for_log(&with),
+            linux_stage_system_prompt("goal", false).render_for_log(&with),
+            linux_system_prompt(true).render_for_log(&with),
+            sashiko_system_prompt(true).render_for_log(&with),
+            sashiko_stage_system_prompt("security", true).render_for_log(&with),
+        ] {
+            assert!(!has_block(&prompt), "{prompt}");
+        }
+        assert_eq!(
+            linux_stage_system_prompt("goal", true).render_for_log(&without),
+            linux_system_prompt(true).render_for_log(&without),
+            "no cover letter, no change"
+        );
+    }
+
     #[test]
     fn test_only_the_stages_that_gather_concerns_can_be_interrupted() {
         // The default state resolves every analysis stage.

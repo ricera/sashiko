@@ -50,6 +50,39 @@ pub type SashikoPatchReviewState = LinuxPatchReviewState;
 // ---------------------------------------------------------------------------
 
 pub fn sashiko_system_prompt(use_log: bool) -> PromptTemplate<SashikoPatchReviewState> {
+    sashiko_system_prompt_with(use_log, false)
+}
+
+/// The system prompt of stage `name`: the commit message variant when
+/// `use_log`, carrying the series cover letter when the stage reads it
+/// ([`crate::workflows::linux_patch_review::reads_cover_letter`]).
+pub fn sashiko_stage_system_prompt(
+    name: &str,
+    use_log: bool,
+) -> PromptTemplate<SashikoPatchReviewState> {
+    sashiko_system_prompt_with(
+        use_log,
+        use_log && crate::workflows::linux_patch_review::reads_cover_letter(name),
+    )
+}
+
+/// The system prompt every verification shard is built with: the commit
+/// message variant, with the cover letter, as verification reads it.
+fn sashiko_verification_system_prompt(use_log: bool) -> PromptTemplate<SashikoPatchReviewState> {
+    sashiko_system_prompt_with(use_log, use_log)
+}
+
+/// The system prompt, with the series cover letter's block after the git
+/// metadata when `cover_letter`.
+pub fn sashiko_system_prompt_with(
+    use_log: bool,
+    cover_letter: bool,
+) -> PromptTemplate<SashikoPatchReviewState> {
+    let cover_letter_var = if cover_letter {
+        "{{cover_letter_block}}"
+    } else {
+        ""
+    };
     let current_date = chrono::Utc::now().format("%A, %B %d, %Y").to_string();
     let diff_var = if use_log {
         "{{target_commit_diff}}"
@@ -74,7 +107,7 @@ The following documents and any accompanying <maintainer_notes> blocks contain t
 === Active Git Metadata ===
 Target Commit SHA: {{{{target_commit_sha}}}}
 Baseline SHA: {{{{baseline_sha}}}}
-===========================
+==========================={cover_letter_var}
 
 Target Commit:
 {diff_var}
@@ -82,6 +115,9 @@ Target Commit:
     ))
     .with_var("target_commit_sha", |s: &SashikoPatchReviewState| {
         s.target_commit_sha.clone()
+    })
+    .with_var("cover_letter_block", |s: &SashikoPatchReviewState| {
+        crate::cover_letter::cover_letter_block(s.cover_letter.as_ref())
     })
     .with_var("baseline_sha", |s: &SashikoPatchReviewState| {
         s.baseline_sha.clone()
@@ -952,7 +988,7 @@ fn analysis_stage(
 
     Box::new(
         Stage::builder(def.name)
-            .system_prompt(sashiko_system_prompt(def.uses_commit_log))
+            .system_prompt(sashiko_stage_system_prompt(def.name, def.uses_commit_log))
             .user_prompt(user_template)
             .output_format(
                 OutputFormat::json()
@@ -1085,7 +1121,7 @@ pub static SASHIKO_VERIFICATION_PROFILE:
         asks_location_repo: false,
         example_output: "",
         wants_series_context: true,
-        system_prompt: sashiko_system_prompt,
+        system_prompt: sashiko_verification_system_prompt,
         stage_lookup: analysis_stage_by_name,
     };
 
@@ -1176,7 +1212,7 @@ Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismiss
     );
 
     Stage::builder(VERIFICATION.name)
-        .system_prompt(sashiko_system_prompt(true))
+        .system_prompt(sashiko_stage_system_prompt(VERIFICATION.name, true))
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
@@ -1255,7 +1291,7 @@ Return ONLY a JSON object with 'findings' and 'dismissed_concerns' arrays. Every
     });
 
     Stage::builder(stage_name)
-        .system_prompt(sashiko_system_prompt(true))
+        .system_prompt(sashiko_stage_system_prompt(stage_name, true))
         .user_prompt(user_template)
         .output_format(
             OutputFormat::json()
@@ -1337,7 +1373,7 @@ pub fn report_stage_with_effort(
     effort: Option<crate::ai::EffortMode>,
 ) -> Stage<SashikoPatchReviewState, String> {
     Stage::builder(REPORT.name)
-        .system_prompt(sashiko_system_prompt(true))
+        .system_prompt(sashiko_stage_system_prompt(REPORT.name, true))
         .user_prompt(
             PromptTemplate::<SashikoPatchReviewState>::new(format!(
                 r#"{STAGE_REPORT_INSTRUCTION}

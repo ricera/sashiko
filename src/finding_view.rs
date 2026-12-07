@@ -163,7 +163,7 @@ const MAX_SAFE_LINE_INT: u64 = 9_007_199_254_740_991;
 /// last two groups can make a bidi-aware terminal draw text in another order
 /// than it was written, so a file name or a title could read differently from
 /// what it is.
-fn is_unsafe_for_terminal(c: char) -> bool {
+pub(crate) fn is_unsafe_for_terminal(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

@@ -965,6 +965,30 @@ impl Reviewer {
         Ok(())
     }
 
+    /// The cover letter of patchset `patchset_id`, from typed columns only:
+    /// its stored pull request description, when it has a non-blank one. A
+    /// cover message's body is never read, because its id says nothing about
+    /// where its text came from. A failed read is logged and the review runs
+    /// without a cover letter.
+    async fn series_cover_letter(
+        ctx: &ReviewContext,
+        patchset_id: i64,
+    ) -> Option<crate::cover_letter::CoverLetter> {
+        match ctx.db.get_patchset_mr_body(patchset_id).await {
+            Ok(description) => description.map(|text| crate::cover_letter::CoverLetter {
+                source: crate::cover_letter::CoverLetterSource::PullRequestDescription,
+                text,
+            }),
+            Err(e) => {
+                warn!(
+                    "Failed to read the cover letter of patchset {}: {}",
+                    patchset_id, e
+                );
+                None
+            }
+        }
+    }
+
     async fn queue_forge_pr_comment(
         ctx: &ReviewContext,
         patchset: &PatchsetRow,
@@ -1560,7 +1584,7 @@ impl Reviewer {
 
             let known_disclosures = Self::known_related_disclosures(&ctx, &diffs).await;
             let candidate_bugs = Self::candidate_related_bugs(&ctx, &diffs).await;
-            let input_payload = json!({
+            let mut input_payload = json!({
                 "id": patchset_id,
                 "message_id": patchset_msg_id,
                 "subject": patchset.subject.clone().unwrap_or("Unknown".to_string()),
@@ -1568,6 +1592,9 @@ impl Reviewer {
                 "known_disclosures": known_disclosures,
                 "candidate_bugs": candidate_bugs,
             });
+            if let Some(cover) = Self::series_cover_letter(&ctx, patchset_id).await {
+                input_payload["cover_letter"] = json!(cover);
+            }
 
             let skip_filters: Vec<String> = patchset
                 .skip_filters

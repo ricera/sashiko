@@ -62,7 +62,7 @@ use crate::workflows::gcc_patch_review::{
     build_gcc_patch_review_workflow_with_effort, gcc_system_prompt,
 };
 use crate::workflows::linux_patch_review::{
-    LinuxPatchReviewState, build_linux_patch_review_workflow_with_effort, linux_system_prompt,
+    LinuxPatchReviewState, build_linux_patch_review_workflow_with_effort, linux_system_prompt_with,
 };
 use crate::workflows::llvm_patch_review::{
     build_llvm_patch_review_workflow_with_effort, llvm_system_prompt,
@@ -71,7 +71,7 @@ use crate::workflows::qemu_patch_review::{
     build_qemu_patch_review_workflow_with_effort, qemu_system_prompt,
 };
 use crate::workflows::sashiko_patch_review::{
-    build_sashiko_patch_review_workflow_with_effort, sashiko_system_prompt,
+    build_sashiko_patch_review_workflow_with_effort, sashiko_system_prompt_with,
 };
 use crate::workflows::zephyr_patch_review::{
     build_zephyr_patch_review_workflow_with_effort, zephyr_system_prompt,
@@ -815,6 +815,7 @@ impl Worker {
             prefetch_failed,
             series_range: self.series_range.clone(),
             follow_up_series_context,
+            cover_letter: payload_cover_letter(&patchset),
             worktree_path: Some(self.tools.get_worktree_path().to_path_buf()),
             references,
             tree_index,
@@ -860,8 +861,8 @@ impl Worker {
 
         if self.global_history.is_empty() {
             let sys_template = match self.project {
-                ProjectId::Linux => linux_system_prompt(true),
-                ProjectId::Sashiko => sashiko_system_prompt(true),
+                ProjectId::Linux => linux_system_prompt_with(true, true),
+                ProjectId::Sashiko => sashiko_system_prompt_with(true, true),
                 ProjectId::Gcc => gcc_system_prompt(true),
                 ProjectId::Qemu => qemu_system_prompt(true),
                 ProjectId::Zephyr => zephyr_system_prompt(true),
@@ -1074,6 +1075,17 @@ pub fn series_tip(series_range: Option<&str>) -> Option<&str> {
         .split("..")
         .nth(1)
         .filter(|tip| !tip.is_empty())
+}
+
+/// Reads the cover letter a review payload carries. A missing or null key is
+/// no cover letter. A value that does not parse is logged and dropped, so the
+/// review runs as it would have without one rather than failing over context
+/// the stages can do without.
+pub(crate) fn payload_cover_letter(patchset: &Value) -> Option<crate::cover_letter::CoverLetter> {
+    let value = patchset.get("cover_letter").filter(|v| !v.is_null())?;
+    serde_json::from_value(value.clone())
+        .inspect_err(|e| tracing::warn!("Ignoring a malformed cover letter in the payload: {e}"))
+        .ok()
 }
 
 pub fn build_follow_up_series_context(
@@ -1981,6 +1993,76 @@ mod tests {
         }
     }
 
+    /// The cover letter the daemon puts in the payload reaches the system
+    /// prompt the review opens with; a malformed one is dropped and the
+    /// review runs as it would without one.
+    #[tokio::test]
+    async fn the_worker_gives_the_payload_cover_letter_to_the_review() {
+        async fn opening_prompt(cover_letter: Value) -> String {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let prompts_dir = temp_dir.path().join("prompts");
+            std::fs::create_dir_all(&prompts_dir).unwrap();
+            let config = WorkerConfig {
+                project: ProjectId::Linux,
+                max_input_tokens: 10000,
+                max_interactions: 3,
+                temperature: 0.0,
+                series_range: None,
+                baseline_sha: None,
+                custom_prompt: None,
+                stages: Some(vec!["goal".to_string()]),
+                cheap: false,
+                skip_report: false,
+                report_preexisting: false,
+                related_preexisting: Default::default(),
+                effort: None,
+                use_code_notes: false,
+                code_notes_scope: Default::default(),
+            };
+            let mut worker = Worker::new(
+                std::sync::Arc::new(MockBlockedProvider {
+                    attempts: AtomicUsize::new(0),
+                }),
+                std::sync::Arc::new(crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf())),
+                PromptRegistry::new(prompts_dir),
+                config,
+            );
+            let res = worker
+                .run(
+                    serde_json::json!({
+                        "id": 1,
+                        "patch_index": 1,
+                        "patches": [{"diff": "diff --git a/x.c b/x.c\n+int x;"}],
+                        "cover_letter": cover_letter,
+                    }),
+                    None,
+                )
+                .await
+                .expect("review runs");
+            res.history[0].message.content.clone().unwrap_or_default()
+        }
+
+        let with = opening_prompt(serde_json::json!({
+            "source": "pull_request_description",
+            "text": "Makes x reentrant.",
+        }))
+        .await;
+        assert!(with.contains("=== Series Cover Letter ==="), "{with}");
+        assert!(with.contains("\n| Makes x reentrant.\n"), "{with}");
+
+        for absent in [
+            Value::Null,
+            serde_json::json!({"source": "mailing_list", "text": "Hi"}),
+            serde_json::json!("Makes x reentrant."),
+        ] {
+            let prompt = opening_prompt(absent.clone()).await;
+            assert!(
+                !prompt.contains("Series Cover Letter"),
+                "{absent} is no cover letter: {prompt}"
+            );
+        }
+    }
+
     /// The reference framing must reach the model, and the out-of-tree caveats
     /// must stay away unless a kernel reference is attached -- telling an
     /// in-tree review that lore threads and mainline paths do not apply would
@@ -2099,10 +2181,11 @@ mod tests {
         // references for that project before it gets here; even if one slipped
         // through, the Linux-only blocks must not appear. Rendered directly
         // because the Sashiko stages do not survive the blocked mock provider.
-        let sashiko = sashiko_system_prompt(true).render_for_log(&LinuxPatchReviewState {
-            references: vec![reference("kernel", ReferenceKind::Kernel, "v6.12")],
-            ..Default::default()
-        });
+        let sashiko = crate::workflows::sashiko_patch_review::sashiko_system_prompt(true)
+            .render_for_log(&LinuxPatchReviewState {
+                references: vec![reference("kernel", ReferenceKind::Kernel, "v6.12")],
+                ..Default::default()
+            });
         assert!(
             !sashiko.contains("Out-of-Tree Module"),
             "only the Linux prompt carries the out-of-tree block"

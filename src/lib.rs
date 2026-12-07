@@ -30,6 +30,7 @@ pub mod bug_markdown;
 pub mod bugs_access;
 #[cfg(feature = "server")]
 pub mod compression;
+pub mod cover_letter;
 pub mod db;
 #[cfg(feature = "server")]
 pub mod email_policy;
