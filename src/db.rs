@@ -11555,6 +11555,19 @@ impl Database {
                     )
                     .await?;
 
+                    // The surviving row keeps its own pull request description,
+                    // and takes the merged row's when it has none.
+                    tx.execute(
+                        "UPDATE patchsets
+                            SET mr_body = COALESCE(
+                                    mr_body,
+                                    (SELECT mr_body FROM patchsets WHERE id = ?)
+                                )
+                          WHERE id = ?",
+                        libsql::params![merge_from_id, target_id],
+                    )
+                    .await?;
+
                     // Delete the merged patchset
                     tx.execute(
                         "DELETE FROM patchsets WHERE id = ?",
@@ -12051,6 +12064,41 @@ impl Database {
             }
         }
         Ok(RevisionLookup::from_matches(known, &matches))
+    }
+
+    /// Stores `description` as patchset `id`'s pull request description,
+    /// compressed when large. A missing or blank one changes nothing, so a
+    /// delivery without a description does not erase the stored one.
+    async fn store_patchset_mr_body(&self, id: i64, description: Option<&str>) -> Result<()> {
+        let Some(description) = description.map(str::trim).filter(|d| !d.is_empty()) else {
+            return Ok(());
+        };
+        self.execute(
+            "UPDATE patchsets SET mr_body = ? WHERE id = ?",
+            libsql::params![
+                crate::compression::compress_string_if_needed(description),
+                id
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The pull request description stored for patchset `id`, with a blank
+    /// or missing one as `None`.
+    pub async fn get_patchset_mr_body(&self, id: i64) -> Result<Option<String>> {
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT mr_body FROM patchsets WHERE id = ?",
+                libsql::params![id],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let description = crate::compression::get_compressed_string_opt(&row, 0)?;
+        Ok(description.filter(|text| !text.trim().is_empty()))
     }
 
     /// The newest stored revision of pull request `number` in the
@@ -17340,6 +17388,7 @@ impl Database {
             mr_title,
             mr_number,
             slug,
+            None,
         )
         .await
         .map(|placeholder| placeholder.id)
@@ -17352,6 +17401,11 @@ impl Database {
     /// resubmitted or is already Fetching; any other row is left as it was,
     /// because its patches are already ingested or reviewed. Either way the
     /// pull request's superseded revisions are reconciled again.
+    ///
+    /// `description`, a pull request's description, is stored on the row this
+    /// finds or creates, in the same transaction, including a row left as it
+    /// was, so a rerun of a reviewed head reads the description as it is
+    /// now. A missing or blank one leaves the stored description in place.
     #[allow(clippy::too_many_arguments)]
     pub async fn queue_fetching_patchset(
         &self,
@@ -17363,6 +17417,7 @@ impl Database {
         mr_title: Option<&str>,
         mr_number: Option<i64>,
         slug: Option<&str>,
+        description: Option<&str>,
     ) -> Result<FetchingPlaceholder> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -17600,6 +17655,9 @@ impl Database {
                         )
                         .await?;
                 }
+                // A row left as it was takes the description too, so a rerun
+                // of a reviewed head reads the description as it is now.
+                tx_db.store_patchset_mr_body(id, description).await?;
                 tx.commit().await?;
                 self.reconcile_superseded_pr_patchsets(id, mr_url, mr_number)
                     .await?;
@@ -17620,6 +17678,7 @@ impl Database {
             )
             .await?
             .ok_or_else(|| anyhow::anyhow!("Failed to get patchset ID"))?;
+        tx_db.store_patchset_mr_body(id, description).await?;
         tx.commit().await?;
         self.reconcile_superseded_pr_patchsets(id, mr_url, mr_number)
             .await?;
@@ -21940,7 +21999,7 @@ mod tests {
 
     /// Queues the placeholder `cover` names with no pull request facts.
     async fn queue_placeholder(db: &Database, cover: &str) -> FetchingPlaceholder {
-        db.queue_fetching_patchset(cover, "Fetching", None, None, None, None, None, None)
+        db.queue_fetching_patchset(cover, "Fetching", None, None, None, None, None, None, None)
             .await
             .unwrap()
     }
@@ -21948,9 +22007,12 @@ mod tests {
     /// The subject a re-queue writes, different from queue_placeholder's.
     const REQUEUED_SUBJECT: &str = "Requeued";
 
-    /// Queues the placeholder `cover` names again, with a subject and skip
-    /// filters that differ from queue_placeholder's, so that a test can
-    /// tell from the row whether the call rewrote it.
+    /// The description a re-queue writes; queue_placeholder writes none.
+    const REQUEUED_DESCRIPTION: &str = "Fixes the widget.";
+
+    /// Queues the placeholder `cover` names again, with a subject, skip
+    /// filters and description that differ from queue_placeholder's, so that
+    /// a test can tell from the row whether the call rewrote it.
     async fn requeue_placeholder(db: &Database, cover: &str) -> FetchingPlaceholder {
         let skip = vec!["requeued".to_string()];
         db.queue_fetching_patchset(
@@ -21962,6 +22024,7 @@ mod tests {
             None,
             None,
             None,
+            Some(REQUEUED_DESCRIPTION),
         )
         .await
         .unwrap()
@@ -22000,6 +22063,7 @@ mod tests {
         status: Option<&str>,
     ) {
         let (after, subject, skip_filters) = stored_placeholder_columns(db, id).await;
+        let description = db.get_patchset_mr_body(id).await.unwrap();
         let rewritten = matches!(
             state,
             PlaceholderState::Reset { .. } | PlaceholderState::AlreadyFetching
@@ -22012,10 +22076,20 @@ mod tests {
                 Some(r#"["requeued"]"#),
                 "{status:?}"
             );
+            assert_eq!(
+                description.as_deref(),
+                Some(REQUEUED_DESCRIPTION),
+                "{status:?}"
+            );
         } else {
             assert_eq!(after.as_deref(), status, "{status:?} is left as it was");
             assert_eq!(subject.as_deref(), Some("Fetching"), "{status:?}");
             assert_eq!(skip_filters, None, "{status:?}");
+            assert_eq!(
+                description.as_deref(),
+                Some(REQUEUED_DESCRIPTION),
+                "{status:?}: a kept row takes the description for a rerun"
+            );
         }
     }
 

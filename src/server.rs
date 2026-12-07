@@ -4878,6 +4878,7 @@ pub async fn ingest_forge_pull_request(
             Some(subject),
             Some(metadata.pr_number),
             slug.as_deref(),
+            metadata.pr_body.as_deref(),
         )
         .await
         .map_err(|e| format!("Failed to create placeholder patchset: {}", e))?;
@@ -6139,6 +6140,7 @@ mod tests {
                 pr_title: Some("frob: fix the widget".to_string()),
                 pr_url: Some(format!("https://github.com/{repo}/pull/{number}")),
                 author: Some("dev".to_string()),
+                pr_body: None,
             })
         }
     }
@@ -6375,6 +6377,7 @@ mod tests {
             pr_title: Some("frob: fix".to_string()),
             pr_url: Some("https://github.com/acme/frob/pull/7".to_string()),
             author: Some(author.to_string()),
+            pr_body: Some("Fixes the widget.".to_string()),
         };
 
         let skipped =
@@ -6392,6 +6395,14 @@ mod tests {
         };
         assert_eq!(found, PlaceholderState::Created);
         assert!(fetch_rx.try_recv().is_ok());
+        assert_eq!(
+            db.get_patchset_mr_body(patchset_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Fixes the widget."),
+            "the description is stored with the revision"
+        );
 
         let again = ingest_forge_pull_request(&db, &fetch_tx, "GitHub", metadata("dev"))
             .await
