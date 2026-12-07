@@ -323,6 +323,23 @@ same request is `POST /api/pr/review` with `{"number": 42, "repo":
 "owner/repo", "mode": "review_head" | "rerun_head"}`; it needs the Ingest
 permission, and Review as well for `rerun_head`.
 
+### Addressing a Pull Request Revision
+
+Every push to a pull request is reviewed as its own revision, and the web UI
+and the API (`/api/patchset?id=`, `/api/patch?id=`) open one by any of:
+
+- `<repo>-<N>`: the newest revision. When another push arrives, this name
+  moves to it.
+- `<repo>-<N>-vK`: revision K, the name an older revision takes when a newer
+  one arrives.
+- `<repo>-<N>-<sha>`: the revision whose head commit starts with `<sha>`, 7
+  to 40 hex characters. It keeps naming the same revision after newer
+  pushes, and works for a revision whose fetch failed.
+
+An address of the last form that finds no single revision answers 404 with a
+one-line reason: no revision of that pull request is known, no head starts
+with the prefix, or the prefix starts several heads (give more of the commit).
+
 ## Webhook Payload Reference
 
 Sashiko processes the following fields from GitHub's `pull_request` webhook:

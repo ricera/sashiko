@@ -2011,16 +2011,76 @@ async fn attach_patchset_flags(
     Ok(())
 }
 
+/// A refusal of the patchset routes: its status, and for an address that
+/// found no single revision, a one-line reason sent as the plain text body.
+#[derive(Debug)]
+struct PatchsetRouteError(StatusCode, Option<String>);
+
+/// A refusal compares equal to its bare status when it carries no reason,
+/// as the routes answered before they could carry one.
+impl PartialEq<StatusCode> for PatchsetRouteError {
+    fn eq(&self, status: &StatusCode) -> bool {
+        self.1.is_none() && self.0 == *status
+    }
+}
+
+impl From<StatusCode> for PatchsetRouteError {
+    fn from(status: StatusCode) -> Self {
+        Self(status, None)
+    }
+}
+
+impl axum::response::IntoResponse for PatchsetRouteError {
+    fn into_response(self) -> axum::response::Response {
+        match self.1 {
+            Some(reason) => (self.0, reason).into_response(),
+            None => self.0.into_response(),
+        }
+    }
+}
+
+/// The patchset a slug-shaped id names: the row whose stored slug it is, or
+/// else the pull request revision it addresses as `<repo>-<N>-<sha>`
+/// ([`crate::db::PrRevisionAddress`]). The stored slug comes first, so a
+/// repository itself named like `<repo>-<N>` keeps the meaning of its own
+/// slugs. `Ok(Err(reason))` is a miss, with a one-line reason when the id
+/// was an address; the reason repeats only the validated head prefix, never
+/// the rest of the caller's text.
+async fn patchset_id_by_slug_or_address(
+    db: &Database,
+    id: &str,
+) -> anyhow::Result<Result<i64, Option<String>>> {
+    if let Some(found) = db.find_patchset_id_by_slug(id).await? {
+        return Ok(Ok(found));
+    }
+    let Some(address) = crate::db::PrRevisionAddress::parse(id) else {
+        return Ok(Err(None));
+    };
+    let prefix = &address.head_prefix;
+    Ok(match db.resolve_pr_revision_address(&address).await? {
+        crate::db::RevisionLookup::Found(found) => Ok(found),
+        crate::db::RevisionLookup::UnknownPullRequest => Err(Some(
+            "no revision of that pull request is known".to_string(),
+        )),
+        crate::db::RevisionLookup::NoHeadMatches => Err(Some(format!(
+            "no revision of that pull request has a head starting with {prefix}"
+        ))),
+        crate::db::RevisionLookup::Ambiguous { matches } => Err(Some(format!(
+            "{prefix} starts {matches} heads of that pull request; give more of the commit"
+        ))),
+    })
+}
+
 async fn get_patchset(
     auth: crate::auth::OptionalAuthUser,
     OptionalPrincipal(principal): OptionalPrincipal,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<AppState>>,
     Query(query): Query<PatchQuery>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, PatchsetRouteError> {
     let result = if let Ok(id_val) = query.id.parse::<i64>() {
         if !is_authenticated_reader(&state, &headers, auth.0.as_ref()) {
-            return Err(StatusCode::FORBIDDEN);
+            return Err(StatusCode::FORBIDDEN.into());
         }
         debug!("Fetching details for patchset id: {}", id_val);
         state
@@ -2029,10 +2089,23 @@ async fn get_patchset(
             .await
     } else if query.id.contains('-') && !query.id.contains('@') {
         debug!("Fetching details for patchset slug: {}", query.id);
-        state
-            .db
-            .get_patchset_details_by_slug(&query.id, query.page, query.page_size())
-            .await
+        match patchset_id_by_slug_or_address(&state.db, &query.id).await {
+            Ok(Ok(id)) => {
+                state
+                    .db
+                    .get_patchset_details(id, query.page, query.page_size())
+                    .await
+            }
+            Ok(Err(None)) => Ok(None),
+            Ok(Err(Some(reason))) => {
+                debug!(
+                    "Patchset address {:?} found no revision: {}",
+                    query.id, reason
+                );
+                return Err(PatchsetRouteError(StatusCode::NOT_FOUND, Some(reason)));
+            }
+            Err(e) => Err(e),
+        }
     } else {
         debug!("Fetching details for patchset msgid: {}", query.id);
         state
@@ -2060,11 +2133,11 @@ async fn get_patchset(
         }
         Ok(None) => {
             debug!("Patchset not found: {}", query.id);
-            Err(StatusCode::NOT_FOUND)
+            Err(StatusCode::NOT_FOUND.into())
         }
         Err(e) => {
             error!("Database error: {}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into())
         }
     }
 }
@@ -2150,10 +2223,10 @@ async fn get_patchset_summary(
     headers: axum::http::HeaderMap,
     State(state): State<Arc<AppState>>,
     Query(query): Query<PatchQuery>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, PatchsetRouteError> {
     let result = if let Ok(id_val) = query.id.parse::<i64>() {
         if !is_authenticated_reader(&state, &headers, auth.0.as_ref()) {
-            return Err(StatusCode::FORBIDDEN);
+            return Err(StatusCode::FORBIDDEN.into());
         }
         debug!("Fetching summary for patchset id: {}", id_val);
         state
@@ -2162,10 +2235,23 @@ async fn get_patchset_summary(
             .await
     } else if query.id.contains('-') && !query.id.contains('@') {
         debug!("Fetching summary for patchset slug: {}", query.id);
-        state
-            .db
-            .get_patchset_summary_by_slug(&query.id, query.page, query.page_size())
-            .await
+        match patchset_id_by_slug_or_address(&state.db, &query.id).await {
+            Ok(Ok(id)) => {
+                state
+                    .db
+                    .get_patchset_summary(id, query.page, query.page_size())
+                    .await
+            }
+            Ok(Err(None)) => Ok(None),
+            Ok(Err(Some(reason))) => {
+                debug!(
+                    "Patchset address {:?} found no revision: {}",
+                    query.id, reason
+                );
+                return Err(PatchsetRouteError(StatusCode::NOT_FOUND, Some(reason)));
+            }
+            Err(e) => Err(e),
+        }
     } else {
         debug!("Fetching summary for patchset msgid: {}", query.id);
         state
@@ -2193,11 +2279,11 @@ async fn get_patchset_summary(
         }
         Ok(None) => {
             debug!("Patchset not found: {}", query.id);
-            Err(StatusCode::NOT_FOUND)
+            Err(StatusCode::NOT_FOUND.into())
         }
         Err(e) => {
             error!("Database error: {}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into())
         }
     }
 }
@@ -5957,6 +6043,62 @@ mod tests {
 
     fn message_json(role: &str, content: &str) -> String {
         serde_json::json!({ "role": role, "content": content }).to_string()
+    }
+
+    /// Both patchset routes open a pull request revision by its head
+    /// commit, say in one line why an address found no single revision, and
+    /// keep a stored slug's meaning over an address of the same shape.
+    #[tokio::test]
+    async fn test_patchset_routes_open_a_revision_by_its_head() {
+        let (addr, db, token) = serve_activity(crate::activity::ActivityRegistry::new()).await;
+        let queue = |head: String, slug: &'static str| {
+            let db = db.clone();
+            async move {
+                db.create_fetching_patchset(
+                    &format!("mr-7-{}..{head}@sashiko.local", "a".repeat(40)),
+                    "Fetching PR",
+                    None,
+                    None,
+                    Some("https://github.com/acme/frob/pull/7"),
+                    Some("t"),
+                    Some(7),
+                    Some(slug),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let v1 = queue("b".repeat(40), "frob-7").await;
+        let v2 = queue("c".repeat(40), "frob-7").await;
+        for route in ["patchset", "patch"] {
+            let body = get_json(addr, &token, &format!("/api/{route}?id=frob-7-bbbbbbb")).await;
+            assert_eq!(body["id"], v1, "{route}: {body}");
+            let body = get_json(addr, &token, &format!("/api/{route}?id=frob-7")).await;
+            assert_eq!(body["id"], v2, "{route}: the bare slug is the newest");
+
+            for (id, reason) in [
+                ("frob-7-0000000", "has a head starting with 0000000"),
+                (
+                    "frob-9-bbbbbbb",
+                    "no revision of that pull request is known",
+                ),
+            ] {
+                let resp = reqwest::Client::new()
+                    .get(format!("http://{addr}/api/{route}?id={id}"))
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{route} {id}");
+                let text = resp.text().await.unwrap();
+                assert!(text.contains(reason), "{route} {id}: {text}");
+            }
+        }
+
+        // A row whose stored slug has an address's shape keeps it.
+        let literal = queue("d".repeat(40), "frob-7-bbbbbbb").await;
+        let body = get_json(addr, &token, "/api/patchset?id=frob-7-bbbbbbb").await;
+        assert_eq!(body["id"], literal);
     }
 
     /// Stands in for GitHub: answers pull request N of any repository with

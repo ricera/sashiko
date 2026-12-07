@@ -166,6 +166,172 @@ pub struct FetchingPlaceholder {
     pub state: PlaceholderState,
 }
 
+/// The base and head of a pull request revision, from its cover letter id.
+///
+/// A revision is queued as the placeholder `mr-{N}-{base}..{head}@sashiko.local`,
+/// which stays its cover letter id after ingestion, so a revision whose fetch
+/// failed or was cancelled still has its head. When a newer push supersedes a
+/// revision with the same range, its id is archived as
+/// `superseded-{id}-{placeholder}`, which is read the same way. Only those
+/// forms, with two full commit ids and N equal to `mr_number`, give `Some`.
+#[cfg(feature = "server")]
+pub fn pr_revision_range(
+    cover_id: &str,
+    mr_number: i64,
+) -> Option<(crate::baseline::CommitId, crate::baseline::CommitId)> {
+    let id = cover_id.trim_matches(|c| c == '<' || c == '>');
+    let id = match id.strip_prefix("superseded-") {
+        Some(rest) => {
+            let (row, placeholder) = rest.split_once('-')?;
+            if row.is_empty() || !row.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            placeholder
+        }
+        None => id,
+    };
+    let range = id
+        .strip_suffix("@sashiko.local")?
+        .strip_prefix(&format!("mr-{mr_number}-"))?;
+    let (base, head) = range.split_once("..")?;
+    Some((
+        crate::baseline::CommitId::parse(base)?,
+        crate::baseline::CommitId::parse(head)?,
+    ))
+}
+
+/// The fewest hex characters of a head commit an address may give. Fewer
+/// would match too many commits to name one revision.
+#[cfg(feature = "server")]
+const MIN_HEAD_PREFIX_LEN: usize = 7;
+
+/// An address of one pull request revision, `<repo>-<N>-<sha>`, where
+/// `<sha>` is 7 to 40 hex characters at the start of the revision's head
+/// commit.
+///
+/// The address is lookup-only: no stored slug has this form, so it keeps
+/// naming its revision after slug rotation hands `<repo>-<N>` to a newer
+/// one. The address is the caller's text, so only this exact shape is
+/// accepted, and the head prefix is the only part of it a reply repeats.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrRevisionAddress {
+    /// The repository name, as slugs carry it, without its owner.
+    pub repo: String,
+    /// The pull request number, above zero.
+    pub number: i64,
+    /// The start of the head commit, in lower case.
+    pub head_prefix: String,
+}
+
+#[cfg(feature = "server")]
+impl PrRevisionAddress {
+    /// Reads an address from the right: the last `-` segment is the head
+    /// prefix, the one before it the number, and what remains the
+    /// repository name. Anything else is `None`.
+    pub fn parse(id: &str) -> Option<Self> {
+        let (rest, head_prefix) = id.rsplit_once('-')?;
+        let (repo, number) = rest.rsplit_once('-')?;
+        let is_head_prefix = (MIN_HEAD_PREFIX_LEN..=40).contains(&head_prefix.len())
+            && head_prefix.bytes().all(|b| b.is_ascii_hexdigit());
+        let canonical_number = !number.is_empty()
+            && !number.starts_with('0')
+            && number.bytes().all(|b| b.is_ascii_digit());
+        if repo.is_empty() || !is_head_prefix || !canonical_number {
+            return None;
+        }
+        Some(Self {
+            repo: repo.to_string(),
+            number: number.parse().ok()?,
+            head_prefix: head_prefix.to_ascii_lowercase(),
+        })
+    }
+
+    /// Whether the slug stored on row `row_id` is one of this pull
+    /// request's. Only the shapes the enqueue paths and slug rotation write
+    /// are accepted: `<repo>-<N>`, which the newest revision holds,
+    /// `<repo>-<N>-v<ver>`, which rotation gives an older one, and
+    /// `<repo>-<N>-v<ver>-<row_id>`, rotation's fallback when that slug is
+    /// taken. A looser test such as "starts with `<repo>-<N>-v`" would also
+    /// accept `frob-7-viewer-7`, the slug of PR 7 of a repository named
+    /// `frob-7-viewer`. The test is made here rather than with LIKE, because
+    /// a repository name may hold `_`.
+    fn owns_slug(&self, slug: &str, row_id: i64) -> bool {
+        let bare = format!("{}-{}", self.repo, self.number);
+        let Some(rest) = slug.strip_prefix(&bare) else {
+            return false;
+        };
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(rotated) = rest.strip_prefix("-v") else {
+            return false;
+        };
+        let (version, fallback_id) = match rotated.split_once('-') {
+            Some((version, id)) => (version, Some(id)),
+            None => (rotated, None),
+        };
+        let is_version = !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit());
+        is_version && fallback_id.is_none_or(|id| id == row_id.to_string())
+    }
+
+    /// Whether row `row_id`, with its stored `slug` and `mr_url`, is a
+    /// revision of this pull request: its slug is one of the pull request's
+    /// ([`Self::owns_slug`]), and when it has a pull request URL, the
+    /// repository name [`crate::forge::extract_repo_name_from_mr_url`]
+    /// reads from it is the address's. The slug alone cannot settle that:
+    /// `frob-7-v2-7`, frob PR 7's rotation fallback on row 7, is also the
+    /// bare slug of PR 7 of a repository named `frob-7-v2`. A URL that names
+    /// no repository matches no address; only a row with no URL is judged by
+    /// its slug alone.
+    fn owns_row(&self, slug: &str, mr_url: Option<&str>, row_id: i64) -> bool {
+        let in_repo = mr_url.is_none_or(|url| {
+            crate::forge::extract_repo_name_from_mr_url(url).as_deref() == Some(self.repo.as_str())
+        });
+        in_repo && self.owns_slug(slug, row_id)
+    }
+}
+
+/// What a [`PrRevisionAddress`] found.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevisionLookup {
+    /// The patchset of the one revision whose head starts with the prefix.
+    Found(i64),
+    /// No revision of `<repo>-<N>` is known.
+    UnknownPullRequest,
+    /// The pull request is known; no revision's head starts with the prefix.
+    NoHeadMatches,
+    /// More than one head commit starts with the prefix.
+    Ambiguous { matches: usize },
+}
+
+#[cfg(feature = "server")]
+impl RevisionLookup {
+    /// Decides the lookup from whether any revision of the pull request is
+    /// known, and the head and patchset of each revision whose head starts
+    /// with the prefix.
+    ///
+    /// Two revisions can share a head: one asked for again after the base
+    /// branch moved gets a new placeholder for the same head. Giving more of
+    /// the commit could never tell them apart, so heads are counted, not
+    /// rows, and of one head's rows the newest is the one found.
+    fn from_matches(known: bool, matches: &[(crate::baseline::CommitId, i64)]) -> Self {
+        let heads = matches
+            .iter()
+            .map(|(head, _)| head.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let newest = matches.iter().map(|&(_, id)| id).max();
+        match (newest, heads) {
+            (Some(id), 1) => Self::Found(id),
+            (Some(_), _) => Self::Ambiguous { matches: heads },
+            (None, _) if known => Self::NoHeadMatches,
+            (None, _) => Self::UnknownPullRequest,
+        }
+    }
+}
+
 /// The patchset statuses an embargo holds back and releases when it ends, as
 /// an SQL list for `status IN` tests. They are the finished reviews that
 /// [`shown_under_embargo`] masks as Embargoed, and a test below checks that
@@ -11844,6 +12010,49 @@ impl Database {
         }
     }
 
+    /// Finds the one revision of a pull request whose head commit starts
+    /// with the address's prefix.
+    ///
+    /// The candidates are the rows with the address's number that are
+    /// revisions of that pull request (see [`PrRevisionAddress::owns_row`]),
+    /// and each one's head comes from its cover letter id through
+    /// [`pr_revision_range`]. The number is bound as an integer and the name
+    /// and prefix are compared here, so no part of the address reaches SQL
+    /// as text.
+    pub async fn resolve_pr_revision_address(
+        &self,
+        address: &PrRevisionAddress,
+    ) -> Result<RevisionLookup> {
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT id, slug, cover_letter_message_id, mr_url
+                 FROM patchsets WHERE mr_number = ?",
+                libsql::params![address.number],
+            )
+            .await?;
+        let mut known = false;
+        let mut matches = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let id: i64 = row.get(0)?;
+            let mr_url = get_optional_text(&row, 3)?;
+            let owned = get_optional_text(&row, 1)?
+                .is_some_and(|slug| address.owns_row(&slug, mr_url.as_deref(), id));
+            if !owned {
+                continue;
+            }
+            known = true;
+            let head = get_optional_text(&row, 2)?
+                .and_then(|cover| pr_revision_range(&cover, address.number))
+                .map(|(_, head)| head)
+                .filter(|head| head.as_str().starts_with(&address.head_prefix));
+            if let Some(head) = head {
+                matches.push((head, id));
+            }
+        }
+        Ok(RevisionLookup::from_matches(known, &matches))
+    }
+
     /// The newest stored revision of pull request `number` in the
     /// repository `mr_url` names: its patchset id, slug and status. At most
     /// the 200 newest rows of the number are read, the limit the
@@ -21363,6 +21572,318 @@ mod tests {
         assert_eq!(
             db.rerun_patchset_when(-1, reviewed_only).await.unwrap(),
             Err(None)
+        );
+    }
+
+    /// Only the placeholder form, with two full commit ids and the row's own
+    /// number, names a base and a head; so does the archived form of a
+    /// superseded revision.
+    #[test]
+    fn pr_revision_range_reads_only_a_full_placeholder() {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let full = format!("mr-7-{base}..{head}@sashiko.local");
+        for cover in [
+            full.clone(),
+            format!("<{full}>"),
+            format!("superseded-12-{full}"),
+        ] {
+            let (got_base, got_head) = pr_revision_range(&cover, 7).unwrap();
+            assert_eq!(
+                (got_base.as_str(), got_head.as_str()),
+                (&*base, &*head),
+                "{cover}"
+            );
+        }
+
+        let short = &head[..8];
+        for (cover, number) in [
+            (format!("mr-7-{base}..{short}@sashiko.local"), 7),
+            (format!("mr-7-{base}..{}@sashiko.local", "B".repeat(40)), 7),
+            // A row stored before placeholders carried the suffix.
+            (format!("mr-7-{base}..{head}"), 7),
+            (full.clone(), 8),
+            (format!("{head}@sashiko.local"), 7),
+            (format!("mr-7-{head}@sashiko.local"), 7),
+            (format!("mr-7-{base}..{head}..{head}@sashiko.local"), 7),
+            (format!("superseded--{full}"), 7),
+            (format!("superseded-x-{full}"), 7),
+        ] {
+            assert_eq!(
+                pr_revision_range(&cover, number),
+                None,
+                "{cover} as #{number}"
+            );
+        }
+    }
+
+    #[test]
+    fn pr_revision_address_parses() {
+        let address = |repo: &str, number: i64, head_prefix: &str| PrRevisionAddress {
+            repo: repo.to_string(),
+            number,
+            head_prefix: head_prefix.to_string(),
+        };
+        let forty = "0123456789abcdef0123456789abcdef01234567";
+        for (id, parsed) in [
+            ("driver-b-27-3422a31b", address("driver-b", 27, "3422a31b")),
+            (&*format!("widget-7-{forty}"), address("widget", 7, forty)),
+            ("widget-7-ABCDEF0", address("widget", 7, "abcdef0")),
+            ("repo-12-1234567", address("repo", 12, "1234567")),
+        ] {
+            assert_eq!(PrRevisionAddress::parse(id), Some(parsed), "{id}");
+        }
+        for id in [
+            "widget-7-abcdef",
+            &*format!("widget-7-{forty}8"),
+            "widget-7-abcdefg",
+            "widget-0-abcdef0",
+            "widget-07-abcdef0",
+            "-7-abcdef0",
+            "7-abcdef0",
+            "driver-b-27-v2",
+            "widget-7",
+            "widget-99999999999999999999-abcdef0",
+        ] {
+            assert_eq!(PrRevisionAddress::parse(id), None, "{id}");
+        }
+    }
+
+    /// Queues the revision of PR `number` of acme/`repo` whose base and head
+    /// are `base` and `head` repeated, under the slug both enqueue paths
+    /// give it, and returns its patchset.
+    async fn queue_revision(db: &Database, repo: &str, number: i64, base: char, head: &str) -> i64 {
+        let base = base.to_string().repeat(40);
+        db.create_fetching_patchset(
+            &format!("mr-{number}-{base}..{head}@sashiko.local"),
+            "Fetching PR",
+            None,
+            None,
+            Some(&format!("https://github.com/acme/{repo}/pull/{number}")),
+            Some("Fix the frobnicator"),
+            Some(number),
+            Some(&format!("{repo}-{number}")),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn resolve(db: &Database, id: &str) -> RevisionLookup {
+        let address = PrRevisionAddress::parse(id).unwrap();
+        db.resolve_pr_revision_address(&address).await.unwrap()
+    }
+
+    /// Once a newer revision takes the bare slug, the older one is still
+    /// opened by its head prefix, and the stored slugs keep their meaning.
+    #[tokio::test]
+    async fn a_head_prefix_finds_its_revision_after_rotation() {
+        let db = setup_db().await;
+        let v1 = queue_revision(&db, "frob", 7, 'a', &"b".repeat(40)).await;
+        let v2 = queue_revision(&db, "frob", 7, 'a', &"c".repeat(40)).await;
+
+        assert_eq!(
+            resolve(&db, "frob-7-bbbbbbb").await,
+            RevisionLookup::Found(v1)
+        );
+        assert_eq!(
+            resolve(&db, "frob-7-cccccccc").await,
+            RevisionLookup::Found(v2)
+        );
+        assert_eq!(
+            db.find_patchset_id_by_slug("frob-7").await.unwrap(),
+            Some(v2)
+        );
+        assert_eq!(
+            db.find_patchset_id_by_slug("frob-7-v1").await.unwrap(),
+            Some(v1)
+        );
+    }
+
+    /// The head comes from the placeholder, so a revision whose fetch
+    /// failed before any patch arrived is still found.
+    #[tokio::test]
+    async fn a_failed_revision_is_still_addressable() {
+        let db = setup_db().await;
+        let id = queue_revision(&db, "frob", 7, 'a', &"b".repeat(40)).await;
+        db.conn
+            .execute(
+                "UPDATE patchsets SET status = 'Failed' WHERE id = ?",
+                libsql::params![id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve(&db, "frob-7-bbbbbbb").await,
+            RevisionLookup::Found(id)
+        );
+    }
+
+    /// A head prefix finds nothing under another number or another
+    /// repository name, even one whose name ends like it.
+    #[tokio::test]
+    async fn the_address_stays_inside_its_pull_request() {
+        let db = setup_db().await;
+        queue_revision(&db, "frob", 7, 'a', &"b".repeat(40)).await;
+        queue_revision(&db, "frob", 8, 'a', &"c".repeat(40)).await;
+
+        assert_eq!(
+            resolve(&db, "frob-8-bbbbbbb").await,
+            RevisionLookup::NoHeadMatches
+        );
+        assert_eq!(
+            resolve(&db, "frob-9-bbbbbbb").await,
+            RevisionLookup::UnknownPullRequest
+        );
+        for other in ["widget-7-bbbbbbb", "rob-7-bbbbbbb", "x-frob-7-bbbbbbb"] {
+            assert_eq!(
+                resolve(&db, other).await,
+                RevisionLookup::UnknownPullRequest,
+                "{other}"
+            );
+        }
+
+        // PR 7 of a repository whose name starts with `frob-7-v` stores the
+        // slug frob-7-viewer-7, which is not one of frob PR 7's.
+        let viewer = "d".repeat(40);
+        queue_revision(&db, "frob-7-viewer", 7, 'a', &viewer).await;
+        assert_eq!(
+            resolve(&db, "frob-7-ddddddd").await,
+            RevisionLookup::NoHeadMatches
+        );
+        assert_eq!(
+            resolve(&db, "frob-9-ddddddd").await,
+            RevisionLookup::UnknownPullRequest
+        );
+        queue_revision(&db, "frob-9-viewer", 9, 'a', &viewer).await;
+        assert_eq!(
+            resolve(&db, "frob-9-ddddddd").await,
+            RevisionLookup::UnknownPullRequest
+        );
+    }
+
+    /// A pull request owns its bare slug and the slugs rotation writes, the
+    /// fallback only with the row's own id, and nothing else that merely
+    /// starts with its bare slug.
+    #[test]
+    fn a_pull_request_owns_only_the_slugs_rotation_writes() {
+        let address = PrRevisionAddress::parse("frob-7-abcdef0").unwrap();
+        for owned in ["frob-7", "frob-7-v1", "frob-7-v12", "frob-7-v2-41"] {
+            assert!(address.owns_slug(owned, 41), "{owned}");
+        }
+        for other in [
+            "frob-7-viewer-7",
+            "frob-7-v",
+            "frob-7-v2-7",
+            "frob-7-v2-",
+            "frob-7-v2-41-v1",
+            "frob-7-vx",
+            "frob-70",
+            "frob-7v1",
+            "frob-8",
+        ] {
+            assert!(!address.owns_slug(other, 41), "{other}");
+        }
+    }
+
+    /// A prefix two heads share is ambiguous, more of the commit picks one,
+    /// and a head queued twice (its base moved) is one revision, found at
+    /// its newest row.
+    #[tokio::test]
+    async fn an_ambiguous_prefix_counts_heads_not_rows() {
+        let db = setup_db().await;
+        let first = format!("abcdef1{}", "1".repeat(33));
+        let second = format!("abcdef1{}", "2".repeat(33));
+        let v1 = queue_revision(&db, "frob", 7, 'a', &first).await;
+        queue_revision(&db, "frob", 7, 'a', &second).await;
+        assert_eq!(
+            resolve(&db, "frob-7-abcdef1").await,
+            RevisionLookup::Ambiguous { matches: 2 }
+        );
+        assert_eq!(
+            resolve(&db, "frob-7-abcdef11").await,
+            RevisionLookup::Found(v1)
+        );
+
+        let rebased_base = queue_revision(&db, "frob", 7, 'e', &first).await;
+        assert!(rebased_base > v1);
+        assert_eq!(
+            resolve(&db, &format!("frob-7-{first}")).await,
+            RevisionLookup::Found(rebased_base)
+        );
+    }
+
+    /// A row is a revision of the pull request only when its URL, if it has
+    /// one, names the address's repository: PR 7 of a repository named
+    /// frob-7-v2, stored at id 7, has the bare slug frob-7-v2-7, which has
+    /// the shape of frob PR 7's rotation fallback on that row.
+    #[tokio::test]
+    async fn a_revision_address_stays_inside_its_repository() {
+        let db = setup_db().await;
+        let shared = |tail: char| format!("abcdef9{}", tail.to_string().repeat(33));
+        let mut frob = None;
+        let mut other = None;
+        // Fill ids so that the other repository's row lands at id 7.
+        for n in 1..=7 {
+            let id = if n == 1 {
+                let id = queue_revision(&db, "frob", 7, 'a', &shared('f')).await;
+                frob = Some(id);
+                id
+            } else if n == 7 {
+                let id = queue_revision(&db, "frob-7-v2", 7, 'a', &shared('e')).await;
+                other = Some(id);
+                id
+            } else {
+                queue_revision(&db, "filler", n, 'a', &"1".repeat(40)).await
+            };
+            assert_eq!(id, n);
+        }
+        let (frob, other) = (frob.unwrap(), other.unwrap());
+        assert_eq!(
+            db.find_patchset_id_by_slug("frob-7-v2-7").await.unwrap(),
+            Some(other)
+        );
+        assert_eq!(
+            resolve(&db, "frob-7-abcdef9e").await,
+            RevisionLookup::NoHeadMatches
+        );
+        assert_eq!(
+            resolve(&db, "frob-7-abcdef9").await,
+            RevisionLookup::Found(frob)
+        );
+
+        let address = PrRevisionAddress::parse("frob-7-abcdef0").unwrap();
+        let url = |repo: &str| format!("https://github.com/acme/{repo}/pull/7");
+        assert!(address.owns_row("frob-7", Some(&url("frob")), 3));
+        assert!(!address.owns_row("frob-7", Some(&url("widget")), 3));
+        assert!(!address.owns_row("frob-7", Some("https://example.org/x"), 3));
+        assert!(address.owns_row("frob-7", None, 3));
+    }
+
+    /// A push that goes back to an earlier head archives the older row's
+    /// cover id as superseded-<id>-...; both rows carry the head, which is
+    /// one revision, found at its newest row.
+    #[tokio::test]
+    async fn a_superseded_revision_shares_its_head_with_the_repush() {
+        let db = setup_db().await;
+        let a = "a".repeat(40);
+        let first = queue_revision(&db, "frob", 7, 'a', &"b".repeat(40)).await;
+        queue_revision(&db, "frob", 7, 'a', &"c".repeat(40)).await;
+        let again = queue_revision(&db, "frob", 7, 'a', &"b".repeat(40)).await;
+        assert_ne!(again, first, "the re-push is a new revision");
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT cover_letter_message_id FROM patchsets WHERE id = ?",
+                libsql::params![first],
+            )
+            .await
+            .unwrap();
+        let cover: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        assert!(cover.starts_with("superseded-"), "{cover}");
+        assert!(cover.contains(&a), "{cover}");
+        assert_eq!(
+            resolve(&db, "frob-7-bbbbbbb").await,
+            RevisionLookup::Found(again)
         );
     }
 
