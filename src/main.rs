@@ -1768,6 +1768,14 @@ async fn run_daemon(
         local_token,
         email_worker_heartbeat: email_worker_heartbeat.clone(),
         activity: activity.clone(),
+        pr_lookup: Some(std::sync::Arc::new(
+            sashiko::forge::GitHubPullRequestLookup::new(
+                reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(30))
+                    .build()?,
+                settings.forge.clone(),
+            ),
+        )),
     };
     let api_handle = tokio::spawn(async move {
         if let Err(e) =

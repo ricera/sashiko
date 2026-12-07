@@ -1089,6 +1089,100 @@ fn is_pull_request_url(url: &str, repo: &str, number: i64) -> bool {
             .eq_ignore_ascii_case(&format!("/{repo}/pull/{number}"))
 }
 
+/// The GitHub repositories (`owner/name`) the forge settings name: the
+/// valid entries of `forge.repos`, de-duplicated without case, or, when it
+/// is empty, the repository the `origin` remote of `repo_path` points at.
+/// Empty when the provider is set and is not GitHub. Shared by the poller
+/// and by reviewing a pull request by number, so both serve the same list.
+pub async fn resolve_github_repos(
+    settings: &crate::settings::ForgeSettings,
+    repo_path: Option<&std::path::Path>,
+) -> Vec<String> {
+    if settings
+        .provider
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty() && !p.trim().eq_ignore_ascii_case("github"))
+    {
+        return Vec::new();
+    }
+
+    if !settings.repos.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(settings.repos.len());
+        for raw in &settings.repos {
+            match normalize_github_repo_slug(raw) {
+                Some(slug) => {
+                    if seen.insert(slug.to_ascii_lowercase()) {
+                        out.push(slug);
+                    }
+                }
+                None => {
+                    tracing::warn!("Ignoring invalid forge.repos entry: {}", loggable(raw));
+                }
+            }
+        }
+        return out;
+    }
+
+    if let Some(repo_path) = repo_path
+        && let Some(detected) = detect_github_repo_from_git_dir(repo_path).await
+    {
+        return vec![detected];
+    }
+
+    Vec::new()
+}
+
+/// Looks a pull request up by number, behind a trait so the server holds
+/// it in its state and tests can stand in for GitHub.
+#[async_trait::async_trait]
+pub trait PullRequestLookup: Send + Sync {
+    async fn look_up(&self, repo: &str, number: i64) -> Result<ForgeMetadata, PrLookupError>;
+}
+
+/// The lookup a router built without a daemon behind it holds: it asks
+/// nothing, so no test can reach GitHub.
+pub struct NoPullRequestLookup;
+
+#[async_trait::async_trait]
+impl PullRequestLookup for NoPullRequestLookup {
+    async fn look_up(&self, _repo: &str, _number: i64) -> Result<ForgeMetadata, PrLookupError> {
+        Err(PrLookupError::Unavailable(
+            "this server has no pull request lookup".to_string(),
+        ))
+    }
+}
+
+/// Looks pull requests up on github.com with [`get_github_pull_request`],
+/// authenticated as the poller is ([`resolve_optional_github_token`]).
+pub struct GitHubPullRequestLookup {
+    client: reqwest::Client,
+    api_base: String,
+    settings: crate::settings::ForgeSettings,
+}
+
+impl GitHubPullRequestLookup {
+    pub fn new(client: reqwest::Client, settings: crate::settings::ForgeSettings) -> Self {
+        Self {
+            client,
+            api_base: GITHUB_API_BASE.to_string(),
+            settings,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PullRequestLookup for GitHubPullRequestLookup {
+    async fn look_up(&self, repo: &str, number: i64) -> Result<ForgeMetadata, PrLookupError> {
+        let token =
+            resolve_optional_github_token(&self.client, &self.api_base, &self.settings).await;
+        get_github_pull_request(&self.client, &self.api_base, repo, number, token.as_deref()).await
+    }
+}
+
+/// GitHub's REST API base.
+pub const GITHUB_API_BASE: &str = "https://api.github.com";
+
 /// Summary and findings for one commit in a pull request series.
 #[derive(Debug, Clone)]
 pub struct PatchReviewSummaryItem {

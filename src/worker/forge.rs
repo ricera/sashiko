@@ -15,7 +15,6 @@
 use crate::db::Database;
 use crate::fetcher::FetchRequest;
 use crate::settings::ForgeSettings;
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +22,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
-const GITHUB_API_BASE: &str = "https://api.github.com";
+use crate::forge::GITHUB_API_BASE;
 const MAX_GITHUB_POLL_PAGES: u32 = 5;
 const GITHUB_POLL_PER_PAGE: u32 = 50;
 
@@ -169,43 +168,7 @@ impl ForgeWorker {
     }
 
     pub async fn resolve_polled_github_repos(&self) -> Vec<String> {
-        if self
-            .settings
-            .provider
-            .as_deref()
-            .is_some_and(|p| !p.trim().is_empty() && !p.trim().eq_ignore_ascii_case("github"))
-        {
-            return Vec::new();
-        }
-
-        if !self.settings.repos.is_empty() {
-            let mut seen = HashSet::new();
-            let mut out = Vec::with_capacity(self.settings.repos.len());
-            for raw in &self.settings.repos {
-                match crate::forge::normalize_github_repo_slug(raw) {
-                    Some(slug) => {
-                        if seen.insert(slug.to_ascii_lowercase()) {
-                            out.push(slug);
-                        }
-                    }
-                    None => {
-                        warn!(
-                            "Ignoring invalid forge.repos entry: {}",
-                            crate::forge::loggable(raw)
-                        );
-                    }
-                }
-            }
-            return out;
-        }
-
-        if let Some(ref repo_path) = self.repo_path
-            && let Some(detected) = crate::forge::detect_github_repo_from_git_dir(repo_path).await
-        {
-            return vec![detected];
-        }
-
-        Vec::new()
+        crate::forge::resolve_github_repos(&self.settings, self.repo_path.as_deref()).await
     }
 
     pub async fn poll_github_repos_once(&self, client: &reqwest::Client) -> usize {

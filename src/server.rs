@@ -667,6 +667,10 @@ pub struct ServerOptions {
     /// with nothing reporting, which is what a router built without a daemon
     /// behind it should serve.
     pub activity: Arc<crate::activity::ActivityRegistry>,
+    /// How `/api/pr/review` looks a pull request up by number. `None`, the
+    /// default, asks nothing ([`crate::forge::NoPullRequestLookup`]), so a
+    /// router built without a daemon behind it never reaches GitHub.
+    pub pr_lookup: Option<Arc<dyn crate::forge::PullRequestLookup>>,
 }
 
 type StateGaugeRows = Vec<(String, std::collections::BTreeMap<String, String>, i64)>;
@@ -685,6 +689,7 @@ pub struct AppState {
     pub local_token: Option<crate::auth::LocalToken>,
     pub email_worker_heartbeat: Option<Arc<std::sync::atomic::AtomicI64>>,
     pub activity: Arc<crate::activity::ActivityRegistry>,
+    pub pr_lookup: Arc<dyn crate::forge::PullRequestLookup>,
     pub sign_in_link_rate_limiter: SignInLinkRateLimiter,
     stats_timeline_cache: AsyncMapCache<Option<i64>, serde_json::Value>,
     stats_reviews_cache: AsyncCache<serde_json::Value>,
@@ -1030,6 +1035,9 @@ pub fn build_router(
         local_token: options.local_token,
         email_worker_heartbeat: options.email_worker_heartbeat,
         activity: options.activity,
+        pr_lookup: options
+            .pr_lookup
+            .unwrap_or_else(|| Arc::new(crate::forge::NoPullRequestLookup)),
         sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
         stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
         stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),
@@ -1135,6 +1143,7 @@ pub fn build_router(
             post(create_auth_token).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/patchset/rerun", post(rerun_patchset))
+        .route("/api/pr/review", post(review_pull_request))
         .route(
             "/api/patchset/release-embargo",
             post(release_patchset_embargo),
@@ -4393,6 +4402,317 @@ async fn forge_webhook(
     })))
 }
 
+/// A refusal of `/api/pr/review`: its status and one line for the operator.
+type PrReviewRefusal = (StatusCode, String);
+
+/// Reviews a pull request by its number: looks up its current head on
+/// GitHub and queues that revision through [`ingest_forge_pull_request`], as
+/// the webhook and the poller do, then says what that found. With
+/// [`PrReviewMode::RerunHead`] a head that already finished is reviewed
+/// again.
+///
+/// The number belongs to one of the repositories [`crate::forge::resolve_github_repos`]
+/// names, the list the poller serves; a request naming another is refused.
+/// The reply names the pull request by number and short head only, never by
+/// its title, which is the forge's text.
+async fn review_pull_request(
+    auth: crate::auth::OptionalAuthUser,
+    headers: axum::http::HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<crate::api::PrReviewRequest>,
+) -> Result<Json<crate::api::PrReviewResponse>, PrReviewRefusal> {
+    authorize_pr_review(&state, &headers, auth.0.as_ref(), request.mode)?;
+    let repo = pr_review_repository(&state, &request).await?;
+    let number = request.number;
+    let metadata = match state.pr_lookup.look_up(&repo, number).await {
+        Ok(metadata) => metadata,
+        Err(err) => return Err(unresolved_pull_request(&state, &repo, number, &err).await),
+    };
+    let head = metadata.head_sha.clone();
+    let pr_url = metadata
+        .pr_url
+        .clone()
+        .unwrap_or_else(|| format!("https://github.com/{repo}/pull/{number}"));
+    let outcome = ingest_forge_pull_request(&state.db, &state.fetch_sender, "GitHub", metadata)
+        .await
+        .map_err(|e| {
+            error!("{}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not queue PR #{number} of {repo}"),
+            )
+        })?;
+    let short = &head[..12.min(head.len())];
+    let (outcome, patchset_id, message) =
+        pr_review_result(&state, &repo, number, short, &pr_url, request.mode, outcome).await?;
+    info!("PR review by number: {}", message);
+    Ok(Json(crate::api::PrReviewResponse {
+        outcome,
+        patchset_id,
+        repo,
+        number,
+        head,
+        message,
+    }))
+}
+
+/// Refuses a request to review a pull request by number on a read-only
+/// server, or from a caller missing a permission `mode` needs. Reviewing the
+/// head ingests its patches, so it needs Ingest; a rerun is what
+/// /api/patchset/rerun does, so it needs Review as well, or an Ingest-only
+/// caller could rerun any review by naming its pull request.
+fn authorize_pr_review(
+    state: &Arc<AppState>,
+    headers: &axum::http::HeaderMap,
+    auth: Option<&crate::auth::AuthUser>,
+    mode: crate::api::PrReviewMode,
+) -> Result<(), PrReviewRefusal> {
+    use crate::settings::Permission;
+    if state.read_only {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Server is running in read-only mode.".into(),
+        ));
+    }
+    let needed: &[Permission] = match mode {
+        crate::api::PrReviewMode::ReviewHead => &[Permission::Ingest],
+        crate::api::PrReviewMode::RerunHead => &[Permission::Ingest, Permission::Review],
+    };
+    match needed
+        .iter()
+        .find(|perm| !is_authorized(state, headers, auth, **perm))
+    {
+        Some(perm) => Err((
+            StatusCode::FORBIDDEN,
+            format!("You don't have the {perm:?} permission this request needs."),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The repository (`owner/name`) a request's number belongs to, from the
+/// list the poller serves. A request may leave it out only when the list
+/// has one entry; a repository the list does not hold is refused rather than
+/// reviewed against this daemon's tree.
+async fn pr_review_repository(
+    state: &AppState,
+    request: &crate::api::PrReviewRequest,
+) -> Result<String, PrReviewRefusal> {
+    if request.number < 1 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{} is not a pull request number; they start at 1",
+                request.number
+            ),
+        ));
+    }
+    let forge = &state.settings.forge;
+    if !forge.enabled {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "set forge.enabled to review a pull request by number".into(),
+        ));
+    }
+    let repos = crate::forge::resolve_github_repos(
+        forge,
+        Some(std::path::Path::new(&state.settings.git.repository_path)),
+    )
+    .await;
+    if repos.is_empty() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no GitHub repository is configured; set forge.repos to review a pull request by number"
+                .into(),
+        ));
+    }
+    match request.repo.as_deref() {
+        Some(given) => repos
+            .iter()
+            .find(|repo| repo.eq_ignore_ascii_case(given.trim()))
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "this daemon does not review pull requests of {}; it reviews {}",
+                        crate::finding_view::sanitize_one_line(given, 200),
+                        repos.join(", ")
+                    ),
+                )
+            }),
+        None if repos.len() == 1 => Ok(repos[0].clone()),
+        None => Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "name the repository of #{}: this daemon reviews {}",
+                request.number,
+                repos.join(", ")
+            ),
+        )),
+    }
+}
+
+/// The refusal for a number GitHub could not answer for. It names the
+/// newest revision of that pull request already stored here, if any, and how
+/// to rerun it, rather than rerunning it: reviewing an older head when the
+/// operator asked for the pull request would be a surprise. Every part of
+/// the message is safe to log: PrLookupError's text is already safe.
+async fn unresolved_pull_request(
+    state: &AppState,
+    repo: &str,
+    number: i64,
+    err: &crate::forge::PrLookupError,
+) -> PrReviewRefusal {
+    use crate::forge::PrLookupError;
+    let status = match err {
+        PrLookupError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+        PrLookupError::NotFound { .. } => StatusCode::NOT_FOUND,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    let mut message = format!("could not look up PR #{number} of {repo}: {err}");
+    let pr_url = format!("https://github.com/{repo}/pull/{number}");
+    match state.db.newest_pr_revision(&pr_url, number).await {
+        Ok(Some((id, _, _))) => message.push_str(&format!(
+            "; the newest stored revision is patchset {id}; use sashiko-cli rerun {id} to review it again"
+        )),
+        Ok(None) => {}
+        Err(e) => error!(
+            "Failed to look up the stored revisions of PR #{} of {}: {}",
+            number, repo, e
+        ),
+    }
+    warn!("{}", message);
+    (status, message)
+}
+
+/// Turns what ingesting the head revision did into the route's reply, and
+/// reruns a finished head when the request asks for that. A rerun reads the
+/// status again under the write lock, so a head that left its finished
+/// state in the meantime is refused rather than pulled back to Pending.
+async fn pr_review_result(
+    state: &AppState,
+    repo: &str,
+    number: i64,
+    short: &str,
+    pr_url: &str,
+    mode: crate::api::PrReviewMode,
+    outcome: PrIngestOutcome,
+) -> Result<(crate::api::PrReviewOutcome, i64, String), PrReviewRefusal> {
+    use crate::api::{PrReviewMode, PrReviewOutcome};
+    use crate::db::PlaceholderState;
+    let pr = format!("{repo}#{number} head {short}");
+    match outcome {
+        PrIngestOutcome::Dependabot => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("{pr} is from Dependabot, whose pull requests are not reviewed"),
+        )),
+        PrIngestOutcome::Queued {
+            patchset_id: id,
+            found: PlaceholderState::AlreadyFetching,
+        } => Ok((
+            PrReviewOutcome::AlreadyInProgress,
+            id,
+            format!("{pr} is already being fetched as patchset {id}"),
+        )),
+        PrIngestOutcome::Queued {
+            patchset_id: id,
+            found,
+        } => {
+            let again = match found {
+                PlaceholderState::Reset { was } => format!(" (it had ended {was})"),
+                _ => String::new(),
+            };
+            Ok((
+                PrReviewOutcome::Queued,
+                id,
+                format!("Queued {pr} for review as patchset {id}{again}"),
+            ))
+        }
+        PrIngestOutcome::NotQueued {
+            patchset_id: id,
+            found:
+                PlaceholderState::Created
+                | PlaceholderState::Reset { .. }
+                | PlaceholderState::AlreadyFetching,
+            status,
+        } => {
+            // Queuing set the row Fetching, so only the superseded-revision
+            // reconcile can have moved it off: a newer revision outranks it.
+            let newer = match state.db.newest_pr_revision(pr_url, number).await {
+                Ok(Some((newest, _, _))) if newest != id => format!("patchset {newest}"),
+                _ => "a newer revision".to_string(),
+            };
+            Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "{pr} was not queued: {newer} of the pull request outranks it (patchset {id} is {})",
+                    status.as_deref().unwrap_or("without a status")
+                ),
+            ))
+        }
+        PrIngestOutcome::NotQueued {
+            patchset_id: id,
+            found:
+                PlaceholderState::Kept(
+                    was @ (crate::ReviewStatus::Reviewed | crate::ReviewStatus::Skipped),
+                ),
+            ..
+        } => {
+            if mode == PrReviewMode::ReviewHead {
+                return Ok((
+                    PrReviewOutcome::AlreadyFinished,
+                    id,
+                    format!(
+                        "{pr} already finished as patchset {id} ({was}); use rerun --pr {number} to review it again"
+                    ),
+                ));
+            }
+            let finished = |status: Option<&str>| {
+                matches!(
+                    status.map(<crate::ReviewStatus as std::str::FromStr>::from_str),
+                    Some(Ok(
+                        crate::ReviewStatus::Reviewed | crate::ReviewStatus::Skipped
+                    ))
+                )
+            };
+            match state.db.rerun_patchset_when(id, finished).await {
+                Ok(Ok(())) => Ok((
+                    PrReviewOutcome::RerunQueued,
+                    id,
+                    format!("Rerun of {pr} queued as patchset {id}"),
+                )),
+                Ok(Err(now)) => Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "{pr} is no longer finished (patchset {id} is now {}); ask again to see where it stands",
+                        now.as_deref().unwrap_or("gone")
+                    ),
+                )),
+                Err(e) => {
+                    error!("Failed to rerun patchset {}: {}", id, e);
+                    Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Failed to rerun patchset".into(),
+                    ))
+                }
+            }
+        }
+        PrIngestOutcome::NotQueued {
+            patchset_id: id,
+            status,
+            ..
+        } => Ok((
+            PrReviewOutcome::AlreadyInProgress,
+            id,
+            format!(
+                "{pr} is already being reviewed as patchset {id} ({})",
+                status.as_deref().unwrap_or("without a status")
+            ),
+        )),
+    }
+}
+
 /// What [`ingest_forge_pull_request`] did with one pull request revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrIngestOutcome {
@@ -5637,6 +5957,259 @@ mod tests {
 
     fn message_json(role: &str, content: &str) -> String {
         serde_json::json!({ "role": role, "content": content }).to_string()
+    }
+
+    /// Stands in for GitHub: answers pull request N of any repository with
+    /// base "a"*40 and the head it currently holds, or with `failure`, and
+    /// counts the questions. No test reaches GitHub.
+    struct FakePullLookup {
+        head: std::sync::Mutex<String>,
+        failure: Option<crate::forge::PrLookupError>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakePullLookup {
+        fn new(failure: Option<crate::forge::PrLookupError>) -> Arc<Self> {
+            Arc::new(Self {
+                head: std::sync::Mutex::new("b".repeat(40)),
+                failure,
+                calls: Default::default(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::forge::PullRequestLookup for FakePullLookup {
+        async fn look_up(
+            &self,
+            repo: &str,
+            number: i64,
+        ) -> Result<crate::forge::ForgeMetadata, crate::forge::PrLookupError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(failure) = &self.failure {
+                return Err(failure.clone());
+            }
+            Ok(crate::forge::ForgeMetadata {
+                repo_url: Some(format!("https://github.com/{repo}.git")),
+                base_sha: "a".repeat(40),
+                head_sha: self.head.lock().unwrap().clone(),
+                pr_number: number,
+                pr_title: Some("frob: fix the widget".to_string()),
+                pr_url: Some(format!("https://github.com/{repo}/pull/{number}")),
+                author: Some("dev".to_string()),
+            })
+        }
+    }
+
+    /// Serves the router with forge enabled for `repos` and `lookup` in place
+    /// of GitHub. Returns the address, the database, the local token and the
+    /// fetch requests the route sends.
+    async fn serve_pr_review(
+        lookup: Arc<FakePullLookup>,
+        configure: impl FnOnce(&mut crate::settings::Settings),
+    ) -> (
+        SocketAddr,
+        Arc<Database>,
+        String,
+        mpsc::Receiver<FetchRequest>,
+    ) {
+        let db_settings = crate::settings::DatabaseSettings {
+            url: ":memory:".to_string(),
+            token: String::new(),
+        };
+        let db = Arc::new(Database::new(&db_settings).await.unwrap());
+        db.migrate().await.unwrap();
+        let mut settings = crate::settings::Settings::new().unwrap();
+        settings.server.testing_mode = false;
+        settings.server.read_only = false;
+        settings.forge.enabled = true;
+        settings.forge.repos = vec!["acme/frob".to_string()];
+        configure(&mut settings);
+        let local_token = crate::auth::LocalToken::generate().unwrap();
+        let secret = local_token.secret().to_string();
+        let (event_tx, _event_rx) = mpsc::channel(10);
+        let (fetch_tx, fetch_rx) = mpsc::channel(10);
+        let app = build_router(
+            Arc::new(settings),
+            db.clone(),
+            event_tx,
+            fetch_tx,
+            ServerOptions {
+                local_token: Some(local_token),
+                pr_lookup: Some(lookup),
+                ..Default::default()
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        (addr, db, secret, fetch_rx)
+    }
+
+    /// POSTs `body` to /api/pr/review, with the local token when one is
+    /// given, and returns the status and the body text.
+    async fn ask_pr_review(
+        addr: SocketAddr,
+        token: Option<&str>,
+        body: serde_json::Value,
+    ) -> (StatusCode, String) {
+        let mut req = reqwest::Client::new()
+            .post(format!("http://{addr}/api/pr/review"))
+            .json(&body);
+        if let Some(token) = token {
+            req = req.bearer_auth(token);
+        }
+        let resp = req.send().await.unwrap();
+        (resp.status(), resp.text().await.unwrap())
+    }
+
+    fn pr_reply(text: &str) -> crate::api::PrReviewResponse {
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"))
+    }
+
+    /// A pull request reviewed by number is queued once, reported in
+    /// progress while it is, reported finished once reviewed, and reviewed
+    /// again only when a rerun is asked for, and only while it is finished.
+    #[tokio::test]
+    async fn test_pr_review_by_number_queues_reports_and_reruns() {
+        use crate::api::PrReviewOutcome;
+        let lookup = FakePullLookup::new(None);
+        let (addr, db, token, mut fetch_rx) = serve_pr_review(lookup.clone(), |_| {}).await;
+        let ask = |mode: &str| {
+            let token = token.clone();
+            let mode = mode.to_string();
+            async move {
+                ask_pr_review(
+                    addr,
+                    Some(&token),
+                    serde_json::json!({ "number": 7, "mode": mode }),
+                )
+                .await
+            }
+        };
+
+        let (status, text) = ask("review_head").await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let first = pr_reply(&text);
+        assert_eq!(first.outcome, PrReviewOutcome::Queued);
+        assert_eq!((first.repo.as_str(), first.number), ("acme/frob", 7));
+        assert_eq!(first.head, "b".repeat(40));
+        assert!(!first.message.contains("widget"), "{}", first.message);
+        assert!(fetch_rx.try_recv().is_ok(), "a fetch is sent");
+        let id = first.patchset_id;
+
+        let (_, text) = ask("review_head").await;
+        assert_eq!(pr_reply(&text).outcome, PrReviewOutcome::AlreadyInProgress);
+
+        db.update_patchset_status(id, "Reviewed").await.unwrap();
+        let (_, text) = ask("review_head").await;
+        let finished = pr_reply(&text);
+        assert_eq!(finished.outcome, PrReviewOutcome::AlreadyFinished);
+        assert!(
+            finished.message.contains("rerun --pr 7"),
+            "{}",
+            finished.message
+        );
+
+        let (status, text) = ask("rerun_head").await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(pr_reply(&text).outcome, PrReviewOutcome::RerunQueued);
+        assert_eq!(
+            db.get_patchset_status(id).await.unwrap().as_deref(),
+            Some("Pending")
+        );
+
+        // A head that is not finished is not pulled back by a rerun.
+        db.update_patchset_status(id, "In Review").await.unwrap();
+        let (_, text) = ask("rerun_head").await;
+        assert_eq!(pr_reply(&text).outcome, PrReviewOutcome::AlreadyInProgress);
+        assert_eq!(
+            db.get_patchset_status(id).await.unwrap().as_deref(),
+            Some("In Review")
+        );
+
+        // A new push is a new revision.
+        *lookup.head.lock().unwrap() = "c".repeat(40);
+        let (_, text) = ask("review_head").await;
+        let pushed = pr_reply(&text);
+        assert_eq!(pushed.outcome, PrReviewOutcome::Queued);
+        assert_ne!(pushed.patchset_id, id);
+    }
+
+    /// The checks made before GitHub is asked, and the refusals of a lookup
+    /// that fails, which name the newest stored revision.
+    #[tokio::test]
+    async fn test_pr_review_by_number_refusals() {
+        let lookup = FakePullLookup::new(None);
+        let (addr, _, token, _rx) = serve_pr_review(lookup.clone(), |s| {
+            s.forge.repos = vec!["acme/frob".into(), "acme/other".into()];
+        })
+        .await;
+        let ask = |body: serde_json::Value| {
+            let token = token.clone();
+            async move { ask_pr_review(addr, Some(&token), body).await }
+        };
+        let (status, text) = ask(serde_json::json!({ "number": 7 })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("acme/frob, acme/other"), "{text}");
+        let (status, _) = ask(serde_json::json!({ "number": 0, "repo": "acme/frob" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, text) = ask(serde_json::json!({ "number": 7, "repo": "evil/frob" })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+        let (status, _) = ask(serde_json::json!({ "number": 7, "repo": "Acme/Frob" })).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "owner and name compare without case"
+        );
+        assert_eq!(lookup.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Without the token: no Ingest permission.
+        let (status, _) = ask_pr_review(addr, None, serde_json::json!({ "number": 7 })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (addr, _, token, _rx) =
+            serve_pr_review(FakePullLookup::new(None), |s| s.forge.enabled = false).await;
+        let (status, text) =
+            ask_pr_review(addr, Some(&token), serde_json::json!({ "number": 7 })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+
+        let not_found = crate::forge::PrLookupError::NotFound {
+            repo: "acme/frob".into(),
+            number: 7,
+        };
+        let (addr, db, token, _rx) =
+            serve_pr_review(FakePullLookup::new(Some(not_found)), |_| {}).await;
+        let (status, text) =
+            ask_pr_review(addr, Some(&token), serde_json::json!({ "number": 7 })).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
+        assert!(!text.contains("rerun"), "{text}");
+
+        let stored = db
+            .create_fetching_patchset(
+                &format!("mr-7-{}..{}@sashiko.local", "a".repeat(40), "b".repeat(40)),
+                "x",
+                None,
+                None,
+                Some("https://github.com/acme/frob/pull/7"),
+                Some("t"),
+                Some(7),
+                Some("frob-7"),
+            )
+            .await
+            .unwrap();
+        let (_, text) = ask_pr_review(addr, Some(&token), serde_json::json!({ "number": 7 })).await;
+        assert!(
+            text.contains(&format!("sashiko-cli rerun {stored}")),
+            "{text}"
+        );
     }
 
     /// ingest_forge_pull_request says what it did with a revision: nothing
@@ -7401,6 +7974,7 @@ mod tests {
             local_token: None,
             email_worker_heartbeat: None,
             activity: Default::default(),
+            pr_lookup: Arc::new(crate::forge::NoPullRequestLookup),
             sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
             stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
             stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),
@@ -8068,6 +8642,7 @@ mod tests {
                 local_token: None,
                 email_worker_heartbeat: None,
                 activity: Default::default(),
+                pr_lookup: Arc::new(crate::forge::NoPullRequestLookup),
                 sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
                 stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
                 stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),
@@ -8142,6 +8717,7 @@ mod tests {
                 local_token,
                 email_worker_heartbeat: None,
                 activity: Default::default(),
+                pr_lookup: Arc::new(crate::forge::NoPullRequestLookup),
                 sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
                 stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
                 stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),
@@ -8319,6 +8895,7 @@ mod tests {
             smtp_enabled: false,
             dry_run: true,
             forge_registry: Arc::new(crate::forge::ForgeRegistry::new()),
+            pr_lookup: Arc::new(crate::forge::NoPullRequestLookup),
             sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
             stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
             stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),
@@ -10338,6 +10915,7 @@ F:	*
             stats_rollup_sum_cache: AsyncMapCache::new_bounded(Duration::from_secs(30), 128),
             project_releases_cache: AsyncCache::new(Duration::from_secs(3600)),
             stats_api: StatsApiResources::new(),
+            pr_lookup: Arc::new(crate::forge::NoPullRequestLookup),
             sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
         });
 
@@ -10709,6 +11287,7 @@ F:	*
             dry_run: true,
             local_token: None,
             email_worker_heartbeat: None,
+            pr_lookup: Arc::new(crate::forge::NoPullRequestLookup),
             sign_in_link_rate_limiter: SignInLinkRateLimiter::new(),
             stats_timeline_cache: AsyncMapCache::new_bounded(Duration::from_secs(60), 128),
             stats_reviews_cache: AsyncCache::new(Duration::from_secs(60)),

@@ -11844,6 +11844,32 @@ impl Database {
         }
     }
 
+    /// The newest stored revision of pull request `number` in the
+    /// repository `mr_url` names: its patchset id, slug and status. At most
+    /// the 200 newest rows of the number are read, the limit the
+    /// superseded-revision reconcile uses.
+    pub async fn newest_pr_revision(
+        &self,
+        mr_url: &str,
+        number: i64,
+    ) -> Result<Option<(i64, Option<String>, Option<String>)>> {
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT id, slug, status, mr_url FROM patchsets
+                  WHERE mr_number = ? ORDER BY id DESC LIMIT 200",
+                libsql::params![number],
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            let row_url: Option<String> = row.get(3)?;
+            if Self::mr_urls_share_repo(Some(mr_url), row_url.as_deref()) {
+                return Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?)));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn get_mr_version_for_commit_range(
         &self,
         mr_number: i64,
@@ -16450,6 +16476,19 @@ impl Database {
     }
 
     pub async fn rerun_patchset(&self, id: i64) -> Result<()> {
+        self.rerun_patchset_when(id, |_| true).await.map(|_| ())
+    }
+
+    /// Reruns patchset `id` as [`Self::rerun_patchset`] does, but only when
+    /// `allowed` accepts its status, read under the same write lock as the
+    /// reset, so a patchset whose status changed since the caller looked is
+    /// not pulled back to Pending. Returns `Err(status)` with the status it
+    /// found when it refused; a missing row reads as `None`.
+    pub async fn rerun_patchset_when(
+        &self,
+        id: i64,
+        allowed: impl Fn(Option<&str>) -> bool,
+    ) -> Result<std::result::Result<(), Option<String>>> {
         let tx = self.begin_immediate_transaction().await?;
         let tx_db = self.with_connection((*tx).clone());
 
@@ -16468,6 +16507,11 @@ impl Database {
                 None
             }
         };
+
+        if !allowed(current_status.as_deref()) {
+            tx.rollback().await?;
+            return Ok(Err(current_status));
+        }
 
         let should_increment = current_status.as_deref() == Some("Reviewed");
 
@@ -16502,7 +16546,7 @@ impl Database {
         tx_db.reset_patchset_review_state(id).await?;
 
         tx.commit().await?;
-        Ok(())
+        Ok(Ok(()))
     }
 
     async fn reset_patchset_review_state(&self, id: i64) -> Result<()> {
@@ -21275,6 +21319,51 @@ mod tests {
         let db = Database::new(&settings).await.unwrap();
         db.migrate().await.unwrap();
         Arc::new(db)
+    }
+
+    /// rerun_patchset_when reruns only a patchset whose status, read under
+    /// the write lock, the guard accepts, and leaves any other as it was.
+    #[tokio::test]
+    async fn rerun_patchset_when_leaves_a_refused_status_alone() {
+        let db = setup_db().await;
+        let id = db
+            .create_fetching_patchset(
+                "rerun-when@sashiko.local",
+                "s",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let reviewed_only = |status: Option<&str>| status == Some("Reviewed");
+
+        db.update_patchset_status(id, "In Review").await.unwrap();
+        assert_eq!(
+            db.rerun_patchset_when(id, reviewed_only).await.unwrap(),
+            Err(Some("In Review".to_string()))
+        );
+        assert_eq!(
+            db.get_patchset_status(id).await.unwrap().as_deref(),
+            Some("In Review")
+        );
+
+        db.update_patchset_status(id, "Reviewed").await.unwrap();
+        assert_eq!(
+            db.rerun_patchset_when(id, reviewed_only).await.unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            db.get_patchset_status(id).await.unwrap().as_deref(),
+            Some("Pending")
+        );
+        assert_eq!(
+            db.rerun_patchset_when(-1, reviewed_only).await.unwrap(),
+            Err(None)
+        );
     }
 
     #[test]

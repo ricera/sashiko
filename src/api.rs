@@ -333,6 +333,66 @@ pub struct SubmitResponse {
     pub id: String,
 }
 
+/// A request to review a pull request by its number (`POST /api/pr/review`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrReviewRequest {
+    pub number: i64,
+    /// The repository the number belongs to, as `owner/name` on github.com.
+    /// It must be one of the repositories the daemon serves (`forge.repos`);
+    /// it may be left out when the daemon serves exactly one.
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub mode: PrReviewMode,
+}
+
+/// What a request to review a pull request by number asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrReviewMode {
+    /// Review the pull request's current head, unless that revision is
+    /// already queued, running or finished.
+    #[default]
+    ReviewHead,
+    /// As ReviewHead, and review the head revision again if it already
+    /// finished. A rerun is what /api/patchset/rerun does, so it needs the
+    /// Review permission as well as Ingest.
+    RerunHead,
+}
+
+/// What a request to review a pull request by number did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrReviewOutcome {
+    /// The head revision is new, or its last attempt ended without a
+    /// review, and its fetch was queued.
+    Queued,
+    /// The head revision is already being fetched, waiting for review or
+    /// under review.
+    AlreadyInProgress,
+    /// The head revision was already reviewed or skipped; nothing was
+    /// queued.
+    AlreadyFinished,
+    /// The head revision had finished and was queued for review again.
+    RerunQueued,
+}
+
+/// The reply to a request to review a pull request by number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReviewResponse {
+    pub outcome: PrReviewOutcome,
+    /// The patchset of the pull request's head revision.
+    pub patchset_id: i64,
+    /// The repository, as `owner/name`.
+    pub repo: String,
+    pub number: i64,
+    /// The head commit GitHub reported, in full.
+    pub head: String,
+    /// One line for the operator, saying what happened.
+    pub message: String,
+}
+
 /// Input payload representing a candidate Linux kernel defect.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BugInput {
@@ -719,6 +779,33 @@ mod tests {
 
     /// A newer daemon may report a phase this client has never heard of; the
     /// entry still reads, by its description, and so does the rest.
+    /// A request to review a pull request by number needs only the number;
+    /// the mode defaults to reviewing the head and is spelt in snake case,
+    /// and a key the server does not know is refused rather than ignored.
+    #[test]
+    fn pr_review_request_wire_format() {
+        let parse = |value: serde_json::Value| serde_json::from_value::<PrReviewRequest>(value);
+        assert_eq!(
+            parse(serde_json::json!({ "number": 7 })).unwrap(),
+            PrReviewRequest {
+                number: 7,
+                repo: None,
+                mode: PrReviewMode::ReviewHead,
+            }
+        );
+        assert_eq!(
+            parse(serde_json::json!({ "number": 7, "repo": "acme/frob", "mode": "rerun_head" }))
+                .unwrap()
+                .mode,
+            PrReviewMode::RerunHead
+        );
+        assert!(parse(serde_json::json!({ "number": 7, "baseline": "x" })).is_err());
+        assert_eq!(
+            serde_json::to_value(PrReviewOutcome::AlreadyInProgress).unwrap(),
+            "already_in_progress"
+        );
+    }
+
     #[test]
     fn test_an_unknown_phase_does_not_spoil_the_response() {
         let body = serde_json::json!({
