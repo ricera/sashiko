@@ -1339,6 +1339,7 @@ async fn run_daemon(
                             mr_url: None,
                             mr_title: None,
                             mr_number: None,
+                            b4_cover_letter: None,
                             receipt: None,
                         })
                         .await
@@ -1362,6 +1363,7 @@ async fn run_daemon(
                     mr_url,
                     mr_title,
                     mr_number,
+                    b4_cover_letter,
                 } => {
                     let root_msg_id = format!("{}@sashiko.local", article_id);
 
@@ -1421,6 +1423,7 @@ async fn run_daemon(
                             mr_url,
                             mr_title,
                             mr_number,
+                            b4_cover_letter,
                             receipt: None,
                         })
                         .await
@@ -1530,6 +1533,7 @@ async fn run_daemon(
                                         mr_url: None,
                                         mr_title: None,
                                         mr_number: None,
+                                        b4_cover_letter: None,
                                         receipt,
                                     })
                                     .await
@@ -4727,6 +4731,7 @@ async fn process_parsed_article(
         mr_url,
         mr_title,
         mr_number,
+        b4_cover_letter,
         // The caller settles the receipt, because only it knows whether the
         // whole batch made it through.
         receipt: _,
@@ -5240,6 +5245,17 @@ async fn process_parsed_article(
                     }
                 }
 
+                if let Some(prose) = b4_cover_letter.as_deref()
+                    && let Err(e) = worker_db
+                        .set_patchset_b4_cover_letter(patchset_id, prose)
+                        .await
+                {
+                    warn!(
+                        "Failed to store the b4 cover letter of patchset {}: {}",
+                        patchset_id, e
+                    );
+                }
+
                 #[allow(clippy::collapsible_if)]
                 if let Some(until) = embargo_until {
                     if let Err(e) = worker_db
@@ -5620,6 +5636,7 @@ impl RawMboxSubmission {
                         mr_url: None,
                         mr_title: None,
                         mr_number: None,
+                        b4_cover_letter: None,
                         receipt: None,
                     });
                 }
@@ -7548,6 +7565,7 @@ mod tests {
                 mr_url: None,
                 mr_title: None,
                 mr_number: None,
+                b4_cover_letter: None,
                 receipt: None,
             };
             assert_eq!(
@@ -7690,6 +7708,7 @@ mod tests {
             mr_url: None,
             mr_title: None,
             mr_number: None,
+            b4_cover_letter: None,
             receipt: None,
         };
 
@@ -7726,6 +7745,7 @@ mod tests {
             mr_url: None,
             mr_title: None,
             mr_number: None,
+            b4_cover_letter: None,
             receipt: None,
         };
 
@@ -8081,6 +8101,7 @@ mod tests {
             mr_url: None,
             mr_title: None,
             mr_number: None,
+            b4_cover_letter: None,
             receipt: None,
         };
         let kernel_patch = ParsedArticle {
@@ -8116,6 +8137,7 @@ mod tests {
             mr_url: None,
             mr_title: None,
             mr_number: None,
+            b4_cover_letter: None,
             receipt: None,
         };
         let e2fs_patch = ParsedArticle {
@@ -8151,6 +8173,7 @@ mod tests {
             mr_url: None,
             mr_title: None,
             mr_number: None,
+            b4_cover_letter: None,
             receipt: None,
         };
 

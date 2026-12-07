@@ -166,6 +166,30 @@ pub struct FetchingPlaceholder {
     pub state: PlaceholderState,
 }
 
+/// Author text a patchset stores, each kind in a column of its own written
+/// by exactly one code path, so where a text came from is known from its
+/// column. Each kind maps to its fixed column name, so no caller text
+/// reaches the SQL.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthorText {
+    /// patchsets.mr_body: a pull request's description, from the forge.
+    PullRequestDescription,
+    /// patchsets.b4_cover_letter: the prose of the series' b4 tracker
+    /// commit, from the fetcher's tracker rule only.
+    B4CoverLetter,
+}
+
+#[cfg(feature = "server")]
+impl AuthorText {
+    fn column(self) -> &'static str {
+        match self {
+            Self::PullRequestDescription => "mr_body",
+            Self::B4CoverLetter => "b4_cover_letter",
+        }
+    }
+}
+
 /// The base and head of a pull request revision, from its cover letter id.
 ///
 /// A revision is queued as the placeholder `mr-{N}-{base}..{head}@sashiko.local`,
@@ -11555,15 +11579,20 @@ impl Database {
                     )
                     .await?;
 
-                    // The surviving row keeps its own pull request description,
-                    // and takes the merged row's when it has none.
+                    // The surviving row keeps its own pull request description
+                    // and b4 cover letter, and takes the merged row's when it
+                    // has none.
                     tx.execute(
                         "UPDATE patchsets
                             SET mr_body = COALESCE(
                                     mr_body,
-                                    (SELECT mr_body FROM patchsets WHERE id = ?)
+                                    (SELECT mr_body FROM patchsets WHERE id = ?1)
+                                ),
+                                b4_cover_letter = COALESCE(
+                                    b4_cover_letter,
+                                    (SELECT b4_cover_letter FROM patchsets WHERE id = ?1)
                                 )
-                          WHERE id = ?",
+                          WHERE id = ?2",
                         libsql::params![merge_from_id, target_id],
                     )
                     .await?;
@@ -12070,35 +12099,60 @@ impl Database {
     /// compressed when large. A missing or blank one changes nothing, so a
     /// delivery without a description does not erase the stored one.
     async fn store_patchset_mr_body(&self, id: i64, description: Option<&str>) -> Result<()> {
-        let Some(description) = description.map(str::trim).filter(|d| !d.is_empty()) else {
-            return Ok(());
-        };
-        self.execute(
-            "UPDATE patchsets SET mr_body = ? WHERE id = ?",
-            libsql::params![
-                crate::compression::compress_string_if_needed(description),
-                id
-            ],
-        )
-        .await?;
-        Ok(())
+        self.store_author_text(id, AuthorText::PullRequestDescription, description)
+            .await
     }
 
     /// The pull request description stored for patchset `id`, with a blank
     /// or missing one as `None`.
     pub async fn get_patchset_mr_body(&self, id: i64) -> Result<Option<String>> {
+        self.read_author_text(id, AuthorText::PullRequestDescription)
+            .await
+    }
+
+    /// Stores `prose` as patchset `id`'s b4 cover letter, the prose of its
+    /// series' b4 tracker commit, compressed when large. Blank prose changes
+    /// nothing.
+    pub async fn set_patchset_b4_cover_letter(&self, id: i64, prose: &str) -> Result<()> {
+        self.store_author_text(id, AuthorText::B4CoverLetter, Some(prose))
+            .await
+    }
+
+    /// The b4 cover letter stored for patchset `id`, with a blank or missing
+    /// one as `None`.
+    pub async fn get_patchset_b4_cover_letter(&self, id: i64) -> Result<Option<String>> {
+        self.read_author_text(id, AuthorText::B4CoverLetter).await
+    }
+
+    /// Stores author text of `kind` on patchset `id`, trimmed and compressed
+    /// when large; missing or blank text changes nothing.
+    async fn store_author_text(&self, id: i64, kind: AuthorText, text: Option<&str>) -> Result<()> {
+        let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
+            return Ok(());
+        };
+        self.execute(
+            &format!("UPDATE patchsets SET {} = ? WHERE id = ?", kind.column()),
+            libsql::params![crate::compression::compress_string_if_needed(text), id],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The author text of `kind` stored on patchset `id`, with a blank or
+    /// missing value as `None`.
+    async fn read_author_text(&self, id: i64, kind: AuthorText) -> Result<Option<String>> {
         let mut rows = self
             .read_conn()
             .query(
-                "SELECT mr_body FROM patchsets WHERE id = ?",
+                &format!("SELECT {} FROM patchsets WHERE id = ?", kind.column()),
                 libsql::params![id],
             )
             .await?;
         let Some(row) = rows.next().await? else {
             return Ok(None);
         };
-        let description = crate::compression::get_compressed_string_opt(&row, 0)?;
-        Ok(description.filter(|text| !text.trim().is_empty()))
+        let text = crate::compression::get_compressed_string_opt(&row, 0)?;
+        Ok(text.filter(|text| !text.trim().is_empty()))
     }
 
     /// The newest stored revision of pull request `number` in the
@@ -21946,6 +22000,46 @@ mod tests {
         );
     }
 
+    /// The b4 cover letter and the pull request description are stored
+    /// apart, each trimmed, blank text changing nothing.
+    #[tokio::test]
+    async fn the_b4_cover_letter_and_the_description_are_stored_apart() {
+        let db = setup_db().await;
+        let id = db
+            .create_fetching_patchset(
+                "b4-apart@sashiko.local",
+                "s",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(db.get_patchset_b4_cover_letter(id).await.unwrap(), None);
+        db.set_patchset_b4_cover_letter(id, "  The tracker's prose.\n")
+            .await
+            .unwrap();
+        db.set_patchset_b4_cover_letter(id, " \n ").await.unwrap();
+        assert_eq!(
+            db.get_patchset_b4_cover_letter(id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("The tracker's prose.")
+        );
+        assert_eq!(db.get_patchset_mr_body(id).await.unwrap(), None);
+        let long = "x".repeat(20_000);
+        db.set_patchset_b4_cover_letter(id, &long).await.unwrap();
+        assert_eq!(
+            db.get_patchset_b4_cover_letter(id).await.unwrap(),
+            Some(long),
+            "a large one is compressed and read back whole"
+        );
+    }
+
     #[test]
     fn placeholder_state_reads_every_stored_status() {
         let expected = |status: ReviewStatus| match status {
@@ -31752,6 +31846,17 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(ps_a, ps_b);
+        // Row A has a description of its own; row B, merged away, has a
+        // description and a b4 cover letter.
+        db.store_patchset_mr_body(ps_a, Some("A's description"))
+            .await
+            .unwrap();
+        db.store_patchset_mr_body(ps_b, Some("B's description"))
+            .await
+            .unwrap();
+        db.set_patchset_b4_cover_letter(ps_b, "B's tracker prose")
+            .await
+            .unwrap();
 
         // 3. Part 1/3 arrives at bridging time t=65000 -> merges row B into row A
         let ps_merged = db
@@ -31789,6 +31894,19 @@ mod tests {
         assert_eq!(
             db.find_patchset_id_by_msgid("msg_0").await.unwrap(),
             Some(ps_a)
+        );
+        // The survivor keeps its own description and takes the merged row's
+        // b4 cover letter, which it had none of.
+        assert_eq!(
+            db.get_patchset_mr_body(ps_a).await.unwrap().as_deref(),
+            Some("A's description")
+        );
+        assert_eq!(
+            db.get_patchset_b4_cover_letter(ps_a)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("B's tracker prose")
         );
     }
 

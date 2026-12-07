@@ -862,6 +862,7 @@ impl FetchAgent {
         });
 
         let mut tracker_change_id: Option<String> = None;
+        let mut tracker_cover_letter: Option<String> = None;
         let mut leading_tracker_base: Option<String> = None;
         let mut real_patches = Vec::with_capacity(extracted.len());
 
@@ -875,6 +876,14 @@ impl FetchAgent {
                     }
                     if tracker_change_id.is_none() {
                         tracker_change_id = t.change_id;
+                    }
+                    // The first tracker that holds prose is the series'
+                    // cover letter; an unedited template holds none. Its
+                    // message is unbounded, so the prose is capped as a
+                    // description is.
+                    if tracker_cover_letter.is_none() {
+                        tracker_cover_letter = crate::patch::extract_b4_cover_letter(&meta.message)
+                            .and_then(|prose| crate::forge::bounded_author_text(&prose));
                     }
                 } else {
                     real_patches.push((sha, meta));
@@ -927,6 +936,11 @@ impl FetchAgent {
                 mr_url: mr_url.clone(),
                 mr_title: mr_title.clone(),
                 mr_number,
+                b4_cover_letter: if i == 0 {
+                    tracker_cover_letter.clone()
+                } else {
+                    None
+                },
             });
         }
 
@@ -1358,6 +1372,8 @@ impl FetchAgent {
             mr_url: mr_url.cloned(),
             mr_title: mr_title.cloned(),
             mr_number,
+            // A single commit has no series to carry a tracker for.
+            b4_cover_letter: None,
         })
     }
 }
@@ -1664,6 +1680,7 @@ mod tests {
                 message_id,
                 message,
                 base_commit,
+                b4_cover_letter,
                 ..
             } => {
                 assert_eq!(index, 1);
@@ -1672,6 +1689,11 @@ mod tests {
                 assert_eq!(message_id, head_sha);
                 assert!(message.contains("change-id: 20260401-b4-range-112233445566"));
                 assert_eq!(base_commit.as_deref(), Some(base_sha.as_str()));
+                assert_eq!(
+                    b4_cover_letter.as_deref(),
+                    Some("Cover body paragraph."),
+                    "part 1 carries the tracker's prose, without its bookkeeping"
+                );
             }
             other => panic!("Expected PatchSubmitted, got {:?}", other),
         }

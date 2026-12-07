@@ -679,6 +679,7 @@ async fn ingest_list_messages(db: &Database, messages: &[&[u8]]) {
             mr_url: None,
             mr_title: None,
             mr_number: None,
+            b4_cover_letter: None,
             receipt: None,
         };
         assert_eq!(

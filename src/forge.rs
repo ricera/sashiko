@@ -350,7 +350,16 @@ const DESCRIPTION_TRUNCATED: &str = "\n[truncated]";
 /// with a line saying so, and the result, marker included, is never longer
 /// than the cap.
 pub fn request_description(value: &serde_json::Value) -> Option<String> {
-    let text = value.as_str()?.trim();
+    bounded_author_text(value.as_str()?)
+}
+
+/// Author text as it is stored: trimmed, `None` when blank, and cut on a
+/// character boundary at [`MAX_DESCRIPTION_BYTES`] with a line saying so,
+/// the result, marker included, never longer than the cap. Shared by a
+/// pull request's description and a b4 tracker's prose, whose commit
+/// message is unbounded.
+pub fn bounded_author_text(text: &str) -> Option<String> {
+    let text = text.trim();
     if text.is_empty() {
         return None;
     }
