@@ -63,10 +63,13 @@ const NAMES = [
     // A review's tool calls, on its card.
     'isCallCount', 'toolCallBreakdown', 'toolCallsText', 'toolCallsTitle', 'reviewToolCallsValue',
     'toolCallsByPatch', 'livePatchStatusHtml',
+    // The patchset page's own links and its error line for an address that
+    // found no revision.
+    'patchsetPath', 'patchsetLinkId', 'renderPatchsetPagination', 'patchsetLoadError',
 ];
 
 // Top-level consts the functions above read.
-const CONSTS = ['SEVERITY_COLORS', 'FINDING_TITLE_MAX_CHARS'];
+const CONSTS = ['SEVERITY_COLORS', 'FINDING_TITLE_MAX_CHARS', 'PATCHSET_REASON_MAX_CHARS'];
 
 // Extracts one top-level const, from its keyword to the semicolon that ends
 // it. The consts here are single literals, so the first ';' at a line end
@@ -1582,6 +1585,104 @@ console.log('a location\'s repository');
     ];
     for (const [name, broken] of locationRepoMutations) {
         check(name, locationRepoChecks(broken).length > 0);
+    }
+}
+
+// ---- the patchset page's address -----------------------------------------
+// A pull request revision opened by its head commit keeps that address on
+// the page's own links, and a 404 reason the daemon gave reaches the error
+// line as text.
+const fakeResponse = (status, type, body, statusText = 'Not Found') => ({
+    status,
+    statusText,
+    headers: { get: name => (name.toLowerCase() === 'content-type' ? type : null) },
+    text: async () => {
+        if (body instanceof Error) throw body;
+        return body;
+    },
+});
+async function patchsetAddressChecks(fns) {
+    const failed = [];
+    const expect = (name, cond) => { if (!cond) failed.push(name); };
+    const address = 'frob-7-abcdef1';
+    const paging = fns.renderPatchsetPagination(address, 2, 50, 160);
+    const targets = [...paging.matchAll(/data-href="([^"]*)"/g)].map(m => m[1]);
+    expect('paging targets keep the opened address, in order',
+        JSON.stringify(targets) === JSON.stringify([1, 1, 3, 4].map(
+            n => `#/patchset/frob-7-abcdef1?page=${n}&amp;limit=50`)));
+    expect('paging names the page count', paging.includes('Page 2 of 4 (160 total)'));
+    const first = fns.renderPatchsetPagination(address, 1, 50, 160);
+    expect('first page disables First and Prev only',
+        (first.match(/ disabled>/g) || []).length === 2 && !paging.includes(' disabled>'));
+    expect('no paging for one page', fns.renderPatchsetPagination(address, 1, 50, 50) === '');
+    const hostile = fns.renderPatchsetPagination("x');alert(1);//\"<b>", 1, 50, 160);
+    expect('a hostile address leaves the handler constant and the target escaped',
+        (hostile.match(/onclick="navigate\(this\.dataset\.href\)"/g) || []).length === 4
+            && !hostile.includes('<b>') && !hostile.includes('alert(1);//"'));
+
+    expect('a page opened by address links by that address',
+        fns.patchsetLinkId(address, { slug: 'frob-7', id: 9 }) === address);
+    expect('a page opened by number links by its slug',
+        fns.patchsetLinkId('9', { slug: 'frob-7-v1', id: 9 }) === 'frob-7-v1'
+            && fns.patchsetLinkId(9, { message_id: 'm@x', id: 9 }) === 'm@x'
+            && fns.patchsetLinkId('9', { id: 9 }) === '9');
+
+    const reason = 'no revision of that pull request has a head starting with abcdef1';
+    expect('a 404 plain-text reason is shown',
+        await fns.patchsetLoadError(fakeResponse(404, 'text/plain; charset=utf-8', `${reason}\nsecond`)) === reason);
+    expect('a long reason is cut',
+        await fns.patchsetLoadError(fakeResponse(404, 'text/plain', 'é'.repeat(400))) === 'é'.repeat(300) + '…');
+    for (const [label, res] of [
+        ['an HTML 404', fakeResponse(404, 'text/html', '<h1>nope</h1>')],
+        ['an empty 404', fakeResponse(404, 'text/plain', '  ')],
+        ['an unreadable 404', fakeResponse(404, 'text/plain', new Error('reset'))],
+        ['a 500 with text', fakeResponse(500, 'text/plain', 'boom', 'Internal Server Error')],
+    ]) {
+        const line = await fns.patchsetLoadError(res);
+        expect(`${label} reads as the status line`, line === `${res.status} ${res.statusText}`);
+    }
+    return failed;
+}
+console.log('the patchset page\'s address');
+{
+    const addressFailures = await patchsetAddressChecks(ctx);
+    check('every patchset address check passes', addressFailures.length === 0, addressFailures.join(', '));
+    const view = grab('renderPatchsetView');
+    check('the page pages and links by the address it was opened at',
+        view.includes('renderPatchsetPagination(\n                state.patchsetId,')
+            && view.includes('patchsetPath(patchsetLinkId(state.patchsetId, data))')
+            && view.includes('throw new Error(await patchsetLoadError(res))'));
+    check('the baseline log view shows the reason too',
+        grab('renderBaselineLogView').includes('throw new Error(await patchsetLoadError(res))'));
+    check('the router escapes the error line',
+        script.includes('app.innerHTML = `<div class="error">Error: ${escapeHtml(e.message)}</div>`;'));
+    const mutate = (name, from, to) => {
+        if (!sources[name].includes(from)) throw new Error(`mutation: ${name} has no ${from}`);
+        return load({ ...sources, [name]: sources[name].replace(from, to) });
+    };
+    const addressMutations = [
+        ['paging that ignores the page is caught',
+            mutate('renderPatchsetPagination', "button('Next', page + 1", "button('Next', 1")],
+        ['a target that is not escaped is caught',
+            mutate('renderPatchsetPagination', 'data-href="${escapeHtml(`${base}', 'data-href="${(`${base}')],
+        ['a target pasted into the handler is caught',
+            mutate('renderPatchsetPagination', 'onclick="navigate(this.dataset.href)"',
+                "onclick=\"navigate('${base}')\"")],
+        ['paging shown for one page is caught',
+            mutate('renderPatchsetPagination', 'if (!(total > limit)) return', 'if (false) return')],
+        ['a link that prefers the slug is caught',
+            mutate('patchsetLinkId', 'if (!/^\\d+$/.test(String(openedId))) return openedId;', '')],
+        ['a reason shown for a non-404 is caught',
+            mutate('patchsetLoadError', 'res.status !== 404 || ', '')],
+        ['a reason read from HTML is caught',
+            mutate('patchsetLoadError', " || !type.toLowerCase().startsWith('text/plain')", '')],
+        ['a reason that is never cut is caught',
+            mutate('patchsetLoadError', 'reason.length > PATCHSET_REASON_MAX_CHARS', 'false')],
+        ['a reason past its first line is caught',
+            mutate('patchsetLoadError', ".split('\\n')[0]", '')],
+    ];
+    for (const [name, broken] of addressMutations) {
+        check(name, (await patchsetAddressChecks(broken)).length > 0);
     }
 }
 
