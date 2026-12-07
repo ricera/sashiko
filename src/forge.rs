@@ -853,36 +853,13 @@ pub async fn list_github_open_pull_requests(
     let mut skipped_count = 0usize;
     let mut out = Vec::with_capacity(raw_count);
     for pr in items {
-        let Some(pr_number) = pr["number"].as_i64().filter(|&n| n > 0) else {
-            tracing::warn!("Skipping GitHub PR item with invalid number in {}", repo);
-            skipped_count += 1;
-            continue;
-        };
-        let Some(head_sha) = pr["head"]["sha"]
-            .as_str()
-            .filter(|s| is_valid_git_sha(s))
-            .map(str::to_string)
-        else {
-            tracing::warn!(
-                "Skipping GitHub PR {}#{} with invalid head.sha",
-                repo,
-                pr_number
-            );
-            skipped_count += 1;
-            continue;
-        };
-        let Some(base_sha) = pr["base"]["sha"]
-            .as_str()
-            .filter(|s| is_valid_git_sha(s))
-            .map(str::to_string)
-        else {
-            tracing::warn!(
-                "Skipping GitHub PR {}#{} with invalid base.sha",
-                repo,
-                pr_number
-            );
-            skipped_count += 1;
-            continue;
+        let metadata = match parse_github_pull(&repo, &pr) {
+            Ok(metadata) => metadata,
+            Err(reason) => {
+                tracing::warn!("Skipping GitHub PR item in {}: {}", repo, reason);
+                skipped_count += 1;
+                continue;
+            }
         };
         let Some(updated_at) = pr["updated_at"]
             .as_str()
@@ -892,45 +869,13 @@ pub async fn list_github_open_pull_requests(
             tracing::warn!(
                 "Skipping GitHub PR {}#{} with missing or invalid updated_at",
                 repo,
-                pr_number
+                metadata.pr_number
             );
             skipped_count += 1;
             continue;
         };
-
-        let clone_url = pr["base"]["repo"]["clone_url"]
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("https://github.com/{}.git", repo));
-        if !is_safe_repo_url(&clone_url)
-            || crate::fetcher::url_has_embedded_credentials(Some(&clone_url))
-        {
-            tracing::warn!(
-                "Skipping GitHub PR {}#{} with unsafe clone_url",
-                repo,
-                pr_number
-            );
-            skipped_count += 1;
-            continue;
-        }
-
-        let pr_title = pr["title"].as_str().map(str::to_string);
-        let pr_url = pr["html_url"]
-            .as_str()
-            .map(str::to_string)
-            .or_else(|| Some(format!("https://github.com/{}/pull/{}", repo, pr_number)));
-        let author = pr["user"]["login"].as_str().map(str::to_string);
-
         out.push(GitHubPolledPullRequest {
-            metadata: ForgeMetadata {
-                repo_url: Some(clone_url),
-                base_sha,
-                head_sha,
-                pr_number,
-                pr_title,
-                pr_url,
-                author,
-            },
+            metadata,
             updated_at,
         });
     }
@@ -940,6 +885,208 @@ pub async fn list_github_open_pull_requests(
         raw_count,
         skipped_count,
     })
+}
+
+/// Reads the metadata a review is queued with from one pull request object
+/// of GitHub's Pulls REST API for `repo` (`owner/name`), or says why the
+/// object cannot be used: a number below 1, a base or head that is not a
+/// full commit id, or a clone URL that is unsafe or carries credentials.
+/// The reason is written by this function, never copied from the object.
+fn parse_github_pull(repo: &str, pr: &serde_json::Value) -> Result<ForgeMetadata, String> {
+    let pr_number = pr["number"]
+        .as_i64()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| "invalid number".to_string())?;
+    let sha = |side: &str| {
+        pr[side]["sha"]
+            .as_str()
+            .filter(|s| is_valid_git_sha(s))
+            .map(str::to_string)
+            .ok_or_else(|| format!("#{pr_number} has an invalid {side}.sha"))
+    };
+    let head_sha = sha("head")?;
+    let base_sha = sha("base")?;
+    let clone_url = pr["base"]["repo"]["clone_url"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://github.com/{}.git", repo));
+    if !is_safe_repo_url(&clone_url)
+        || crate::fetcher::url_has_embedded_credentials(Some(&clone_url))
+    {
+        return Err(format!("#{pr_number} has an unsafe clone_url"));
+    }
+    let pr_title = pr["title"].as_str().map(str::to_string);
+    let pr_url = pr["html_url"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| Some(format!("https://github.com/{}/pull/{}", repo, pr_number)));
+    let author = pr["user"]["login"].as_str().map(str::to_string);
+    Ok(ForgeMetadata {
+        repo_url: Some(clone_url),
+        base_sha,
+        head_sha,
+        pr_number,
+        pr_title,
+        pr_url,
+        author,
+    })
+}
+
+/// Why [`get_github_pull_request`] could not look a pull request up. Every
+/// text in it is written here or reduced by
+/// [`crate::finding_view::sanitize_one_line`], so it is safe to log and to
+/// return to an operator.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PrLookupError {
+    /// The number is below 1, or the repository is not `owner/name`.
+    #[error("{0}")]
+    InvalidRequest(String),
+    /// GitHub has no such pull request in the repository, or the token
+    /// cannot see the repository (GitHub answers 404 for both).
+    #[error("GitHub has no pull request #{number} in {repo} that the configured token can read")]
+    NotFound { repo: String, number: i64 },
+    /// GitHub refused the credentials (401) or the request (403 that is not
+    /// a rate limit).
+    #[error("GitHub refused the request ({status}): {message}")]
+    Refused { status: u16, message: String },
+    /// GitHub's rate limit is spent.
+    #[error("GitHub rate limit reached: {0}")]
+    RateLimited(String),
+    /// The request did not complete, or GitHub answered another error.
+    #[error("GitHub request failed: {0}")]
+    Unavailable(String),
+    /// GitHub answered, but not with this pull request in usable form.
+    #[error("GitHub's answer for #{number} in {repo} is unusable: {reason}")]
+    InvalidAnswer {
+        repo: String,
+        number: i64,
+        reason: String,
+    },
+}
+
+/// Code points of a GitHub error message kept in a [`PrLookupError`].
+const LOOKUP_DETAIL_MAX_CHARS: usize = 200;
+
+/// The `message` of a GitHub error body, or the body itself, as one safe line.
+fn github_error_detail(body: &str) -> String {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["message"].as_str().map(str::to_string))
+        .unwrap_or_else(|| body.to_string());
+    crate::finding_view::sanitize_one_line(
+        &crate::utils::redact_secret(&message),
+        LOOKUP_DETAIL_MAX_CHARS,
+    )
+}
+
+/// Looks up pull request `number` of `repo` (`owner/name` on github.com)
+/// through GitHub's Pulls REST API, with the headers and token the poller
+/// uses, and returns the metadata a review of its current head is queued
+/// with.
+///
+/// The answer is untrusted, so it must be the pull request asked for: its
+/// number, full base and head commits, and an `html_url` on github.com whose
+/// path is exactly `/owner/name/pull/number`, owner and name compared without
+/// case. Its clone URL passes the same checks as a polled one.
+pub async fn get_github_pull_request(
+    client: &reqwest::Client,
+    api_base: &str,
+    repo: &str,
+    number: i64,
+    token: Option<&str>,
+) -> Result<ForgeMetadata, PrLookupError> {
+    let repo = normalize_github_repo_slug(repo).ok_or_else(|| {
+        PrLookupError::InvalidRequest(format!(
+            "invalid GitHub repository: {}",
+            crate::finding_view::sanitize_one_line(repo, LOOKUP_DETAIL_MAX_CHARS)
+        ))
+    })?;
+    if number < 1 {
+        return Err(PrLookupError::InvalidRequest(format!(
+            "invalid pull request number {number}"
+        )));
+    }
+    let url = format!(
+        "{}/repos/{}/pulls/{}",
+        api_base.trim_end_matches('/'),
+        repo,
+        number
+    );
+    let mut req = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "sashiko")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("Authorization", format!("Bearer {}", tok));
+    }
+    let resp = req.send().await.map_err(|e| {
+        PrLookupError::Unavailable(crate::finding_view::sanitize_one_line(
+            &crate::utils::redact_secret(&e.to_string()),
+            LOOKUP_DETAIL_MAX_CHARS,
+        ))
+    })?;
+    let status = resp.status();
+    if !status.is_success() {
+        let rate_spent = resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            == Some("0");
+        let detail = github_error_detail(&resp.text().await.unwrap_or_default());
+        return Err(match status.as_u16() {
+            404 => PrLookupError::NotFound { repo, number },
+            429 => PrLookupError::RateLimited(detail),
+            403 if rate_spent => PrLookupError::RateLimited(detail),
+            code @ (401 | 403) => PrLookupError::Refused {
+                status: code,
+                message: detail,
+            },
+            code => PrLookupError::Unavailable(format!("HTTP {code}: {detail}")),
+        });
+    }
+    let invalid = |reason: String| PrLookupError::InvalidAnswer {
+        repo: repo.clone(),
+        number,
+        reason,
+    };
+    let pr: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| invalid("not a JSON object".to_string()))?;
+    let metadata = parse_github_pull(&repo, &pr).map_err(invalid)?;
+    if metadata.pr_number != number {
+        return Err(invalid(format!("it names #{}", metadata.pr_number)));
+    }
+    let url_ok = pr["html_url"]
+        .as_str()
+        .is_some_and(|u| is_pull_request_url(u, &repo, number));
+    if !url_ok {
+        return Err(invalid(
+            "its html_url is not this pull request on github.com".to_string(),
+        ));
+    }
+    Ok(metadata)
+}
+
+/// Whether `url` is `https://github.com/<repo>/pull/<number>` with nothing
+/// else: no user, port, query or fragment, `repo` compared without case.
+fn is_pull_request_url(url: &str, repo: &str, number: i64) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed
+            .path()
+            .eq_ignore_ascii_case(&format!("/{repo}/pull/{number}"))
 }
 
 /// Summary and findings for one commit in a pull request series.
@@ -1601,6 +1748,147 @@ pub fn extract_mr_version_from_subject(subject: Option<&str>, number: i64) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serves one answer for pull request 7 of acme/frob, with `status`,
+    /// extra `headers` and `body`, and returns the API base to ask.
+    async fn serve_pull_answer(
+        status: u16,
+        headers: &'static [(&'static str, &'static str)],
+        body: String,
+    ) -> String {
+        use axum::{Router, response::IntoResponse, routing::get};
+        let app = Router::new().route(
+            "/repos/acme/frob/pulls/7",
+            get(move || {
+                let body = body.clone();
+                async move {
+                    let mut resp = (StatusCode::from_u16(status).unwrap(), body).into_response();
+                    for (name, value) in headers {
+                        resp.headers_mut()
+                            .insert(*name, axum::http::HeaderValue::from_static(value));
+                    }
+                    resp
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    /// A Pulls REST answer for pull request `number` of acme/frob.
+    fn pull_answer(number: i64, html_url: &str) -> serde_json::Value {
+        serde_json::json!({
+            "number": number,
+            "title": "frob: fix the widget",
+            "html_url": html_url,
+            "user": { "login": "dev" },
+            "head": { "sha": "b".repeat(40) },
+            "base": {
+                "sha": "a".repeat(40),
+                "repo": { "clone_url": "https://github.com/acme/frob.git" }
+            }
+        })
+    }
+
+    async fn look_up(api_base: &str) -> Result<ForgeMetadata, PrLookupError> {
+        get_github_pull_request(&reqwest::Client::new(), api_base, "acme/frob", 7, Some("t")).await
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_is_looked_up_by_number() {
+        let answer = pull_answer(7, "https://github.com/Acme/Frob/pull/7");
+        let base = serve_pull_answer(200, &[], answer.to_string()).await;
+        let metadata = look_up(&base).await.unwrap();
+        assert_eq!(metadata.pr_number, 7);
+        assert_eq!(metadata.head_sha, "b".repeat(40));
+        assert_eq!(metadata.base_sha, "a".repeat(40));
+        assert_eq!(
+            metadata.repo_url.as_deref(),
+            Some("https://github.com/acme/frob.git")
+        );
+        assert_eq!(metadata.pr_title.as_deref(), Some("frob: fix the widget"));
+        assert_eq!(metadata.author.as_deref(), Some("dev"));
+    }
+
+    #[tokio::test]
+    async fn a_lookup_answer_for_another_pull_request_is_refused() {
+        let wrong = [
+            pull_answer(8, "https://github.com/acme/frob/pull/8"),
+            pull_answer(7, "https://github.com/other/frob/pull/7"),
+            pull_answer(7, "https://evil.example/acme/frob/pull/7"),
+            pull_answer(7, "https://github.com/acme/frob/pull/7?x=1"),
+            pull_answer(7, "http://github.com/acme/frob/pull/7"),
+            {
+                let mut a = pull_answer(7, "https://github.com/acme/frob/pull/7");
+                a["head"]["sha"] = serde_json::json!("bbbbbbb");
+                a
+            },
+        ];
+        for answer in wrong {
+            let base = serve_pull_answer(200, &[], answer.to_string()).await;
+            let err = look_up(&base).await.unwrap_err();
+            assert!(
+                matches!(err, PrLookupError::InvalidAnswer { .. }),
+                "{answer}: {err:?}"
+            );
+        }
+        let base = serve_pull_answer(200, &[], "not json".to_string()).await;
+        assert!(matches!(
+            look_up(&base).await,
+            Err(PrLookupError::InvalidAnswer { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn lookup_errors_are_typed_and_their_text_made_safe() {
+        let base = serve_pull_answer(404, &[], r#"{"message":"Not Found"}"#.into()).await;
+        assert_eq!(
+            look_up(&base).await.unwrap_err(),
+            PrLookupError::NotFound {
+                repo: "acme/frob".into(),
+                number: 7
+            }
+        );
+
+        let hostile = r#"{"message":"Bad credentials\u001b[31m\nforged: line"}"#;
+        let base = serve_pull_answer(401, &[], hostile.into()).await;
+        assert_eq!(
+            look_up(&base).await.unwrap_err(),
+            PrLookupError::Refused {
+                status: 401,
+                message: "Bad credentials [31m".into()
+            }
+        );
+
+        let base = serve_pull_answer(
+            403,
+            &[("x-ratelimit-remaining", "0")],
+            r#"{"message":"API rate limit exceeded"}"#.into(),
+        )
+        .await;
+        assert_eq!(
+            look_up(&base).await.unwrap_err(),
+            PrLookupError::RateLimited("API rate limit exceeded".into())
+        );
+
+        let base = serve_pull_answer(502, &[], "<html>bad gateway</html>".into()).await;
+        assert!(matches!(
+            look_up(&base).await.unwrap_err(),
+            PrLookupError::Unavailable(m) if m.starts_with("HTTP 502")
+        ));
+
+        let client = reqwest::Client::new();
+        for (repo, number) in [("acme/frob", 0), ("not a repo", 7)] {
+            assert!(matches!(
+                get_github_pull_request(&client, "http://127.0.0.1:1", repo, number, None).await,
+                Err(PrLookupError::InvalidRequest(_))
+            ));
+        }
+    }
 
     #[test]
     fn test_format_mr_subject_versions() {
