@@ -341,14 +341,14 @@ impl ForgeWorker {
                     )
                     .await
                     {
-                        Ok(true) => {
+                        Ok(outcome) if outcome.queued() => {
                             info!(
                                 "Polled and queued GitHub PR {}#{} (head {}) for review",
                                 repo, pr_number, head_short
                             );
                             total_ingested += 1;
                         }
-                        Ok(false) => {}
+                        Ok(_) => {}
                         Err(e) => {
                             error!(
                                 "Failed to ingest polled GitHub PR {}#{}: {}",

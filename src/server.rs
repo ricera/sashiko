@@ -4393,16 +4393,45 @@ async fn forge_webhook(
     })))
 }
 
+/// What [`ingest_forge_pull_request`] did with one pull request revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrIngestOutcome {
+    /// Dependabot opened it, so it is not reviewed and no row was written.
+    Dependabot,
+    /// Its placeholder is Fetching and a fetch was queued. `found` says
+    /// whether the row is new, was reset or was already being fetched.
+    Queued {
+        patchset_id: i64,
+        found: crate::db::PlaceholderState,
+    },
+    /// Its placeholder is not Fetching, so no fetch was queued: the row was
+    /// kept as it stood (`found`), or a newer revision of the pull request
+    /// outranked it and it was cancelled. `status` is the row's status
+    /// after the call.
+    NotQueued {
+        patchset_id: i64,
+        found: crate::db::PlaceholderState,
+        status: Option<String>,
+    },
+}
+
+impl PrIngestOutcome {
+    /// Whether a fetch was queued.
+    pub fn queued(&self) -> bool {
+        matches!(self, Self::Queued { .. })
+    }
+}
+
 /// Persist a forge pull/merge request placeholder and enqueue its git fetch in
-/// `fetch_queue`. Returns `Ok(true)` when a fetch was queued, or `Ok(false)`
-/// when skipped (Dependabot author or revision already in an active/completed
-/// review state).
+/// `fetch_queue`, and say what was done ([`PrIngestOutcome`]): a fetch is
+/// queued unless Dependabot opened the pull request or the revision is
+/// already in an active or completed review state.
 pub async fn ingest_forge_pull_request(
     db: &Database,
     fetch_sender: &mpsc::Sender<FetchRequest>,
     forge_name: &str,
     metadata: crate::forge::ForgeMetadata,
-) -> Result<bool, String> {
+) -> Result<PrIngestOutcome, String> {
     if let Some(ref author) = metadata.author
         && crate::forge::is_dependabot_author(author)
     {
@@ -4412,7 +4441,7 @@ pub async fn ingest_forge_pull_request(
             metadata.pr_number,
             crate::forge::loggable(author)
         );
-        return Ok(false);
+        return Ok(PrIngestOutcome::Dependabot);
     }
 
     if crate::fetcher::url_has_embedded_credentials(metadata.repo_url.as_deref()) {
@@ -4433,8 +4462,8 @@ pub async fn ingest_forge_pull_request(
         format!("{}-{}", repo, metadata.pr_number)
     });
 
-    let ps_id = db
-        .create_fetching_patchset(
+    let placeholder = db
+        .queue_fetching_patchset(
             &placeholder_id,
             &format!("Fetching {} PR/MR: {}", forge_name, subject),
             None,
@@ -4446,10 +4475,10 @@ pub async fn ingest_forge_pull_request(
         )
         .await
         .map_err(|e| format!("Failed to create placeholder patchset: {}", e))?;
+    let ps_id = placeholder.id;
 
-    let should_enqueue = match db.get_patchset_status(ps_id).await {
-        Ok(Some(status)) => status == "Fetching",
-        Ok(None) => false,
+    let status = match db.get_patchset_status(ps_id).await {
+        Ok(status) => status,
         Err(e) => {
             fail_fetching_patchset_logged(
                 db,
@@ -4464,8 +4493,12 @@ pub async fn ingest_forge_pull_request(
         }
     };
 
-    if !should_enqueue {
-        return Ok(false);
+    if status.as_deref() != Some("Fetching") {
+        return Ok(PrIngestOutcome::NotQueued {
+            patchset_id: ps_id,
+            found: placeholder.state,
+            status,
+        });
     }
 
     if let Err(e) = db
@@ -4494,7 +4527,10 @@ pub async fn ingest_forge_pull_request(
     };
     let _ = fetch_sender.try_send(req);
 
-    Ok(true)
+    Ok(PrIngestOutcome::Queued {
+        patchset_id: ps_id,
+        found: placeholder.state,
+    })
 }
 
 async fn list_bugs(
@@ -5601,6 +5637,73 @@ mod tests {
 
     fn message_json(role: &str, content: &str) -> String {
         serde_json::json!({ "role": role, "content": content }).to_string()
+    }
+
+    /// ingest_forge_pull_request says what it did with a revision: nothing
+    /// for Dependabot, a queued fetch for a new head and again while it is
+    /// still being fetched, and no fetch once the head is reviewed.
+    #[tokio::test]
+    async fn test_ingest_forge_pull_request_reports_its_outcome() {
+        use crate::db::PlaceholderState;
+        let db_settings = crate::settings::DatabaseSettings {
+            url: ":memory:".to_string(),
+            token: String::new(),
+        };
+        let db = Database::new(&db_settings).await.unwrap();
+        db.migrate().await.unwrap();
+        let (fetch_tx, mut fetch_rx) = mpsc::channel(10);
+        let metadata = |author: &str| crate::forge::ForgeMetadata {
+            repo_url: Some("https://github.com/acme/frob.git".to_string()),
+            base_sha: "a".repeat(40),
+            head_sha: "b".repeat(40),
+            pr_number: 7,
+            pr_title: Some("frob: fix".to_string()),
+            pr_url: Some("https://github.com/acme/frob/pull/7".to_string()),
+            author: Some(author.to_string()),
+        };
+
+        let skipped =
+            ingest_forge_pull_request(&db, &fetch_tx, "GitHub", metadata("dependabot[bot]"))
+                .await
+                .unwrap();
+        assert_eq!(skipped, PrIngestOutcome::Dependabot);
+        assert!(fetch_rx.try_recv().is_err());
+
+        let first = ingest_forge_pull_request(&db, &fetch_tx, "GitHub", metadata("dev"))
+            .await
+            .unwrap();
+        let PrIngestOutcome::Queued { patchset_id, found } = first.clone() else {
+            panic!("{first:?}");
+        };
+        assert_eq!(found, PlaceholderState::Created);
+        assert!(fetch_rx.try_recv().is_ok());
+
+        let again = ingest_forge_pull_request(&db, &fetch_tx, "GitHub", metadata("dev"))
+            .await
+            .unwrap();
+        assert_eq!(
+            again,
+            PrIngestOutcome::Queued {
+                patchset_id,
+                found: PlaceholderState::AlreadyFetching
+            }
+        );
+
+        db.update_patchset_status(patchset_id, "Reviewed")
+            .await
+            .unwrap();
+        let reviewed = ingest_forge_pull_request(&db, &fetch_tx, "GitHub", metadata("dev"))
+            .await
+            .unwrap();
+        assert_eq!(
+            reviewed,
+            PrIngestOutcome::NotQueued {
+                patchset_id,
+                found: PlaceholderState::Kept(crate::ReviewStatus::Reviewed),
+                status: Some("Reviewed".to_string()),
+            }
+        );
+        assert!(!reviewed.queued());
     }
 
     /// A running review's stream is a transcript like its finished log, so a
