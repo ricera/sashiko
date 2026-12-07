@@ -135,18 +135,22 @@ pub fn stop_cause(err: &anyhow::Error) -> StageStopCause {
         .map_or(StageStopCause::Error, |stopped| stopped.cause.into())
 }
 
-/// The reason a stage reports for the error that stopped it: every message
-/// in the error's chain, outermost first, joined by ": ".
+/// The reason an error gives: every message in its chain, outermost first,
+/// trimmed and joined by ": ", the one formatting a failed stage's reason
+/// and a local review's error share.
 ///
-/// A link that repeats the one before it is left out. The session wraps each
-/// error it returns in a [`crate::ai::SessionFailure`] whose message is that
-/// error's own, to carry the partial history; listed in full, the chain
-/// would say every reason twice.
+/// A blank link, and a link that the one before it already says, are left
+/// out. The session wraps each error it returns in a
+/// [`crate::ai::SessionFailure`] whose message is that error's own, to carry
+/// the partial history, and a stage and the workflow wrap it again with a
+/// message that quotes it; listed in full, the chain would say every reason
+/// two or three times.
 pub fn failure_reason(err: &anyhow::Error) -> String {
     let mut links: Vec<String> = Vec::new();
     for link in err.chain().map(ToString::to_string) {
-        if links.last() != Some(&link) {
-            links.push(link);
+        let link = link.trim();
+        if !link.is_empty() && links.last().is_none_or(|prev| !prev.contains(link)) {
+            links.push(link.to_string());
         }
     }
     links.join(": ")

@@ -24,7 +24,7 @@ pub mod stage;
 
 pub use engine::{
     CUT_SHORT_REASON, ParallelGroupFailed, StageFailure, StageRunRecord, StageStopCause,
-    WorkflowEngine, WorkflowFailure, WorkflowOutcome,
+    WorkflowEngine, WorkflowFailure, WorkflowOutcome, failure_reason,
 };
 pub use events::WorkflowEvent;
 pub use graph::{Workflow, WorkflowBuilder, WorkflowStep};

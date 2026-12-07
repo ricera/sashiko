@@ -1476,22 +1476,6 @@ async fn review_patch_attempts(
     result
 }
 
-/// Formats an `anyhow::Error` chain on a single human-readable line, omitting
-/// redundant inner causes whose text is already contained in an outer wrapper
-/// (such as `WorkflowFailure` and `SessionFailure`, which embed `err.to_string()`
-/// in their own display messages).
-fn format_error_chain(err: &anyhow::Error) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for cause in err.chain() {
-        let msg = cause.to_string();
-        let trimmed = msg.trim();
-        if !trimmed.is_empty() && parts.last().is_none_or(|prev| !prev.contains(trimmed)) {
-            parts.push(trimmed.to_string());
-        }
-    }
-    parts.join(": ")
-}
-
 /// Lists the failed patches (and any failed series design assessment) in order.
 fn combined_review_error(mut errors: Vec<(i64, String)>) -> String {
     errors.sort_by_key(|(patch_index, _)| *patch_index);
@@ -2351,7 +2335,7 @@ async fn run_worker_in_worktree(
                         failed_outcomes.push((patch_index, wf.outcome.clone()));
                     }
                     let stopped_by = review_stopped_by(&err);
-                    let err = format_error_chain(&err);
+                    let err = crate::workflow::failure_reason(&err);
                     mark_patch_review_incomplete(
                         &mut patch_results_local,
                         patch_index,
@@ -2401,7 +2385,7 @@ async fn run_worker_in_worktree(
                 if let Some(wf) = err.downcast_ref::<crate::workflow::WorkflowFailure>() {
                     failed_outcomes.push((i64::MAX, wf.outcome.clone()));
                 }
-                review_errors.push((i64::MAX, format_error_chain(&err)));
+                review_errors.push((i64::MAX, crate::workflow::failure_reason(&err)));
             }
         }
     }
@@ -3761,14 +3745,14 @@ mod tests {
             outcome: crate::workflow::WorkflowOutcome::default(),
         });
         assert_eq!(
-            format_error_chain(&wf_wrapped),
+            crate::workflow::failure_reason(&wf_wrapped),
             "Stage 'pre-screen' failed after 1 turns: Permission denied: missing key"
         );
 
         let distinct =
             anyhow!("Unsupported openai api: foo").context("Failed to create AI provider");
         assert_eq!(
-            format_error_chain(&distinct),
+            crate::workflow::failure_reason(&distinct),
             "Failed to create AI provider: Unsupported openai api: foo"
         );
     }
