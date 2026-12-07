@@ -51,7 +51,14 @@ curl http://localhost:8080/
 
 #### Option A: Test with Real GitHub PR
 
-Use the trigger script to review any public GitHub PR:
+With `forge.enabled = true` and the repository in `forge.repos`, ask the
+daemon to review a pull request by its number (see
+[Reviewing a Pull Request by Number](#reviewing-a-pull-request-by-number)):
+```bash
+sashiko-cli submit 'owner/repo#12345'
+```
+
+Or use the trigger script to send any public GitHub PR as a webhook:
 ```bash
 ./scripts/trigger_github_pr_review.sh torvalds/linux 12345
 ```
@@ -278,6 +285,43 @@ poll_interval_secs = 120
 ```
 
 **Note:** All repositories must be accessible from the git repository configured in `Settings.toml` or Sashiko will fail to fetch the commits.
+
+### Reviewing a Pull Request by Number
+
+A daemon that GitHub cannot reach receives no webhooks, and an operator may
+want a missed pull request, or a finished head, reviewed on demand. The daemon
+looks the number up through the Pulls REST API, with the poller's credentials,
+and queues the pull request's current head exactly as a webhook delivery
+would. It serves the repositories `forge.repos` lists (or the one the `origin`
+remote names); a private repository needs `api_token` (a fine-grained token
+with read access to pull requests) or a GitHub App.
+
+A deployment that reviews only on request turns polling off:
+
+```toml
+[forge]
+enabled = true
+provider = "github"
+repos = ["owner/repo"]
+poll_interval_secs = 0
+post_mode = "off"    # or "dry_run" / "live" to post the review comment
+```
+
+Then, from the daemon's host:
+
+```bash
+sashiko-cli submit '#42'                 # the one repository it serves
+sashiko-cli submit 'owner/repo#42'       # one of several
+sashiko-cli submit https://github.com/owner/repo/pull/42
+sashiko-cli rerun --pr 42                # review a finished head again
+```
+
+Quote `#42`: an unquoted `#42` is a shell comment. The reply says whether the
+head was queued, is already being reviewed, already finished (with the
+`rerun --pr` that reviews it again), or was outranked by a newer push. The
+same request is `POST /api/pr/review` with `{"number": 42, "repo":
+"owner/repo", "mode": "review_head" | "rerun_head"}`; it needs the Ingest
+permission, and Review as well for `rerun_head`.
 
 ## Webhook Payload Reference
 

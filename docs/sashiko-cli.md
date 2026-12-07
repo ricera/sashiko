@@ -40,8 +40,18 @@ sashiko-cli submit [OPTIONS] [INPUT]
 
 **Arguments:**
 
-- `INPUT` -- Revision range, commit SHA, mbox file path, or lore.kernel.org
-  URL. Defaults to `HEAD` if in a git repo, or reads mbox from stdin if piped.
+- `INPUT` -- Revision range, commit SHA, mbox file path, lore.kernel.org
+  URL, or a GitHub pull request the daemon serves: `'#N'`, `pr-N`, `pr/N`,
+  `prN` or `pr#N` when it serves one repository, `owner/name#N`, or the pull
+  request's URL. Quote `'#N'`: the shell drops an unquoted `#N` as a comment.
+  A bare `N` is a git revision. Defaults to `HEAD` if in a git repo, or reads
+  mbox from stdin if piped.
+
+A pull request is looked up by the daemon and its current head queued as a
+webhook delivery would queue it (see
+[GITHUB_SETUP.md](GITHUB_SETUP.md#reviewing-a-pull-request-by-number)).
+`--repo`, `--baseline`, `--skip-subject` and `--only-subject` are refused with
+a pull request, and `--type` turns the recognition off.
 
 **Options:**
 
@@ -131,9 +141,12 @@ review of a patchset sitting in the `Awaiting Review` status.
 
 ```
 sashiko-cli rerun <ID>
+sashiko-cli rerun --pr <PR>
 ```
 
-`ID` is a numeric patchset ID.
+`ID` is a numeric patchset ID. `--pr` takes a pull request the daemon serves
+(`N`, `'#N'`, `owner/name#N` or its URL): its current head is queued, and
+reviewed again if it already finished.
 
 ### cancel
 

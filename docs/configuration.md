@@ -66,14 +66,14 @@ Optional. Controls forge (GitHub/GitLab) webhook integration, GitHub App comment
 | `disable_nntp` | bool | `true` | Disable NNTP ingestion when forge is enabled. |
 | `provider` | string | -- | Forge provider: `"github"` or `"gitlab"`. |
 | `webhook_secret` | string | -- | Webhook signing token or shared secret for authenticating incoming requests. When configured, requests are authenticated via signature verification, which is the only way a forge can authenticate. See the [Webhook Security Guide](WEBHOOK_SECURITY.md). |
-| `api_token` | string | -- | Forge API token. Posts reviews to GitHub and authenticates pull request polling when no GitHub App is configured, and authenticates HTTPS fetches of branches from gitlab.com. Prefer `SASHIKO__FORGE__API_TOKEN` over writing it to disk. |
+| `api_token` | string | -- | Forge API token. Posts reviews to GitHub and authenticates pull request polling and reviewing a pull request by number when no GitHub App is configured, and authenticates HTTPS fetches of branches from gitlab.com. Prefer `SASHIKO__FORGE__API_TOKEN` over writing it to disk. |
 | `post_mode` | string | `"off"` | Whether reviews are posted back to the pull request: `"off"` (not posted), `"dry_run"` (recorded in the outbox as Dry-Run, never sent), or `"live"` (posted, after any embargo). Posting is implemented for GitHub only. |
 | `app_id` | integer | -- | GitHub App ID. Together with `installation_id` and a private key, posting and pull request polling authenticate as the App instead of with `api_token`. |
 | `installation_id` | integer | -- | GitHub App installation ID. |
 | `app_private_key` | string | -- | GitHub App private key (PEM). Takes precedence over `app_private_key_path`. |
 | `app_private_key_path` | string | -- | Path to the GitHub App private key (PEM). |
-| `repos` | string or list | `[]` | GitHub `"owner/repo"` repositories to reconcile periodically via the Pulls REST API (accepts a TOML array or a comma-separated string via `SASHIKO__FORGE__REPOS`). When empty and `forge.enabled = true`, auto-detects the GitHub repository from the `origin` remote of `git.repository_path`. |
-| `poll_interval_secs` | integer | `120` | Interval in seconds between periodic GitHub Pulls REST API reconciliation passes (`0` disables polling while keeping webhook ingestion active). |
+| `repos` | string or list | `[]` | GitHub `"owner/repo"` repositories to reconcile periodically via the Pulls REST API, and the ones whose pull requests may be reviewed by number (`POST /api/pr/review`, `sashiko-cli submit '#N'`) (accepts a TOML array or a comma-separated string via `SASHIKO__FORGE__REPOS`). When empty and `forge.enabled = true`, auto-detects the GitHub repository from the `origin` remote of `git.repository_path`. |
+| `poll_interval_secs` | integer | `120` | Interval in seconds between periodic GitHub Pulls REST API reconciliation passes (`0` disables polling while keeping webhook ingestion and review by number active). |
 | `bot_login` | string | unset | Forge login Sashiko posts reviews as. Fetched PR comments that start with the Sashiko review header are ignored as Sashiko's own output only when posted by this login; when unset, only when posted by a GitHub App account (login ending in `[bot]`). |
 
 > **Security:** When `Settings.toml` contains secrets, restrict file
