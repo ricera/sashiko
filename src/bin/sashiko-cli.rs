@@ -19,7 +19,8 @@ use reqwest::Client;
 use sashiko::activity::{Phase, StageTiming, format_duration};
 use sashiko::api::{
     ActivityEntry, ActivityResponse, PatchToolCalls, PatchsetActivityResponse, PatchsetsResponse,
-    SubmitRequest, SubmitResponse, ToolCallCounts,
+    PrReviewMode, PrReviewOutcome, PrReviewRequest, PrReviewResponse, SubmitRequest,
+    SubmitResponse, ToolCallCounts,
 };
 use sashiko::auth::LocalToken;
 use sashiko::finding_view::{self, FindingLine};
@@ -104,14 +105,19 @@ struct ShowOptions {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Submit a patch or range for review
+    /// Submit a patch, a range or a pull request for review
     Submit {
-        /// Revision range, commit SHA, or path to mbox file.
+        /// Revision range, commit SHA, path to mbox file, or a GitHub pull
+        /// request the daemon serves: '#N', pr-N, pr/N, prN or pr#N when it
+        /// serves one repository, owner/name#N, or the pull request's URL.
+        /// Quote '#N': the shell drops an unquoted #N as a comment, and submit
+        /// then reviews HEAD. A bare N is a git revision, not a pull request.
         /// Defaults to "HEAD" if in a git repo, or reads from stdin if piped.
         #[arg(value_name = "INPUT")]
         input: Option<String>,
 
-        /// Explicitly set type (overrides auto-detection)
+        /// Explicitly set type (overrides auto-detection, including the
+        /// recognition of a pull request)
         #[arg(long, value_enum)]
         r#type: Option<SubmitType>,
 
@@ -187,9 +193,17 @@ enum Commands {
         diff: Option<String>,
     },
     /// Request a re-review of a completed patchset
+    /// Request a re-review of a completed patchset or pull request
     Rerun {
         /// ID of the patchset to re-review
-        id: i64,
+        #[arg(required_unless_present = "pr")]
+        id: Option<i64>,
+
+        /// Review a pull request the daemon serves again: N, '#N',
+        /// owner/name#N or its URL. Its current head is queued, and reviewed
+        /// again if it already finished.
+        #[arg(long, value_name = "PR", conflicts_with = "id")]
+        pr: Option<String>,
     },
     /// Cancel a pending review
     Cancel {
@@ -533,7 +547,15 @@ async fn run_command(
             };
             handle_show(client, base_url, id, watch, format, opts).await
         }
-        Commands::Rerun { id } => handle_rerun(client, base_url, id, format).await,
+        Commands::Rerun { id, pr } => match (id, pr) {
+            (Some(id), None) => handle_rerun(client, base_url, id, format).await,
+            (None, Some(pr)) => {
+                let reference = parse_rerun_pr(&pr)?;
+                let request = reference.into_request(PrReviewMode::RerunHead);
+                handle_pr_review(client, base_url, &request, format).await
+            }
+            _ => anyhow::bail!("give a patchset id or --pr, not both"),
+        },
         Commands::Cancel { id, force } => handle_cancel(client, base_url, id, force, format).await,
         Commands::Local {
             input,
@@ -962,6 +984,19 @@ async fn handle_submit(
     only_subjects: Option<Vec<String>>,
     format: OutputFormat,
 ) -> Result<()> {
+    if explicit_type.is_none()
+        && let Some(reference) = input.as_deref().and_then(parse_pr_reference)
+    {
+        refuse_series_options(&[
+            (repo.is_some(), "--repo"),
+            (baseline.is_some(), "--baseline"),
+            (skip_subjects.is_some(), "--skip-subject"),
+            (only_subjects.is_some(), "--only-subject"),
+        ])?;
+        let request = reference?.into_request(PrReviewMode::ReviewHead);
+        return handle_pr_review(client, base_url, &request, format).await;
+    }
+
     let url = format!("{}/api/submit", base_url);
 
     // DWIM Detection Logic
@@ -2717,6 +2752,223 @@ async fn handle_show_diff(
     Ok(())
 }
 
+/// A pull request typed on the command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrReference {
+    /// `owner/name`, or `None` for a bare number that means the one
+    /// repository the daemon serves.
+    repo: Option<String>,
+    number: i64,
+}
+
+impl PrReference {
+    /// The request that asks the daemon to review this pull request.
+    fn into_request(self, mode: PrReviewMode) -> PrReviewRequest {
+        PrReviewRequest {
+            number: self.number,
+            repo: self.repo,
+            mode,
+        }
+    }
+}
+
+/// The short forms of a pull request number, matched without case. The
+/// longer prefixes come first so that "pr/20" is not read as "pr" followed
+/// by "/20".
+const PR_SHORT_PREFIXES: [&str; 5] = ["#", "pr/", "pr#", "pr-", "pr"];
+
+/// The other hosts in github.com's own URLs: its API host and its www alias.
+const GITHUB_COM_ALIASES: [&str; 2] = ["api.github.com", "www.github.com"];
+
+/// Recognises a pull request typed on the command line: `#N`, `pr/N`,
+/// `pr#N`, `pr-N` and `prN` without case, `owner/name#N`, or an http(s) URL
+/// with a `pull` or `pulls` segment before the number. N is a positive
+/// number of ASCII digits; a bare N is a git revision and is not read as a
+/// pull request. `None` means the input is not a pull request reference;
+/// `Some(Err(..))` means it is one this command cannot serve, such as a URL
+/// on another host than github.com, which is refused rather than submitted
+/// as a revision.
+fn parse_pr_reference(input: &str) -> Option<Result<PrReference>> {
+    let input = input.trim();
+    if has_http_scheme(input) {
+        return parse_pr_url(input);
+    }
+    if let Some((repo, digits)) = input.rsplit_once('#')
+        && !repo.is_empty()
+        && is_owner_name(repo)
+    {
+        return pr_number(digits).map(|number| {
+            Ok(PrReference {
+                repo: Some(repo.to_string()),
+                number,
+            })
+        });
+    }
+    let lowered = input.to_ascii_lowercase();
+    let digits = PR_SHORT_PREFIXES
+        .iter()
+        .find_map(|prefix| lowered.strip_prefix(prefix))?;
+    pr_number(digits).map(|number| Ok(PrReference { repo: None, number }))
+}
+
+/// `rerun --pr`'s value: any form [`parse_pr_reference`] reads, or a bare
+/// number, which here can only mean a pull request.
+fn parse_rerun_pr(value: &str) -> Result<PrReference> {
+    if let Some(number) = pr_number(value.trim()) {
+        return Ok(PrReference { repo: None, number });
+    }
+    parse_pr_reference(value)
+        .unwrap_or_else(|| anyhow::bail!("--pr takes N, '#N', owner/name#N or a pull request URL"))
+}
+
+/// Whether `text` is `owner/name`: two non-empty segments of ASCII letters,
+/// digits, '-', '_' and '.', as GitHub spells them.
+fn is_owner_name(text: &str) -> bool {
+    let valid = |segment: &str| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    text.split_once('/')
+        .is_some_and(|(owner, name)| valid(owner) && valid(name))
+}
+
+/// Whether `input` starts with "http://" or "https://", in any case.
+fn has_http_scheme(input: &str) -> bool {
+    input.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
+}
+
+/// The positive number `text` spells in ASCII digits alone. A sign, a space
+/// or any other character makes it no number.
+fn pr_number(text: &str) -> Option<i64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<i64>().ok().filter(|number| *number > 0)
+}
+
+/// The pull request an http(s) URL names: the first `pull` or `pulls`
+/// segment followed by a number, and the two segments before it as owner and
+/// name, which reads the web form and the API form
+/// (".../repos/owner/name/pulls/N") alike. The query, the fragment and
+/// anything after the number are ignored, and credentials are never sent
+/// on. A URL on a host other than github.com is refused: the daemon reviews
+/// github.com pull requests only, and reading another host's number as one
+/// of its own would review a different change.
+fn parse_pr_url(url: &str) -> Option<Result<PrReference>> {
+    let (_, rest) = url.split_once("://")?;
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = rest.split_once('/')?;
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let (marker, number) = segments.iter().enumerate().find_map(|(index, segment)| {
+        let is_marker =
+            segment.eq_ignore_ascii_case("pull") || segment.eq_ignore_ascii_case("pulls");
+        let number = segments.get(index + 1).and_then(|next| pr_number(next));
+        number.filter(|_| is_marker).map(|number| (index, number))
+    })?;
+    let [.., owner, name] = segments.get(..marker)? else {
+        return None;
+    };
+    if host != "github.com" && !GITHUB_COM_ALIASES.contains(&host.as_str()) {
+        return Some(Err(anyhow::anyhow!(
+            "{} is not a github.com pull request; the daemon reviews github.com pull requests only",
+            finding_view::sanitize_one_line(&host, 100)
+        )));
+    }
+    let repo = format!("{owner}/{name}");
+    if !is_owner_name(&repo) {
+        return None;
+    }
+    Some(Ok(PrReference {
+        repo: Some(repo),
+        number,
+    }))
+}
+
+/// Refuses submit's series options for a pull request. The daemon fetches a
+/// pull request from its repository and reviews every commit of it, so none
+/// of them would be applied, and an option silently ignored would review
+/// something other than what was asked for. `given` pairs each option's
+/// presence with its name.
+fn refuse_series_options(given: &[(bool, &str)]) -> Result<()> {
+    let names: Vec<&str> = given
+        .iter()
+        .filter_map(|(present, name)| present.then_some(*name))
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{} cannot be used with a pull request: the daemon fetches it from its \
+         repository and reviews every commit of it",
+        names.join(", ")
+    )
+}
+
+/// The longest line of the daemon's reply printed for a pull request.
+const PR_REPLY_MAX_CHARS: usize = 1000;
+
+/// One line of the daemon's reply, safe to print: it can carry a stored
+/// status or a line of GitHub's error text.
+fn reply_line(text: &str) -> String {
+    finding_view::sanitize_one_line(text, PR_REPLY_MAX_CHARS)
+}
+
+/// The colour an outcome's message is printed in: green when a review was
+/// queued, yellow when nothing new was.
+fn pr_review_color(outcome: PrReviewOutcome) -> Color {
+    match outcome {
+        PrReviewOutcome::Queued | PrReviewOutcome::RerunQueued => Color::Green,
+        PrReviewOutcome::AlreadyInProgress | PrReviewOutcome::AlreadyFinished => Color::Yellow,
+    }
+}
+
+/// Asks the daemon to review a pull request by number and prints what it
+/// did. The daemon looks the number up, since it knows which repositories it
+/// serves and holds the forge credentials, and queues the head the way a
+/// webhook delivery would.
+async fn handle_pr_review(
+    client: &Client,
+    base_url: &str,
+    request: &PrReviewRequest,
+    format: OutputFormat,
+) -> Result<()> {
+    let url = format!("{}/api/pr/review", base_url);
+    let resp = client.post(&url).json(request).send().await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let detail = reply_line(&resp.text().await.unwrap_or_default());
+        if detail.is_empty() {
+            anyhow::bail!("Could not review PR #{} ({})", request.number, status);
+        }
+        anyhow::bail!(
+            "Could not review PR #{} ({}): {}",
+            request.number,
+            status,
+            detail
+        );
+    }
+    let reply: PrReviewResponse = resp.json().await?;
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&reply)?),
+        OutputFormat::Text => {
+            print_colored(pr_review_color(reply.outcome), &reply_line(&reply.message));
+            println!();
+        }
+    }
+    Ok(())
+}
+
 async fn handle_rerun(
     client: &Client,
     base_url: &str,
@@ -3402,6 +3654,146 @@ fn format_timestamp(ts: i64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pr_references_are_recognised_without_swallowing_git_revisions() {
+        let number = |n| PrReference {
+            repo: None,
+            number: n,
+        };
+        let in_repo = |repo: &str, n| PrReference {
+            repo: Some(repo.to_string()),
+            number: n,
+        };
+        for (input, expected) in [
+            ("#20", number(20)),
+            (" #20 ", number(20)),
+            ("pr/20", number(20)),
+            ("PR20", number(20)),
+            ("pr#20", number(20)),
+            ("Pr-20", number(20)),
+            ("acme/frob#20", in_repo("acme/frob", 20)),
+            (
+                "https://github.com/Acme/Frob/pull/967/files",
+                in_repo("Acme/Frob", 967),
+            ),
+            (
+                "HTTPS://GitHub.com/o/r/PULL/5?diff=split#discussion_r1",
+                in_repo("o/r", 5),
+            ),
+            (
+                "https://api.github.com/repos/o/r/pulls/5",
+                in_repo("o/r", 5),
+            ),
+            ("https://www.github.com/o/r/pull/5", in_repo("o/r", 5)),
+            (
+                "https://user:token@github.com/o/r/pull/5",
+                in_repo("o/r", 5),
+            ),
+        ] {
+            assert_eq!(
+                parse_pr_reference(input).map(|r| r.unwrap()),
+                Some(expected),
+                "{input}"
+            );
+        }
+
+        // Another host's pull request is refused, not submitted as a revision.
+        for input in [
+            "https://ghe.example.com/o/r/pull/5",
+            "https://github.com.evil.example/o/r/pull/5",
+        ] {
+            assert!(matches!(parse_pr_reference(input), Some(Err(_))), "{input}");
+        }
+
+        for input in [
+            "20",
+            "HEAD",
+            "HEAD~3..HEAD",
+            "ffad4278c2ac^..11016c795eec",
+            "/tmp/series.mbox",
+            "20260101.abcdef@lore.kernel.org",
+            "-",
+            "#0",
+            "#-1",
+            "#+20",
+            "#abc",
+            "#2 0",
+            "#",
+            "pr",
+            "prefix-20",
+            "#99999999999999999999",
+            "acme/frob#0",
+            "a/b/c#3",
+            "../x#3",
+            "https://github.com/o/r",
+            "https://github.com/o/r/pull/0",
+            "https://github.com/o/r/issues/20",
+            "https://github.com/pull/20",
+            "https://gitlab.com/group/repo/-/merge_requests/7",
+            "ftp://github.com/o/r/pull/20",
+            "git@github.com:o/r.git",
+        ] {
+            assert!(parse_pr_reference(input).is_none(), "{input}");
+        }
+    }
+
+    #[test]
+    fn rerun_pr_takes_a_bare_number_too() {
+        assert_eq!(
+            parse_rerun_pr("7").unwrap(),
+            PrReference {
+                repo: None,
+                number: 7
+            }
+        );
+        assert_eq!(
+            parse_rerun_pr("acme/frob#7").unwrap().repo.as_deref(),
+            Some("acme/frob")
+        );
+        assert!(parse_rerun_pr("0").is_err());
+        assert!(parse_rerun_pr("HEAD").is_err());
+    }
+
+    /// The request a reference becomes is the one the daemon accepts, which
+    /// refuses unknown keys.
+    #[test]
+    fn a_pr_reference_becomes_the_route_request() {
+        let request = PrReference {
+            repo: Some("acme/frob".into()),
+            number: 5,
+        }
+        .into_request(PrReviewMode::RerunHead);
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({"number": 5, "repo": "acme/frob", "mode": "rerun_head"})
+        );
+    }
+
+    #[test]
+    fn series_options_are_refused_for_a_pull_request() {
+        assert!(refuse_series_options(&[(false, "--repo"), (false, "--baseline")]).is_ok());
+        let err = refuse_series_options(&[
+            (true, "--repo"),
+            (false, "--baseline"),
+            (true, "--only-subject"),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.starts_with("--repo, --only-subject cannot"), "{err}");
+    }
+
+    #[test]
+    fn the_submit_help_says_to_quote_a_pr_number() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let help = cmd
+            .find_subcommand_mut("submit")
+            .expect("submit")
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("Quote '#N'"), "{help}");
+    }
 
     #[test]
     fn test_a_stage_failure_is_labelled_by_its_cause_or_its_legacy_flag() {
