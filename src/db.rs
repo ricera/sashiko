@@ -12740,7 +12740,8 @@ impl Database {
                     r.result_description, r.status, r.inline_review, {},
                     ai.tokens_in, ai.tokens_out, r.patch_id, r.id, ai.tokens_cached,
                     r.reference_repos, r.stage_failures, r.attempt, r.duration_seconds,
-                    r.stage_durations, r.earlier_attempts
+                    r.stage_durations, r.earlier_attempts, r.model, r.provider,
+                    r.prompts_hash
              FROM reviews r
              LEFT JOIN ai_interactions ai ON r.interaction_id = ai.id
              WHERE r.patchset_id = ? AND (r.patch_id IS NULL OR r.patch_id IN ({}))
@@ -12777,9 +12778,16 @@ impl Database {
                 "duration_seconds": r.get::<Option<i64>>(15)?,
                 "stage_durations": stored_json(r.get::<Option<String>>(16)?),
                 "earlier_attempts": stored_json(r.get::<Option<String>>(17)?),
-                "model": model_name,
-                "provider": provider,
-                "prompts_hash": prompts_git_hash,
+                // Each review's own run, since the patchset's columns name
+                // only the daemon that last picked the patchset up: a series
+                // resumed under a new build would otherwise credit it with
+                // the reviews an older one wrote. A row from before these
+                // columns were filled falls back to the patchset's.
+                "model": r.get::<Option<String>>(18)?.or_else(|| model_name.map(String::from)),
+                "provider": r.get::<Option<String>>(19)?.or_else(|| provider.map(String::from)),
+                "prompts_hash": r
+                    .get::<Option<String>>(20)?
+                    .or_else(|| prompts_git_hash.map(String::from)),
                 "baseline": baseline,
             });
             if include_logs && let Some(obj) = item.as_object_mut() {
@@ -22037,6 +22045,75 @@ mod tests {
             db.get_patchset_b4_cover_letter(id).await.unwrap(),
             Some(long),
             "a large one is compressed and read back whole"
+        );
+    }
+
+    /// The patchset page credits each review to the run that wrote it, not
+    /// to the daemon that last stamped the patchset; a review without its
+    /// own model, provider or hash falls back to the patchset's.
+    #[tokio::test]
+    async fn each_review_names_its_own_build_and_model() {
+        let db = setup_db().await;
+        let (ps_id, patch_id) = one_part_series(&db, "own_build", 91000).await;
+        let stamped = db
+            .create_review(
+                ps_id,
+                Some(patch_id),
+                "claude",
+                "opus-5",
+                None,
+                Some("hash-old"),
+            )
+            .await
+            .unwrap();
+        let unstamped = db
+            .create_review(ps_id, Some(patch_id), "claude", "opus-5", None, None)
+            .await
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE reviews SET model = NULL, provider = NULL WHERE id = ?",
+                libsql::params![unstamped],
+            )
+            .await
+            .unwrap();
+        // A later daemon picks the patchset up under another build and model.
+        db.conn
+            .execute(
+                "UPDATE patchsets SET model_name = 'opus-5.5', provider = 'gemini',
+                        prompts_git_hash = 'hash-new' WHERE id = ?",
+                libsql::params![ps_id],
+            )
+            .await
+            .unwrap();
+
+        let details = db
+            .get_patchset_details(ps_id, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let review = |id: i64| {
+            details["reviews"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        let own = review(stamped);
+        assert_eq!(
+            (&own["model"], &own["provider"], &own["prompts_hash"]),
+            (&json!("opus-5"), &json!("claude"), &json!("hash-old"))
+        );
+        let fallback = review(unstamped);
+        assert_eq!(
+            (
+                &fallback["model"],
+                &fallback["provider"],
+                &fallback["prompts_hash"]
+            ),
+            (&json!("opus-5.5"), &json!("gemini"), &json!("hash-new"))
         );
     }
 
