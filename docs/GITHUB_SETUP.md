@@ -340,6 +340,11 @@ An address of the last form that finds no single revision answers 404 with a
 one-line reason: no revision of that pull request is known, no head starts
 with the prefix, or the prefix starts several heads (give more of the commit).
 
+The review comment posted on a pull request links to the revision it
+describes by the third form, with 12 characters of the head commit, so an
+older comment keeps opening its own review after newer pushes. A revision
+whose head is unknown is linked by its stored slug.
+
 ## Webhook Payload Reference
 
 Sashiko processes the following fields from GitHub's `pull_request` webhook:
