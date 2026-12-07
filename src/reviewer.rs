@@ -957,27 +957,41 @@ impl Reviewer {
     }
 
     /// The cover letter of patchset `patchset_id`, from typed columns only:
-    /// its stored pull request description, when it has a non-blank one. A
-    /// cover message's body is never read, because its id says nothing about
-    /// where its text came from. A failed read is logged and the review runs
-    /// without a cover letter.
+    /// its sources in [`crate::cover_letter::CoverLetterSource::BY_PRECEDENCE`]
+    /// order, the first one that holds a cover letter by
+    /// [`crate::cover_letter::CoverLetter::from_stored`] being the only one
+    /// the model is given, so a description never sits beside a tracker's
+    /// prose. A cover message's body is never read, because its id says
+    /// nothing about where its text came from. A failed read of one source
+    /// is logged and the next is tried.
     async fn series_cover_letter(
         ctx: &ReviewContext,
         patchset_id: i64,
     ) -> Option<crate::cover_letter::CoverLetter> {
-        match ctx.db.get_patchset_mr_body(patchset_id).await {
-            Ok(description) => description.map(|text| crate::cover_letter::CoverLetter {
-                source: crate::cover_letter::CoverLetterSource::PullRequestDescription,
-                text,
-            }),
-            Err(e) => {
-                warn!(
-                    "Failed to read the cover letter of patchset {}: {}",
-                    patchset_id, e
-                );
-                None
+        use crate::cover_letter::{CoverLetter, CoverLetterSource};
+        for source in CoverLetterSource::BY_PRECEDENCE {
+            let stored = match source {
+                CoverLetterSource::B4Tracker => {
+                    ctx.db.get_patchset_b4_cover_letter(patchset_id).await
+                }
+                CoverLetterSource::PullRequestDescription => {
+                    ctx.db.get_patchset_mr_body(patchset_id).await
+                }
+            };
+            match stored {
+                Ok(Some(text)) => {
+                    if let Some(cover) = CoverLetter::from_stored(source, text) {
+                        return Some(cover);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warn!(
+                    "Failed to read the {:?} cover letter of patchset {}: {}",
+                    source, patchset_id, e
+                ),
             }
         }
+        None
     }
 
     async fn queue_forge_pr_comment(
@@ -14999,6 +15013,50 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             "mr_number": mr_number,
             "slug": slug,
         }))?)
+    }
+
+    /// The review takes its cover letter from the first source that holds
+    /// one: an edited tracker's prose over the description, the description
+    /// when the tracker holds only trailers once cleaned, nothing when
+    /// neither holds text.
+    #[tokio::test]
+    async fn the_cover_letter_is_the_first_source_that_holds_one() -> Result<()> {
+        use crate::cover_letter::CoverLetterSource;
+        let fixture =
+            WorkerFixture::new("#!/bin/sh\nexit 1\n", Arc::new(MockProvider), |_| {}).await?;
+        let (ctx, id) = (&fixture.ctx, fixture.patchset_id);
+        let cover = || Reviewer::series_cover_letter(ctx, id);
+
+        assert_eq!(cover().await, None, "neither column holds text");
+
+        ctx.db
+            .execute(
+                "UPDATE patchsets SET mr_body = 'Fixes the widget.' WHERE id = ?",
+                libsql::params![id],
+            )
+            .await?;
+        let only_description = cover().await.expect("the description");
+        assert_eq!(
+            only_description.source,
+            CoverLetterSource::PullRequestDescription
+        );
+
+        ctx.db
+            .set_patchset_b4_cover_letter(id, "Signed-off-by: A <a@x>\n\u{200B}")
+            .await?;
+        assert_eq!(
+            cover().await.map(|c| c.source),
+            Some(CoverLetterSource::PullRequestDescription),
+            "a tracker of trailers once cleaned leaves the description"
+        );
+
+        ctx.db
+            .set_patchset_b4_cover_letter(id, "Reworks the widget's locking.")
+            .await?;
+        let both = cover().await.expect("a cover letter");
+        assert_eq!(both.source, CoverLetterSource::B4Tracker);
+        assert_eq!(both.text, "Reworks the widget's locking.");
+        Ok(())
     }
 
     /// A row that names no head of its own pull request, or whose address

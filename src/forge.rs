@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::cover_letter::DESCRIPTION_TRUNCATED;
 use anyhow::Result;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
@@ -338,9 +339,6 @@ pub struct ForgeMetadata {
 /// body limit, so the cap is applied here to keep every stored revision, and
 /// every later rendering of it, bounded.
 pub const MAX_DESCRIPTION_BYTES: usize = 65536;
-
-/// What ends a description cut at [`MAX_DESCRIPTION_BYTES`].
-const DESCRIPTION_TRUNCATED: &str = "\n[truncated]";
 
 /// Reads a pull or merge request description from its JSON value.
 ///

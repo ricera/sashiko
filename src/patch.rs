@@ -1196,10 +1196,26 @@ pub fn extract_b4_cover_letter(message: &str) -> Option<String> {
         .split_once(B4_TRACKING_MARKER)
         .map_or(message, |(cover, _)| cover);
     let cover = strip_b4_comments(above_marker);
-    let has_prose = cover
+    has_b4_prose(&cover).then(|| cover.trim().to_string())
+}
+
+/// Whether a b4 cover letter holds prose: a line that is neither blank nor
+/// a known trailer once the text is cleaned by
+/// [`crate::cover_letter::sanitize_author_text`], as the cover-letter block
+/// cleans it. The test runs on the cleaned text because a line holding only
+/// an HTML comment or an invisible character is not blank to `str::trim`
+/// yet reaches the model as nothing, so on the raw text a lone signoff
+/// beside such a line would pass for a cover letter.
+fn has_b4_prose(cover: &str) -> bool {
+    crate::cover_letter::sanitize_author_text(cover)
         .lines()
-        .any(|line| !line.trim().is_empty() && !is_cover_letter_trailer(line));
-    has_prose.then(|| cover.trim().to_string())
+        .any(is_b4_prose_line)
+}
+
+/// Whether a line of a cleaned b4 cover letter is prose: neither blank nor
+/// a known trailer.
+pub(crate) fn is_b4_prose_line(line: &str) -> bool {
+    !line.trim().is_empty() && !is_cover_letter_trailer(line)
 }
 
 /// Applies b4's comment rules to a cover letter: `#` lines are emptied,

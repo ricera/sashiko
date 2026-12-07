@@ -350,6 +350,15 @@ whose head is unknown is linked by its stored slug.
 A pull request's description is where its author says what the change is
 for, so the review gives it to the model as the series cover letter.
 
+A series prepared with `b4 prep` states its intent in its tracker commit
+instead: when the pull request's commits start with a b4 tracker whose
+cover letter was edited, that prose is the cover letter and the
+description is not shown beside it. The fetcher drops the tracker from the
+series and keeps its prose without b4's `#` instructions and bookkeeping;
+an unedited template, or one holding only trailers once cleaned, is no
+cover letter, and the description is used as before. The block then names
+its source as "the cover letter of a b4-prepared series".
+
 ### Which description a review gets
 
 Each revision of a pull request stores a description of its own, the one

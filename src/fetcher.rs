@@ -121,6 +121,18 @@ async fn run_git_within(mut cmd: Command, limit: Duration, what: &str) -> Result
     }
 }
 
+/// The cover letter b4 tracker `message` (its body, without the subject)
+/// holds, as it is stored: its prose, capped at the description's cap
+/// because a commit message is unbounded, and only when the block that
+/// quotes it shows prose by [`crate::cover_letter::shows_b4_prose`], so a
+/// tracker whose block would quote only hidden characters, trailers or
+/// truncation notices is not stored to hide the pull request description.
+fn tracker_cover_letter_of(message: &str) -> Option<String> {
+    crate::patch::extract_b4_cover_letter(message)
+        .and_then(|prose| crate::forge::bounded_author_text(&prose))
+        .filter(|stored| crate::cover_letter::shows_b4_prose(stored))
+}
+
 /// The arguments of one `git fetch` with `args`, global options first.
 fn fetch_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
     crate::git_ops::GIT_REMOTE_FETCH_PROTOCOL_RESTRICTIONS
@@ -878,12 +890,9 @@ impl FetchAgent {
                         tracker_change_id = t.change_id;
                     }
                     // The first tracker that holds prose is the series'
-                    // cover letter; an unedited template holds none. Its
-                    // message is unbounded, so the prose is capped as a
-                    // description is.
+                    // cover letter; an unedited template holds none.
                     if tracker_cover_letter.is_none() {
-                        tracker_cover_letter = crate::patch::extract_b4_cover_letter(&meta.message)
-                            .and_then(|prose| crate::forge::bounded_author_text(&prose));
+                        tracker_cover_letter = tracker_cover_letter_of(&meta.message);
                     }
                 } else {
                     real_patches.push((sha, meta));
@@ -1383,6 +1392,37 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::io::Write;
+
+    /// A tracker whose prose the block would not quote is not read: prose
+    /// behind characters the cleaning removes, which fill the cap so that
+    /// only its marker would reach the model, or behind trailers that fill
+    /// the token budget. Prose that runs up to the cap is still read.
+    #[test]
+    fn a_tracker_is_read_only_when_its_block_quotes_prose() {
+        let tracker =
+            |cover: String| format!("{cover}\n\n{}\n{{}}", crate::patch::B4_TRACKING_MARKER);
+        for prefix in [
+            "\u{200B}".repeat(22_000),
+            "\u{FEFF}".repeat(22_000),
+            "\u{E0041}".repeat(17_000),
+            "Cc: x@y\n".repeat(1000),
+        ] {
+            let message = tracker(format!("{prefix}\nReal prose."));
+            assert!(
+                tracker_cover_letter_of(&message).is_none(),
+                "{:?}",
+                &prefix[..12]
+            );
+        }
+
+        let message = tracker("Real prose.\n".repeat(6000));
+        let Some(cover) = tracker_cover_letter_of(&message) else {
+            panic!("prose up to the cap is read");
+        };
+        assert!(cover.starts_with("Real prose.\n"));
+        assert!(cover.ends_with("\n[truncated]"));
+        assert!(cover.len() <= crate::forge::MAX_DESCRIPTION_BYTES);
+    }
 
     #[tokio::test]
     async fn test_fetch_agent_lifecycle() {

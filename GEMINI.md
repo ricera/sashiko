@@ -69,7 +69,7 @@ Sashiko reviews changes to its own repository using the `--project sashiko` prof
 - `location_repo.rs`: The repository a finding's location names (`LocationRepo`: the code under review or an attached reference), parsed against the patch's references, and the normalization of a `<repo>:<path>` prefix in a location's `file`.
 - `tree_index.rs`: The per-patch index of the trees a location can name (`TreeIndex`): every path of the code under review and of each attached reference, and, with a kernel reference attached, the names the code under review defines; built by the worker before the review runs so synchronous stage validators can check locations.
 - `finding_view.rs`: Typed one-line view of a review finding (severity, title, tags, location), shared by both CLIs.
-- `cover_letter.rs`: A series cover letter (a pull request's description), how its untrusted text is cleaned, and the prompt block that carries it.
+- `cover_letter.rs`: A series cover letter (a b4 tracker's prose or a pull request's description), the order its sources are taken in, how its untrusted text is cleaned, and the prompt block that carries it.
 - `git_cmd.rs` & `git_ops.rs`: Safe git process spawning and repository operations.
 - `repo_sync.rs`: Provisioning of the tree a daemon reviews (`sashiko repo sync`) and the daemon's startup check for it.
 - `patch.rs`, `baseline.rs`, `prerequisites.rs`: Patch parsing, baseline detection, and prerequisite series resolution.
