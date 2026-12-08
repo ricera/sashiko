@@ -165,6 +165,259 @@ impl<'a> TreeLayout<'a> {
     }
 }
 
+/// One finding of [`audit`], logged when the daemon starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditFinding {
+    /// A driver (it has a kernel reference) with no map: no maintainer note
+    /// is picked by path for it.
+    NoMap,
+    /// A map without a kernel reference: the tree is still a driver.
+    MapWithoutKernelReference,
+    /// A map value mainline does not have at `revision`: a typo, or a path
+    /// mainline has moved since the map was written.
+    TargetMissing {
+        from: String,
+        to: String,
+        revision: String,
+    },
+    /// The mainline revision the targets are checked against is not in the
+    /// kernel reference's repository (a shallow clone of an older kernel),
+    /// or there is no kernel reference: targets are not checked.
+    TargetsUnchecked { revision: Option<String> },
+    /// C sources of the driver under `dir` that no entry covers, neither
+    /// mapped nor excluded with an empty value: likely a directory the map
+    /// was not told about.
+    UncoveredSources { dir: String, files: usize },
+    /// The map entries whose files a maintainer note's path patterns can
+    /// pick, for the log: what the map does.
+    NoteReach { note: String, entries: Vec<String> },
+}
+
+impl std::fmt::Display for AuditFinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoMap => write!(
+                f,
+                "this is an out-of-tree tree with no [git.kernel_paths]; no maintainer note is \
+                 picked for it by path"
+            ),
+            Self::MapWithoutKernelReference => write!(
+                f,
+                "[git.kernel_paths] is set but no kind = \"kernel\" reference is attached; the \
+                 tree is still treated as out-of-tree"
+            ),
+            Self::TargetMissing { from, to, revision } => write!(
+                f,
+                "git.kernel_paths {from:?} = {to:?}: mainline has no {to} at {revision}"
+            ),
+            Self::TargetsUnchecked {
+                revision: Some(rev),
+            } => write!(
+                f,
+                "git.kernel_paths targets not checked: the kernel reference's repository does \
+                 not have mainline revision {rev}"
+            ),
+            Self::TargetsUnchecked { revision: None } => write!(
+                f,
+                "git.kernel_paths targets not checked: no kernel reference or code-notes set to \
+                 check them against"
+            ),
+            Self::UncoveredSources { dir, files } => write!(
+                f,
+                "{files} C source file(s) under {dir} match no git.kernel_paths entry; map the \
+                 directory, or exclude it with an empty value"
+            ),
+            Self::NoteReach { note, entries } => write!(
+                f,
+                "maintainer note {note:?} can be picked by path for {}",
+                entries.join(", ")
+            ),
+        }
+    }
+}
+
+impl AuditFinding {
+    /// Whether the finding is worth a warning rather than a line of
+    /// information.
+    pub fn is_warning(&self) -> bool {
+        !matches!(
+            self,
+            Self::NoteReach { .. } | Self::TargetsUnchecked { revision: None }
+        )
+    }
+}
+
+/// A mainline revision, and whether mainline has a path there (`None` when
+/// it cannot be told).
+pub type MainlineLookup<'a> = (&'a str, &'a dyn Fn(&str) -> Option<bool>);
+
+/// What [`audit`] reads, gathered by the caller so the audit itself needs
+/// no git.
+pub struct AuditInputs<'a> {
+    pub map: &'a KernelPathMap,
+    pub has_kernel_reference: bool,
+    /// Every file of the driver tree at its HEAD.
+    pub tree_files: &'a [String],
+    pub notes: &'a [crate::notes::maintainer_notes::MaintainerNote],
+    /// The mainline revision the targets are checked against, and whether
+    /// mainline has each target there; `None` when it cannot be told.
+    pub mainline: Option<MainlineLookup<'a>>,
+}
+
+/// What an out-of-tree tree's map does and where it falls short. An in-tree
+/// kernel (no map, no kernel reference) has nothing to report.
+pub fn audit(inputs: &AuditInputs<'_>) -> Vec<AuditFinding> {
+    let map = inputs.map;
+    let layout = TreeLayout::of(map, inputs.has_kernel_reference);
+    if !layout.is_out_of_tree() {
+        return Vec::new();
+    }
+    if map.is_empty() {
+        return vec![AuditFinding::NoMap];
+    }
+    let mut out = Vec::new();
+    if !inputs.has_kernel_reference {
+        out.push(AuditFinding::MapWithoutKernelReference);
+    }
+    match inputs.mainline {
+        Some((revision, has)) => {
+            let mut unknown = false;
+            for entry in map.entries() {
+                let Some(to) = entry.to.as_deref() else {
+                    continue;
+                };
+                match has(to.trim_end_matches('/')) {
+                    Some(true) => {}
+                    Some(false) => out.push(AuditFinding::TargetMissing {
+                        from: entry.from.clone(),
+                        to: to.to_string(),
+                        revision: revision.to_string(),
+                    }),
+                    None => unknown = true,
+                }
+            }
+            if unknown {
+                out.push(AuditFinding::TargetsUnchecked {
+                    revision: Some(revision.to_string()),
+                });
+            }
+        }
+        None => out.push(AuditFinding::TargetsUnchecked { revision: None }),
+    }
+    let mut uncovered: BTreeMap<String, usize> = BTreeMap::new();
+    for file in inputs.tree_files {
+        let is_source = file.ends_with(".c") || file.ends_with(".h");
+        if is_source && !map.entries().iter().any(|e| e.covers(file)) {
+            let parts: Vec<&str> = file.split('/').collect();
+            let dir = match parts.len() {
+                1 => "(the root)".to_string(),
+                2 => format!("{}/", parts[0]),
+                _ => format!("{}/{}/", parts[0], parts[1]),
+            };
+            *uncovered.entry(dir).or_default() += 1;
+        }
+    }
+    out.extend(
+        uncovered
+            .into_iter()
+            .map(|(dir, files)| AuditFinding::UncoveredSources { dir, files }),
+    );
+    for note in inputs.notes {
+        if note.paths.iter().any(|p| p.trim() == "*") {
+            continue;
+        }
+        let mut entries: Vec<String> = Vec::new();
+        for file in inputs.tree_files {
+            let Some(entry) = map.entries().iter().find(|e| e.covers(file)) else {
+                continue;
+            };
+            let Some(path) = map.translate(file) else {
+                continue;
+            };
+            let label = format!("{} ({})", entry.from, entry.to.as_deref().unwrap_or(""));
+            if !entries.contains(&label)
+                && note.match_reason(&[path.0], &Default::default()).is_some()
+            {
+                entries.push(label);
+            }
+        }
+        if !entries.is_empty() {
+            out.push(AuditFinding::NoteReach {
+                note: note.title.clone(),
+                entries,
+            });
+        }
+    }
+    out
+}
+
+/// Runs `git` in `repo` and returns its stdout, or `None` when it fails.
+fn git_output(repo: &std::path::Path, args: &[&str]) -> Option<String> {
+    let out = crate::git_cmd::in_dir(repo).args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// [`audit`] of the tree `settings` names, gathering what it reads with git:
+/// the tree's files at HEAD, the maintainer notes and code-notes sets in
+/// `prompts_dir`, and, in the kernel reference's repository, whether
+/// mainline has each target at the newest set's revision. Blocking: git
+/// runs synchronously, once per target.
+pub fn audit_tree(
+    settings: &crate::settings::Settings,
+    prompts_dir: &std::path::Path,
+) -> Vec<AuditFinding> {
+    let map = &settings.git.kernel_paths;
+    let kernel = settings
+        .git
+        .references
+        .iter()
+        .find(|r| r.kind == crate::settings::ReferenceKind::Kernel);
+    if map.is_empty() && kernel.is_none() {
+        return Vec::new();
+    }
+    let repo = std::path::Path::new(&settings.git.repository_path);
+    let tree_files: Vec<String> = git_output(repo, &["ls-tree", "-r", "--name-only", "HEAD"])
+        .map(|out| out.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    let notes = crate::notes::maintainer_notes::load_maintainer_notes(prompts_dir);
+    // The newest set by commit time in the kernel repository: set names are
+    // version strings, which do not sort as text ("10.1" < "7.3").
+    let kernel_repo = kernel.map(|k| std::path::PathBuf::from(&k.path));
+    let revision = kernel_repo.as_ref().and_then(|kr| {
+        crate::notes::select::load_sets(prompts_dir)
+            .into_iter()
+            .filter_map(|set| {
+                let time = git_output(kr, &["show", "-s", "--format=%ct", &set.manifest.revision])?
+                    .trim()
+                    .parse::<i64>()
+                    .ok()?;
+                Some((time, set.manifest.revision))
+            })
+            .max()
+            .map(|(_, rev)| rev)
+    });
+    let has = |path: &str| -> Option<bool> {
+        let (kr, rev) = (kernel_repo.as_ref()?, revision.as_ref()?);
+        let out = crate::git_cmd::in_dir(kr)
+            .args(["cat-file", "-e", &format!("{rev}:{path}")])
+            .output()
+            .ok()?;
+        Some(out.status.success())
+    };
+    let mainline = revision
+        .as_deref()
+        .map(|rev| (rev, &has as &dyn Fn(&str) -> Option<bool>));
+    audit(&AuditInputs {
+        map,
+        has_kernel_reference: kernel.is_some(),
+        tree_files: &tree_files,
+        notes: &notes,
+        mainline,
+    })
+}
+
 /// Why a path cannot be a key or a value of the table, if it cannot.
 fn path_fault(path: &str) -> Option<&'static str> {
     if path.starts_with('/') {
@@ -317,6 +570,104 @@ mod tests {
             ["drivers/net/ethernet/pensando/ionic/a.c"]
         );
         assert!(TreeLayout::of(&empty, true).note_paths(&files).is_empty());
+    }
+
+    fn note(title: &str, paths: &str) -> crate::notes::maintainer_notes::MaintainerNote {
+        crate::notes::maintainer_notes::MaintainerNote::parse(
+            "n",
+            &format!("+++\ntitle = \"{title}\"\npaths = [{paths}]\n+++\nbody\n"),
+        )
+        .unwrap()
+    }
+
+    /// The audit reports nothing for a kernel, only the missing map for a
+    /// driver without one, and otherwise: a map without a kernel reference,
+    /// a target mainline lacks, sources no entry covers (an excluded
+    /// directory is covered), and which entries each path-picked note can
+    /// reach (a note for every patch is left out).
+    #[test]
+    fn the_audit_says_what_the_map_does_and_where_it_falls_short() {
+        let m = ionic();
+        let empty = KernelPathMap::default();
+        let files: Vec<String> = [
+            "eth/ionic/ionic_lif.c",
+            "eth/ionic/tests/t.c",
+            "rdma/drv/ionic/ionic_ibdev.c",
+            "mdev/mdev_drv.c",
+            "mdev/kcompat.h",
+            "tools/decode.c",
+            "README",
+        ]
+        .map(String::from)
+        .into();
+        let notes = [
+            note("General", "\"*\""),
+            note("RDMA User ABI", "\"drivers/infiniband/\", \"rdma/\""),
+            note("Build System", "\"tools/\""),
+        ];
+        let has = |path: &str| Some(path != "drivers/infiniband/hw/ionic");
+        let unknown = |_: &str| None;
+        let inputs = |map, kernel_ref, mainline| AuditInputs {
+            map,
+            has_kernel_reference: kernel_ref,
+            tree_files: &files,
+            notes: &notes,
+            mainline,
+        };
+        assert!(audit(&inputs(&empty, false, None)).is_empty());
+        assert_eq!(
+            audit(&inputs(&empty, true, Some(("rev", &has)))),
+            [AuditFinding::NoMap]
+        );
+
+        let found = audit(&inputs(&m, false, Some(("rev", &has))));
+        assert!(found.contains(&AuditFinding::MapWithoutKernelReference));
+        assert!(found.contains(&AuditFinding::TargetMissing {
+            from: "rdma/drv/ionic/".into(),
+            to: "drivers/infiniband/hw/ionic/".into(),
+            revision: "rev".into(),
+        }));
+        assert!(found.contains(&AuditFinding::UncoveredSources {
+            dir: "mdev/".into(),
+            files: 2
+        }));
+        assert!(found.contains(&AuditFinding::UncoveredSources {
+            dir: "tools/".into(),
+            files: 1
+        }));
+        assert!(
+            !found
+                .iter()
+                .any(|f| matches!(f, AuditFinding::UncoveredSources { dir, .. } if dir.starts_with("eth/"))),
+            "{found:?}"
+        );
+        assert!(found.contains(&AuditFinding::NoteReach {
+            note: "RDMA User ABI".into(),
+            entries: vec!["rdma/drv/ionic/ (drivers/infiniband/hw/ionic/)".into()],
+        }));
+        assert!(
+            !found.iter().any(
+                |f| matches!(f, AuditFinding::NoteReach { note, .. } if note != "RDMA User ABI")
+            ),
+            "General is for every patch and Build System's tools/ is unmapped: {found:?}"
+        );
+
+        let unchecked = audit(&inputs(&m, true, Some(("rev", &unknown))));
+        assert!(unchecked.contains(&AuditFinding::TargetsUnchecked {
+            revision: Some("rev".into())
+        }));
+        assert!(
+            audit(&inputs(&m, true, None))
+                .contains(&AuditFinding::TargetsUnchecked { revision: None })
+        );
+        assert!(
+            !AuditFinding::NoteReach {
+                note: String::new(),
+                entries: vec![]
+            }
+            .is_warning()
+        );
+        assert!(AuditFinding::NoMap.is_warning());
     }
 
     /// Each kind of bad entry is refused, naming the entry.

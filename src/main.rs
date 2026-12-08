@@ -1212,6 +1212,33 @@ async fn run_daemon(
     }
     sashiko::references::resolve_references(&settings.git.references).await?;
 
+    // What the kernel path map does for an out-of-tree tree, and where it
+    // falls short, once at startup. It never stops the daemon, except a map
+    // set for a project that would ignore it: a setting that silently does
+    // nothing is refused, as a reference for such a project is.
+    if project == ProjectId::Linux {
+        let prompts_dir = sashiko::prompt_bundle::project_prompts_path(project)?;
+        let audit_settings = settings.clone();
+        let findings = tokio::task::spawn_blocking(move || {
+            sashiko::kernel_paths::audit_tree(&audit_settings, &prompts_dir)
+        })
+        .await?;
+        for finding in findings {
+            if finding.is_warning() {
+                warn!("Kernel path map: {}", finding);
+            } else {
+                info!("Kernel path map: {}", finding);
+            }
+        }
+    } else if !settings.git.kernel_paths.is_empty() {
+        let reason = format!(
+            "[git.kernel_paths] is set, but project {project} does not pick prompt material by \
+             kernel path; remove it"
+        );
+        error!("Refusing to start: {}", reason);
+        return Err(reason.into());
+    }
+
     // Initialize Database
     let db = Arc::new(Database::new(&settings.database).await?);
     db.migrate().await?;
