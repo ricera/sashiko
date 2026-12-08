@@ -2544,6 +2544,11 @@
         // the same title at the same place.
         const FINDING_TITLE_MAX_CHARS = 160;
 
+        // How long the revision label of a finding's link to an earlier finding
+        // may be. Matches REVISION_LABEL_MAX_CHARS in src/prior_revisions.rs, so
+        // the page tags only the links the database and the CLI read.
+        const PRIOR_REVISION_LABEL_MAX_CHARS = 32;
+
         // An entry of a review's findings array can be any JSON value the
         // model wrote. Every finding helper reads its finding through this, so
         // a string or a number in the array reads as a finding with no fields
@@ -2745,11 +2750,82 @@
             return { label, warnings };
         }
 
-        // The tags shown after a finding's severity. They live in one list so
-        // that a later tag has one place to go. Only a JSON true counts, as in
-        // the CLIs, so a stray string never tags a finding. The speculative tag
-        // shows whatever the severity, because a High finding the reviewer
-        // could not verify breaks the rubric and the reader should see that.
+        // Makes text one line by the rule of one_line in src/finding_view.rs:
+        // whitespace, control characters, and the zero-width and bidi
+        // characters that a terminal would act on all separate words, and the
+        // words are joined by single spaces. Text with nothing visible becomes
+        // empty, so it counts as missing. Unlike oneLine, which follows
+        // sanitize_text, runs of spaces collapse, as in the CLI's tag.
+        function wordsOneLine(text) {
+            return String(text)
+                .split(/[\s\p{Cc}\u2028\u2029\u200B-\u200F\u202A-\u202E\u2066-\u2069]+/u)
+                .filter(Boolean)
+                .join(' ');
+        }
+
+        // The tag of a finding that repeats a finding of an earlier revision of
+        // the pull request, or that the fix made for one caused, read from the
+        // finding's "prior" link, or '' when there is none. The link is read by
+        // the rule of PriorLink::from_json in src/prior_revisions.rs, so the page
+        // tags exactly the links the database and the CLI accept: a relation
+        // that is exactly "repeat" or "fix_regression", and a revision label and
+        // an earlier problem with visible text, the label no longer than
+        // PRIOR_REVISION_LABEL_MAX_CHARS. Anything else, including a link that
+        // is not an object, adds no tag, because a tag that misnames the earlier
+        // finding would send the reader to the wrong one.
+        //
+        // The hover names the earlier finding. It also gives the head commit of
+        // the earlier revision when the daemon recorded one, since the head
+        // keeps naming that revision after its slug moves to a newer revision.
+        // A head that is not 7 to 40 hex characters is left out and the rest of
+        // the tag kept, as the Rust reader does. The label and the problem came
+        // from a model and a pull request author, so both are escaped. This is
+        // the fork's link-only record, separate from upstream's
+        // prior_attribution, which the review map shows.
+        function priorTag(prior) {
+            if (!prior || typeof prior !== 'object') return '';
+            const relation = prior.relation === 'repeat' ? 'repeat of'
+                : prior.relation === 'fix_regression' ? 'caused by the fix for' : '';
+            const textOf = key => (typeof prior[key] === 'string' ? wordsOneLine(prior[key]) : '');
+            const revision = textOf('revision');
+            const problem = textOf('earlier_problem');
+            if (!relation || !revision || !problem
+                || Array.from(revision).length > PRIOR_REVISION_LABEL_MAX_CHARS) return '';
+            const head = typeof prior.revision_head === 'string'
+                && /^[0-9a-fA-F]{7,40}$/.test(prior.revision_head)
+                ? `, head ${prior.revision_head.toLowerCase()}` : '';
+            const hover = `Earlier finding (${revision}${head}): ${problem}`;
+            return `<span class="finding-tag" title="${escapeHtml(hover)}">`
+                + `(${relation} ${escapeHtml(revision)})</span>`;
+        }
+
+        // The link to an earlier revision's finding that a review map thread
+        // ends with, or null: the link the prior-links stage wrote onto the
+        // thread's final finding. A thread post-verification confirmed ends
+        // with its PVF; one verification kept ends with its VF. A thread
+        // dismissed or left unresolved has no finding, so no link. `maps`
+        // holds vfById and pvfById.
+        function reviewMapThreadLink(thread, maps) {
+            const linkOf = item => (item && item.prior && typeof item.prior === 'object' ? item.prior : null);
+            const pvId = thread?.post_verification_id ? String(thread.post_verification_id) : '';
+            if (pvId) return pvId.startsWith('PVF') ? linkOf(maps.pvfById.get(pvId)) : null;
+            const vIds = Array.isArray(thread?.verification_ids) && thread.verification_ids.length > 0
+                ? thread.verification_ids.map(String)
+                : (thread?.verification_id ? [String(thread.verification_id)] : []);
+            for (const id of vIds) {
+                const prior = linkOf(maps.vfById.get(id));
+                if (prior) return prior;
+            }
+            return null;
+        }
+
+        // The tags shown after a finding's severity, in the order speculative,
+        // preexisting, then the link to an earlier revision's finding. They
+        // live in one list so that a later tag has one place to go. Only a
+        // JSON true counts, as in the CLIs, so a stray string never tags a
+        // finding. The speculative tag shows whatever the severity, because a
+        // High finding the reviewer could not verify breaks the rubric and the
+        // reader should see that.
         function findingTags(finding) {
             const f = findingObject(finding);
             const tags = [];
@@ -2762,6 +2838,8 @@
                 tags.push('<span class="finding-tag"'
                     + ' title="The bug was already in the code before this change">(preexisting)</span>');
             }
+            const prior = priorTag(f.prior);
+            if (prior) tags.push(prior);
             return tags;
         }
 
@@ -5125,7 +5203,9 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
                             const vf = vfById.get(String(vid));
                             if (!vf) return;
                             if (Array.isArray(vf.locations) && vf.locations.length > 0) primaryLocations = vf.locations;
-                            historySteps.push(renderHistoryStep(vf.verification_stage || 'verification', 'Verified', vf.severity_explanation));
+                            const vfLink = priorTag(vf.prior);
+                            historySteps.push(renderHistoryStep(vf.verification_stage || 'verification',
+                                vfLink ? `Verified ${vfLink}` : 'Verified', vf.severity_explanation));
                         });
                     } else if (vKind === 'dismissed_1b') {
                         vIds.forEach(vid => {
@@ -5164,7 +5244,9 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
                             const pvf = pvfById.get(pvId);
                             if (pvf) {
                                 if (Array.isArray(pvf.locations) && pvf.locations.length > 0) primaryLocations = pvf.locations;
-                                historySteps.push(renderHistoryStep(pvStage, 'Confirmed', pvf.severity_explanation));
+                                const pvfLink = priorTag(pvf.prior);
+                                historySteps.push(renderHistoryStep(pvStage,
+                                    pvfLink ? `Confirmed ${pvfLink}` : 'Confirmed', pvf.severity_explanation));
                             }
                         } else {
                             const pvd = pvdById.get(pvId);
@@ -5178,6 +5260,8 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
                     const pipelineHistoryHtml = historySteps.length > 0 ? `<div><div style="font-weight:bold; margin-bottom:4px;">Pipeline History</div>${historySteps.join('')}</div>` : '';
                     const codeTraceHtml = renderReviewMapCodeSnippets(primaryLocations, referencePinsOfReview);
 
+                    const threadLink = priorTag(reviewMapThreadLink(t, { vfById, pvfById }));
+                    const rowLinkHtml = threadLink ? ` ${threadLink}` : '';
                     const pattr = (t.prior_attribution && typeof t.prior_attribution === 'object') ? t.prior_attribution : null;
                     let priorBadgeHtml = '', priorDetailHtml = '';
                     if (pattr && pattr.originally_raised_by) {
@@ -5208,7 +5292,7 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
 
                     return `
                         <tr id="rm-row-${idx}" onclick="toggleReviewMapThread(${idx})">
-                            <td><span id="rm-chevron-${idx}" style="color:var(--text-dim); font-size:0.85em; width:12px; display:inline-block;">▶</span><span style="font-weight:600; color:var(--text);">${escapeHtml(String(t.title || 'Candidate issue').trim())}</span>${priorBadgeHtml}</td>
+                            <td><span id="rm-chevron-${idx}" style="color:var(--text-dim); font-size:0.85em; width:12px; display:inline-block;">▶</span><span style="font-weight:600; color:var(--text);">${escapeHtml(String(t.title || 'Candidate issue').trim())}</span>${rowLinkHtml}${priorBadgeHtml}</td>
                             <td>${stageCellHtml}</td>
                             <td>${outcomeCellHtml}</td>
                         </tr>
