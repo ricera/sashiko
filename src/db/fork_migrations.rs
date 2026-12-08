@@ -232,6 +232,33 @@ async fn lineage(conn: &libsql::Connection) -> Result<Lineage> {
 /// the fresh-database test fails until it does.
 const UPSTREAM_SCHEMA_VERSION: u32 = 24;
 
+/// The two schema counters a database ends at once this build has migrated
+/// it: upstream's `PRAGMA user_version` and the fork's
+/// [`FORK_SCHEMA_VERSION_KEY`]. The deploy kit compares them with a
+/// database's own before it switches releases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchemaVersions {
+    pub user_version: u32,
+    pub fork_schema_version: u32,
+}
+
+impl SchemaVersions {
+    /// This build's counters.
+    pub const BUILD: Self = Self {
+        user_version: UPSTREAM_SCHEMA_VERSION,
+        fork_schema_version: FORK_SCHEMA_VERSION,
+    };
+}
+
+impl std::fmt::Display for SchemaVersions {
+    /// One `key=value` line per counter, named as the database names them,
+    /// so a shell script can read them with `read` or `eval`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "user_version={}", self.user_version)?;
+        writeln!(f, "{FORK_SCHEMA_VERSION_KEY}={}", self.fork_schema_version)
+    }
+}
+
 /// Refuses a database a later release has migrated past what this build
 /// knows. Upstream's chain would skip every step and run on a schema it
 /// does not know, as a rollback without the database backup would.
@@ -689,6 +716,27 @@ mod tests {
         assert_eq!(FORK_SCHEMA_VERSION as usize, ADDED_BY.len());
         assert_fork_schema(&db.conn).await?;
         assert_present(&db.conn, UPSTREAM_SINCE_13).await?;
+        Ok(())
+    }
+
+    /// What `sashiko --schema-versions` prints is what a fresh database
+    /// ends at, in the form the deploy kit reads.
+    #[tokio::test]
+    async fn build_schema_versions_are_what_a_fresh_database_reaches() -> Result<()> {
+        let db = file_db().await?;
+        db.migrate().await?;
+
+        let reached = SchemaVersions {
+            user_version: user_version(&db.conn).await?,
+            fork_schema_version: fork_schema_version(&db.conn).await?,
+        };
+        assert_eq!(reached, SchemaVersions::BUILD);
+        assert_eq!(
+            SchemaVersions::BUILD.to_string(),
+            format!(
+                "user_version={UPSTREAM_SCHEMA_VERSION}\nfork_schema_version={FORK_SCHEMA_VERSION}\n"
+            )
+        );
         Ok(())
     }
 

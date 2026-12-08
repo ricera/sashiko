@@ -36,6 +36,8 @@ use tracing::{debug, info, warn};
 #[cfg(feature = "server")]
 mod fork_migrations;
 #[cfg(feature = "server")]
+pub use fork_migrations::SchemaVersions;
+#[cfg(feature = "server")]
 mod patch_lineage;
 #[cfg(feature = "server")]
 mod pipeline_stats;

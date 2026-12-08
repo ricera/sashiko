@@ -93,6 +93,14 @@ struct Cli {
     #[arg(long)]
     effort: Option<EffortMode>,
 
+    /// Print the database schema versions this build migrates to, and exit
+    ///
+    /// Reads no settings and opens no database; the deploy kit compares the
+    /// output with each database's before it switches releases.
+    #[cfg(feature = "server")]
+    #[arg(long)]
+    schema_versions: bool,
+
     /// The codebase to review (default: the configured project, else linux)
     ///
     /// Global, so it means the same thing wherever it is typed.
@@ -732,6 +740,12 @@ async fn main() {
 async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     // Parse command line arguments
     let cli = Cli::parse();
+
+    #[cfg(feature = "server")]
+    if cli.schema_versions {
+        print!("{}", sashiko::db::SchemaVersions::BUILD);
+        return Ok(());
+    }
 
     // This process's only read of the settings file: every command works from
     // what comes back, and nothing below reads it again. A subcommand that names
