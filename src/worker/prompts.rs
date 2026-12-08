@@ -189,6 +189,7 @@ impl<'a> KernelTree<'a> {
 /// review proceeds without them.
 async fn select_code_notes(
     kernel: &KernelTree<'_>,
+    layout: crate::kernel_paths::TreeLayout<'_>,
     prompts_dir: &std::path::Path,
     diff: &str,
     scope: CodeNotesScope,
@@ -213,8 +214,10 @@ async fn select_code_notes(
         CodeNotesScope::Touched => Some(&specific),
     };
     // File notes are keyed by the kernel's paths, which a driver's patch
-    // does not touch, so an out-of-tree review takes symbol notes alone.
-    let mut notes = if kernel.is_reviewed_tree() {
+    // does not touch, so an out-of-tree review takes symbol notes alone. A
+    // path map does not change that: a file unit's facts are about the
+    // kernel's own copy of the file, which the driver's copy is not.
+    let mut notes = if !layout.is_out_of_tree() {
         crate::notes::select::select_notes(set, &files, identifiers)
     } else {
         Vec::new()
@@ -234,8 +237,15 @@ async fn select_code_notes(
 }
 
 /// Selects the maintainer notes that apply to a patch, by the files and
-/// identifiers its diff touches, and renders their prompt block.
-fn select_maintainer_notes(prompts_dir: &std::path::Path, diff: &str) -> String {
+/// identifiers its diff touches, and renders their prompt block. Path
+/// patterns see the paths `layout` gives: a kernel's own, or a driver's
+/// translated to mainline's, and none for a driver without a map. Notes
+/// for every patch (`*`) and symbol patterns are unaffected.
+fn select_maintainer_notes(
+    prompts_dir: &std::path::Path,
+    diff: &str,
+    layout: crate::kernel_paths::TreeLayout<'_>,
+) -> String {
     use crate::notes::maintainer_notes::{
         diff_identifiers_all, load_maintainer_notes, render_maintainer_notes,
     };
@@ -243,7 +253,7 @@ fn select_maintainer_notes(prompts_dir: &std::path::Path, diff: &str) -> String 
     if notes.is_empty() {
         return String::new();
     }
-    let files = crate::baseline::extract_files_from_diff(diff);
+    let files = layout.note_paths(&crate::baseline::extract_files_from_diff(diff));
     let identifiers = diff_identifiers_all(diff);
     let selected: Vec<_> = notes
         .iter()
@@ -278,6 +288,9 @@ pub struct WorkerConfig {
     pub use_code_notes: bool,
     /// How much of each selected unit note the review gets.
     pub code_notes_scope: CodeNotesScope,
+    /// Where an out-of-tree driver's paths live in mainline, for picking
+    /// maintainer notes (`[git.kernel_paths]`).
+    pub kernel_paths: crate::kernel_paths::KernelPathMap,
 }
 
 #[derive(Debug, Clone)]
@@ -576,6 +589,7 @@ pub struct Worker {
     effort: Option<crate::ai::EffortMode>,
     use_code_notes: bool,
     code_notes_scope: CodeNotesScope,
+    kernel_paths: crate::kernel_paths::KernelPathMap,
     /// Set when the daemon says the review reached its deadline. `None`
     /// unless the daemon spawned this worker.
     wind_down: Option<Arc<crate::ai::WindDownSignal>>,
@@ -608,6 +622,7 @@ impl Worker {
             effort: config.effort,
             use_code_notes: config.use_code_notes,
             code_notes_scope: config.code_notes_scope,
+            kernel_paths: config.kernel_paths,
             wind_down: None,
         }
     }
@@ -775,9 +790,14 @@ impl Worker {
 
         let kernel_tree =
             KernelTree::for_review(worktree_path, &baseline_sha, self.tools.references());
+        let layout = crate::kernel_paths::TreeLayout::of(
+            &self.kernel_paths,
+            !kernel_tree.is_reviewed_tree(),
+        );
         let code_notes = if self.use_code_notes {
             select_code_notes(
                 &kernel_tree,
+                layout,
                 &self.prompts.base_dir,
                 &target_commit_diff_only,
                 self.code_notes_scope,
@@ -787,7 +807,7 @@ impl Worker {
             String::new()
         };
         let maintainer_notes =
-            select_maintainer_notes(&self.prompts.base_dir, &target_commit_diff_only);
+            select_maintainer_notes(&self.prompts.base_dir, &target_commit_diff_only, layout);
         let kernel_threat_model = if self.project == ProjectId::Linux {
             kernel_tree.threat_model().await
         } else {
@@ -1350,12 +1370,65 @@ mod tests {
                 "diff --git a/samples/demo/src/main.c b/samples/demo/src/main.c\n@@ -0,0 +1 @@\n+const void *dev = {expression};\n"
             );
             assert!(
-                select_maintainer_notes(&prompts, &diff).contains(marker),
+                select_maintainer_notes(&prompts, &diff, crate::kernel_paths::TreeLayout::Kernel)
+                    .contains(marker),
                 "{expression}"
             );
         }
         let unrelated = "diff --git a/samples/demo/src/main.c b/samples/demo/src/main.c\n@@ -0,0 +1 @@\n+int answer = 42;\n";
-        assert!(!select_maintainer_notes(&prompts, unrelated).contains(marker));
+        assert!(
+            !select_maintainer_notes(&prompts, unrelated, crate::kernel_paths::TreeLayout::Kernel)
+                .contains(marker)
+        );
+    }
+
+    /// A driver's maintainer notes are picked by where its files live in
+    /// mainline: its RDMA driver gets the RDMA note through the map, its CI
+    /// scripts under tools/ no longer get the kernel's Build System note, and
+    /// a driver without a map gets only the notes for every patch. The
+    /// kernel itself is unchanged.
+    #[test]
+    fn a_drivers_maintainer_notes_follow_its_kernel_paths() {
+        use crate::kernel_paths::{KernelPathMap, TreeLayout};
+        let prompts =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("projects/linux/prompts");
+        let map: KernelPathMap = serde_json::from_value(serde_json::json!({
+            "eth/ionic/": "drivers/net/ethernet/pensando/ionic/",
+            "rdma/drv/ionic/": "drivers/infiniband/hw/ionic/",
+        }))
+        .unwrap();
+        let empty = KernelPathMap::default();
+        let diff = |path: &str| {
+            format!("diff --git a/{path} b/{path}\n@@ -0,0 +1 @@\n+int answer = 42;\n")
+        };
+        let notes = |path: &str, layout: TreeLayout<'_>| {
+            let block = select_maintainer_notes(&prompts, &diff(path), layout);
+            ["General", "RDMA User ABI", "Build System"]
+                .into_iter()
+                .filter(|name| block.contains(&format!("subsystem=\"{name}\"")))
+                .collect::<Vec<_>>()
+        };
+        let mapped = TreeLayout::of(&map, true);
+        let unmapped = TreeLayout::of(&empty, true);
+        assert_eq!(
+            notes("rdma/drv/ionic/ionic_ibdev.c", mapped),
+            ["General", "RDMA User ABI"]
+        );
+        assert_eq!(notes("tools/package.sh", mapped), ["General"]);
+        assert_eq!(notes("rdma/test-res/test_res.cc", mapped), ["General"]);
+        assert_eq!(notes("rdma/drv/ionic/ionic_ibdev.c", unmapped), ["General"]);
+        assert_eq!(notes("tools/package.sh", unmapped), ["General"]);
+        assert_eq!(
+            notes("tools/package.sh", TreeLayout::Kernel),
+            ["General", "Build System"]
+        );
+        assert_eq!(
+            notes(
+                "drivers/infiniband/hw/ionic/ionic_ibdev.c",
+                TreeLayout::Kernel
+            ),
+            ["General", "RDMA User ABI"]
+        );
     }
 
     #[test]
@@ -1664,6 +1737,7 @@ mod tests {
             effort: None,
             use_code_notes: false,
             code_notes_scope: Default::default(),
+            kernel_paths: Default::default(),
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -1755,6 +1829,7 @@ mod tests {
             effort: None,
             use_code_notes: false,
             code_notes_scope: Default::default(),
+            kernel_paths: Default::default(),
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -2027,6 +2102,7 @@ mod tests {
             effort: None,
             use_code_notes: false,
             code_notes_scope: Default::default(),
+            kernel_paths: Default::default(),
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -2119,6 +2195,7 @@ mod tests {
                 effort: None,
                 use_code_notes: false,
                 code_notes_scope: Default::default(),
+                kernel_paths: Default::default(),
             };
             let mut worker = Worker::new(
                 std::sync::Arc::new(MockBlockedProvider {
@@ -2216,6 +2293,7 @@ mod tests {
                     effort: None,
                     use_code_notes: false,
                     code_notes_scope: Default::default(),
+                    kernel_paths: Default::default(),
                 },
             );
 
@@ -2324,6 +2402,7 @@ mod tests {
             effort: None,
             use_code_notes: false,
             code_notes_scope: Default::default(),
+            kernel_paths: Default::default(),
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -2374,6 +2453,7 @@ mod tests {
             effort: None,
             use_code_notes: false,
             code_notes_scope: Default::default(),
+            kernel_paths: Default::default(),
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -2485,6 +2565,7 @@ mod tests {
             effort: None,
             use_code_notes: false,
             code_notes_scope: Default::default(),
+            kernel_paths: Default::default(),
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -2676,6 +2757,7 @@ mod tests {
                 effort: None,
                 use_code_notes: false,
                 code_notes_scope: Default::default(),
+                kernel_paths: Default::default(),
             };
             let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -2778,6 +2860,7 @@ mod tests {
                 effort: None,
                 use_code_notes: false,
                 code_notes_scope: Default::default(),
+                kernel_paths: Default::default(),
             },
         );
         let out_default = worker_default
@@ -2811,6 +2894,7 @@ mod tests {
                 effort: None,
                 use_code_notes: false,
                 code_notes_scope: Default::default(),
+                kernel_paths: Default::default(),
             },
         );
         let out_preexisting = worker_preexisting
@@ -2922,6 +3006,7 @@ mod tests {
                     effort: None,
                     use_code_notes: false,
                     code_notes_scope: Default::default(),
+                    kernel_paths: Default::default(),
                 },
             );
             let patchset = patchset.clone();
@@ -3104,6 +3189,7 @@ mod tests {
             effort: None,
             use_code_notes: false,
             code_notes_scope: Default::default(),
+            kernel_paths: Default::default(),
         };
         let mut worker = Worker::new(
             provider,

@@ -1435,6 +1435,7 @@ async fn review_patch_attempts(
                 effort: settings.effective_effort(),
                 use_code_notes: settings.review.use_code_notes,
                 code_notes_scope: settings.review.code_notes_scope,
+                kernel_paths: settings.git.kernel_paths.clone(),
             },
         );
         // Only the daemon sends a wind-down, so only a worker it spawned

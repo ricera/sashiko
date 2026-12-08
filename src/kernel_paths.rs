@@ -109,6 +109,48 @@ impl KernelPathMap {
     }
 }
 
+/// What the paths of the tree under review are, for the prompt material
+/// picked by path.
+#[derive(Debug, Clone, Copy)]
+pub enum TreeLayout<'a> {
+    /// The kernel itself: its paths are kernel paths.
+    Kernel,
+    /// An out-of-tree driver: its paths become kernel paths only through
+    /// its map, and with an empty map none do.
+    Driver(&'a KernelPathMap),
+}
+
+impl<'a> TreeLayout<'a> {
+    /// A tree is a driver when it has a map or a kind "kernel" reference.
+    /// Either is enough, so losing one setting never makes a driver's own
+    /// paths read as kernel paths.
+    pub fn of(map: &'a KernelPathMap, has_kernel_reference: bool) -> Self {
+        if has_kernel_reference || !map.is_empty() {
+            Self::Driver(map)
+        } else {
+            Self::Kernel
+        }
+    }
+
+    pub fn is_out_of_tree(self) -> bool {
+        matches!(self, Self::Driver(_))
+    }
+
+    /// The paths that path-keyed prompt material is matched against: a
+    /// kernel's own files, or a driver's files that its map translates, each
+    /// once. A driver without a map has none.
+    pub fn note_paths(self, files: &[String]) -> Vec<String> {
+        match self {
+            Self::Kernel => files.to_vec(),
+            Self::Driver(map) => map
+                .translate_all(files)
+                .into_iter()
+                .map(|path| path.0)
+                .collect(),
+        }
+    }
+}
+
 /// Why a path cannot be a key or a value of the table, if it cannot.
 fn path_fault(path: &str) -> Option<&'static str> {
     if path.starts_with('/') {
@@ -242,6 +284,25 @@ mod tests {
                 "drivers/infiniband/hw/ionic/b.c"
             ]
         );
+    }
+
+    /// A tree with a map or a kernel reference is a driver; a driver's
+    /// notes see only the translated paths, and none without a map; a
+    /// kernel's notes see its own paths.
+    #[test]
+    fn the_layout_decides_which_paths_notes_see() {
+        let m = ionic();
+        let empty = KernelPathMap::default();
+        let files = ["eth/ionic/a.c", "tools/x.sh"].map(String::from);
+        assert!(!TreeLayout::of(&empty, false).is_out_of_tree());
+        assert!(TreeLayout::of(&empty, true).is_out_of_tree());
+        assert!(TreeLayout::of(&m, false).is_out_of_tree());
+        assert_eq!(TreeLayout::of(&empty, false).note_paths(&files), files);
+        assert_eq!(
+            TreeLayout::of(&m, true).note_paths(&files),
+            ["drivers/net/ethernet/pensando/ionic/a.c"]
+        );
+        assert!(TreeLayout::of(&empty, true).note_paths(&files).is_empty());
     }
 
     /// Each kind of bad entry is refused, naming the entry.

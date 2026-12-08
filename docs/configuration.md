@@ -372,6 +372,7 @@ SASHIKO__SERVER__ACL__ADMINS="first@example.org,second@example.org"
 |-----|------|---------|-------------|
 | `repository_path` | string | -- | Path to the git repository of the project under review, used for patch application and context. The daemon refuses to start unless it is a git repository; `sashiko repo sync` clones or refreshes it. |
 | `references` | array of tables | empty | Optional read-only repositories consulted for grounding. Linux project only. See [`[[git.references]]`](#gitreferences). |
+| `kernel_paths` | table | empty | Where an out-of-tree driver's directories live in mainline, for picking maintainer notes. Linux project only. See [`[git.kernel_paths]`](#gitkernel_paths). |
 
 #### `[[git.references]]`
 
@@ -684,6 +685,40 @@ is invited to wander into it, while an `rdma/drv/` patch gets both.
   A review with no references attached, and a location with no `repo` or with
   `"review"`, are unchanged: the prompts, the checks and what is shown are
   exactly what they were before.
+
+#### `[git.kernel_paths]`
+
+For an out-of-tree driver: where each of its directories, or single files,
+lives in the mainline kernel. The maintainer notes
+(`projects/linux/prompts/maintainers/`) are picked by path patterns written
+in mainline's layout (`drivers/infiniband/`); with this table they are
+matched against the translated paths only, so a note applies as it would to
+the same code in-tree, and a driver file with no entry (CI scripts, packaging,
+test harnesses) matches no path pattern. Notes that apply to every patch, and
+notes picked by the functions a patch uses, are unaffected.
+
+```toml
+[git.kernel_paths]
+"eth/ionic/" = "drivers/net/ethernet/pensando/ionic/"
+"eth/ionic/tests/" = ""
+"rdma/drv/ionic/uapi/rdma/" = "include/uapi/rdma/"
+"rdma/drv/ionic/" = "drivers/infiniband/hw/ionic/"
+```
+
+- A key ending in `/` is a directory and maps to a directory; any other key
+  is one file and maps to a file. The longest matching key decides, so the
+  uapi entry above wins over `rdma/drv/ionic/`.
+- An empty value excludes that subtree from a shorter entry.
+- Keys and values are relative paths with no `.`/`..` components and no
+  wildcards. A bad entry stops the load, naming it.
+- The values are mainline's paths, the layout the notes are written in, not
+  the layout of the kernel reference's version: an instance that builds
+  against an older kernel uses the same table.
+- An out-of-tree instance (one with a `kind = "kernel"` reference) without
+  this table gets no path-picked maintainer notes. An in-tree kernel needs no
+  table and is unchanged.
+
+Like `[[git.references]]`, this table must come after every plain `[git]` key.
 
 #### `[[git.custom_remotes]]`
 
