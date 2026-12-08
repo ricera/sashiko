@@ -133,6 +133,27 @@ sashiko-cli show [OPTIONS] [ID]
 | `--inline` | Include inline review content in text output. |
 | `-d, --diff <ID>` | Compare with another patchset ID. |
 
+Each finding is printed as one line, `[Severity] title`, followed by its
+tags, then its first location on an indented line:
+
+```
+  [High] leak of rx buffers in ionic_rx_fill() on error (repeat of v2)
+    drivers/net/ethernet/pensando/ionic/ionic_txrx.c:812 (ionic_rx_fill)
+```
+
+The tags are `(speculative)`, `(preexisting)`, and, on a later revision
+of a pull request, `(repeat of v2)` for a finding that repeats a finding
+of the earlier revision labelled `v2`, or `(caused by the fix for v2)` for
+one that the change made for such a finding caused, in that order,
+worded as on the web page. The label is `vK` from the earlier revision's
+subject, or `patchset <id>` when the subject has no pull request prefix.
+The line shows only the tag: the earlier finding's title and the earlier
+revision's head are in the page's hover and in the finding's stored
+`prior` link. When some finding is a repeat, the counts line ends with
+`First reported: N`, the findings that are not repeats. See
+[GITHUB_SETUP.md](GITHUB_SETUP.md#what-a-pull-requests-later-revisions-are-shown)
+for how a later revision's findings are linked.
+
 ### rerun
 
 Request a re-review of a completed patchset. When the daemon runs with
