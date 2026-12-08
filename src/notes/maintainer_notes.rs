@@ -57,6 +57,56 @@ struct FrontMatter {
     symbols: Vec<String>,
 }
 
+/// Why a maintainer note applies to a patch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteMatch {
+    /// Its paths include `*`.
+    EveryPatch,
+    /// A path of the patch (as matched: a kernel path, or a driver path
+    /// translated to one) matches one of its path patterns.
+    Path { path: String, pattern: String },
+    /// An identifier in the diff matches one of its symbol patterns.
+    Symbol { identifier: String, pattern: String },
+}
+
+/// A maintainer note a review was given, and why, as the review map
+/// records it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AppliedNote {
+    pub note: String,
+    pub reason: String,
+}
+
+impl AppliedNote {
+    /// The note's title and why it applied, naming the tree's own file when
+    /// a path matched as translated from it (`origin_of`).
+    pub fn new(
+        note: &MaintainerNote,
+        why: &NoteMatch,
+        origin_of: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let reason = match why {
+            NoteMatch::EveryPatch => "applies to every patch".to_string(),
+            NoteMatch::Path { path, pattern } => match origin_of(path) {
+                Some(origin) if origin != *path => {
+                    format!("path {path}, from {origin}, matches {pattern}")
+                }
+                _ => format!("path {path} matches {pattern}"),
+            },
+            NoteMatch::Symbol {
+                identifier,
+                pattern,
+            } => {
+                format!("the diff uses {identifier}, which matches {pattern}")
+            }
+        };
+        Self {
+            note: note.title.clone(),
+            reason,
+        }
+    }
+}
+
 /// One maintainer note.
 #[derive(Debug, Clone)]
 pub struct MaintainerNote {
@@ -98,23 +148,51 @@ impl MaintainerNote {
         })
     }
 
+    /// Why the note applies to a patch touching `files` with a diff
+    /// touching `identifiers`, or `None` when it does not: `*` first, then
+    /// the first path pattern a file matches, then the first symbol pattern
+    /// an identifier matches (the smallest such identifier, so the answer
+    /// does not depend on hash order).
+    pub fn match_reason(
+        &self,
+        files: &[String],
+        identifiers: &HashSet<String>,
+    ) -> Option<NoteMatch> {
+        if self.paths.iter().any(|pattern| pattern.trim() == "*") {
+            return Some(NoteMatch::EveryPatch);
+        }
+        for pattern in &self.paths {
+            let compiled = CompiledPattern::compile(pattern);
+            if let Some(file) = files.iter().find(|f| compiled.is_match(f)) {
+                return Some(NoteMatch::Path {
+                    path: file.clone(),
+                    pattern: pattern.clone(),
+                });
+            }
+        }
+        for symbol in &self.symbols {
+            let found = match symbol.strip_suffix('*') {
+                Some(prefix) => identifiers
+                    .iter()
+                    .filter(|id| id.starts_with(prefix))
+                    .min()
+                    .cloned(),
+                None => identifiers.get(symbol).cloned(),
+            };
+            if let Some(identifier) = found {
+                return Some(NoteMatch::Symbol {
+                    identifier,
+                    pattern: symbol.clone(),
+                });
+            }
+        }
+        None
+    }
+
     /// Whether the note applies to a patch touching `files` with a diff
     /// touching `identifiers`.
     pub fn applies(&self, files: &[String], identifiers: &HashSet<String>) -> bool {
-        let path_match = self.paths.iter().any(|pattern| {
-            pattern.trim() == "*" || {
-                let compiled = CompiledPattern::compile(pattern);
-                files.iter().any(|f| compiled.is_match(f))
-            }
-        });
-        path_match
-            || self
-                .symbols
-                .iter()
-                .any(|symbol| match symbol.strip_suffix('*') {
-                    Some(prefix) => identifiers.iter().any(|id| id.starts_with(prefix)),
-                    None => identifiers.contains(symbol),
-                })
+        self.match_reason(files, identifiers).is_some()
     }
 }
 
@@ -225,6 +303,56 @@ mod tests {
     use super::*;
 
     const NOTE: &str = "+++\ntitle = \"Networking Drivers\"\npaths = [\"drivers/net/\"]\nsymbols = [\"ethtool_ops\", \"netdev_*\"]\n+++\n# Networking Drivers: maintainer notes\n\n- Prefer standard stats.\n";
+
+    /// A note says why it applies: a path pattern before a symbol pattern,
+    /// the smallest matching identifier for a prefix, and the tree's own
+    /// file beside a translated path.
+    #[test]
+    fn a_note_says_why_it_applies() {
+        let note = MaintainerNote::parse("net", NOTE).unwrap();
+        let ids: HashSet<String> = ["netdev_warn", "netdev_err"].map(String::from).into();
+        let files = ["drivers/net/ethernet/pensando/ionic/ionic_lif.c".to_string()];
+        assert_eq!(
+            note.match_reason(&files, &ids),
+            Some(NoteMatch::Path {
+                path: files[0].clone(),
+                pattern: "drivers/net/".to_string()
+            })
+        );
+        assert_eq!(
+            note.match_reason(&[], &ids),
+            Some(NoteMatch::Symbol {
+                identifier: "netdev_err".to_string(),
+                pattern: "netdev_*".to_string()
+            })
+        );
+        assert_eq!(note.match_reason(&[], &HashSet::new()), None);
+        assert!(!note.applies(&[], &HashSet::new()));
+
+        let why = note.match_reason(&files, &ids).unwrap();
+        let from_driver = AppliedNote::new(&note, &why, |_| Some("eth/ionic/ionic_lif.c".into()));
+        assert_eq!(from_driver.note, "Networking Drivers");
+        assert_eq!(
+            from_driver.reason,
+            "path drivers/net/ethernet/pensando/ionic/ionic_lif.c, from eth/ionic/ionic_lif.c, \
+             matches drivers/net/"
+        );
+        let in_tree = AppliedNote::new(&note, &why, |p| Some(p.to_string()));
+        assert_eq!(
+            in_tree.reason,
+            "path drivers/net/ethernet/pensando/ionic/ionic_lif.c matches drivers/net/"
+        );
+        let general = MaintainerNote::parse(
+            "general",
+            "+++\ntitle = \"General\"\npaths = [\"*\"]\n+++\nbody\n",
+        )
+        .unwrap();
+        let every = general.match_reason(&[], &HashSet::new()).unwrap();
+        assert_eq!(
+            AppliedNote::new(&general, &every, |_| None).reason,
+            "applies to every patch"
+        );
+    }
 
     #[test]
     fn test_parse_and_apply() {

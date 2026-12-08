@@ -377,6 +377,9 @@ pub struct LinuxPatchReviewState {
     pub code_notes: String,
     /// Rendered `<maintainer_notes>` block for the system prompt, or empty.
     pub maintainer_notes: String,
+    /// Each maintainer note in that block and why it applied, for the
+    /// review map.
+    pub maintainer_note_reasons: Vec<crate::notes::maintainer_notes::AppliedNote>,
     /// Upstream Linux kernel threat model loaded from the mainline ref, when available.
     pub kernel_threat_model: Option<crate::threat_model::KernelThreatModel>,
     /// Stages selected by dynamic planning (or overridden by manual_stages).

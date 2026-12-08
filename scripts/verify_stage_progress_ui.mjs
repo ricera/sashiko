@@ -55,7 +55,8 @@ const NAMES = [
     'renderFindingsBadges', 'patchSummaryStatus', 'reviewRunNotes', 'renderStoppedStages',
     'renderEarlierAttempts',
     // The findings listed on a review card.
-    'getSeverityColor', 'findingObject', 'findingTitle', 'renderFindingLocations', 'wordsOneLine', 'priorTag', 'reviewMapThreadLink', 'findingTags',
+    'getSeverityColor', 'findingObject', 'findingTitle', 'renderFindingLocations', 'wordsOneLine', 'priorTag', 'reviewMapThreadLink', 'maintainerNoteTag',
+    'findingTags',
     'firstReportedCount', 'firstReportedNote', 'maxFirstReported',
     'renderFindingRow', 'renderFindingsList', 'parseSeverityCalibration', 'renderSeverityCalibration',
     // The repository a finding's location is in, on the card and in the
@@ -1180,6 +1181,28 @@ function findingFirstReportedChecks(fns, expect) {
         !summary([{ status: 'Reviewed', output: { findings: [plain] } }]).includes('first reported'));
 }
 
+// A maintainer note's tag on the review map says why the review got it.
+function maintainerNoteTagChecks(fns, expect) {
+    const reasons = [
+        { note: 'RDMA User ABI', reason: 'path drivers/infiniband/hw/ionic/x.c, from rdma/drv/ionic/x.c, matches drivers/infiniband/' },
+        { note: 'Locking', reason: 'the diff uses mutex_lock, which matches mutex_*' },
+    ];
+    const tag = fns.maintainerNoteTag('RDMA User ABI', reasons);
+    expect('note tag: the hover gives the reason',
+        tag.includes('title="path drivers/infiniband/hw/ionic/x.c, from rdma/drv/ionic/x.c, matches drivers/infiniband/"')
+            && visibleText(tag).trim() === 'RDMA User ABI');
+    expect('note tag: each note gets its own reason',
+        fns.maintainerNoteTag('Locking', reasons).includes('mutex_lock'));
+    expect('note tag: no reason, an old review or malformed reasons give the plain tag',
+        fns.maintainerNoteTag('General', reasons) === '<span class="tag">General</span>'
+            && fns.maintainerNoteTag('General', undefined) === '<span class="tag">General</span>'
+            && fns.maintainerNoteTag('General', [null, 'x', { note: 'General', reason: 7 }])
+                === '<span class="tag">General</span>');
+    const evil = fns.maintainerNoteTag('<b>x</b>', [{ note: '<b>x</b>', reason: '"><script>' }]);
+    expect('note tag: the name and the reason are escaped',
+        !evil.includes('<script>') && !evil.includes('<b>') && evil.includes('&lt;b&gt;'));
+}
+
 function findingChecks(fns) {
     const failed = [];
     const expect = (name, cond) => { if (!cond) failed.push(name); };
@@ -1190,7 +1213,7 @@ function findingChecks(fns) {
                     findingToggleChecks, findingLocationTrimChecks, findingLineNumberChecks,
                     findingBlankSeverityChecks, findingRowLayoutChecks,
                     findingPriorTagChecks, findingPriorHoverChecks, reviewMapThreadLinkChecks,
-                    findingFirstReportedChecks];
+                    findingFirstReportedChecks, maintainerNoteTagChecks];
     for (const group of groups) {
         try { group(fns, expect); } catch (e) { failed.push(`${group.name}: threw ${e}`); }
     }
@@ -1231,6 +1254,10 @@ console.log('findings on a review card');
             mutate('renderFindingRow', 'if (!body) return', 'if (false) return')],
         ['a preexisting tag on any truthy value is caught',
             mutate('findingTags', 'f.preexisting === true', 'f.preexisting')],
+        ['a note tag without its reason is caught',
+            mutate('maintainerNoteTag', 'const title = entry ?', 'const title = false ?')],
+        ['a note tag that does not escape its reason is caught',
+            mutate('maintainerNoteTag', 'title="${escapeHtml(entry.reason)}"', 'title="${entry.reason}"')],
         ['a first-reported count that leaves out fix regressions is caught',
             mutate('firstReportedCount', "prior.relation === 'repeat'", "prior.relation !== undefined")],
         ['a first-reported count that counts preexisting findings is caught',

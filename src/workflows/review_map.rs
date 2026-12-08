@@ -433,6 +433,7 @@ fn build_prompts_manifest(
         "base": base,
         "pre_screen": pre_screen,
         "maintainer_notes": maintainer_notes,
+        "maintainer_note_reasons": state.maintainer_note_reasons,
         "code_notes": code_notes,
         "code_notes_set": code_notes_set,
         "stage_guides": stage_guides_map,
@@ -1758,6 +1759,18 @@ mod tests {
         assert_eq!(
             map["prompts"]["maintainer_notes"],
             json!(["General", "Networking Drivers"])
+        );
+        assert_eq!(map["prompts"]["maintainer_note_reasons"], json!([]));
+        let with_reason = LinuxPatchReviewState {
+            maintainer_note_reasons: vec![crate::notes::maintainer_notes::AppliedNote {
+                note: "General".to_string(),
+                reason: "applies to every patch".to_string(),
+            }],
+            ..state.clone()
+        };
+        assert_eq!(
+            build_review_map(ProjectId::Linux, &with_reason, &[], 0)["prompts"]["maintainer_note_reasons"],
+            json!([{"note": "General", "reason": "applies to every patch"}])
         );
         assert_eq!(map["prompts"]["code_notes_set"], json!("7.3"));
         assert_eq!(

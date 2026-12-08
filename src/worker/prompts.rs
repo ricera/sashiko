@@ -245,27 +245,37 @@ fn select_maintainer_notes(
     prompts_dir: &std::path::Path,
     diff: &str,
     layout: crate::kernel_paths::TreeLayout<'_>,
-) -> String {
+) -> (String, Vec<crate::notes::maintainer_notes::AppliedNote>) {
     use crate::notes::maintainer_notes::{
-        diff_identifiers_all, load_maintainer_notes, render_maintainer_notes,
+        AppliedNote, diff_identifiers_all, load_maintainer_notes, render_maintainer_notes,
     };
     let notes = load_maintainer_notes(prompts_dir);
     if notes.is_empty() {
-        return String::new();
+        return (String::new(), Vec::new());
     }
-    let files = layout.note_paths(&crate::baseline::extract_files_from_diff(diff));
+    let origins = layout.note_path_origins(&crate::baseline::extract_files_from_diff(diff));
+    let files: Vec<String> = origins.iter().map(|(path, _)| path.clone()).collect();
+    let origin_of = |path: &str| {
+        origins
+            .iter()
+            .find(|(seen, _)| seen == path)
+            .map(|(_, origin)| origin.clone())
+    };
     let identifiers = diff_identifiers_all(diff);
-    let selected: Vec<_> = notes
+    let (selected, applied): (Vec<_>, Vec<_>) = notes
         .iter()
-        .filter(|note| note.applies(&files, &identifiers))
-        .collect();
+        .filter_map(|note| {
+            let why = note.match_reason(&files, &identifiers)?;
+            Some((note, AppliedNote::new(note, &why, origin_of)))
+        })
+        .unzip();
     tracing::debug!(
         "maintainer notes: {} of {} apply: {:?}",
         selected.len(),
         notes.len(),
-        selected.iter().map(|n| n.name.as_str()).collect::<Vec<_>>()
+        applied
     );
-    render_maintainer_notes(&selected)
+    (render_maintainer_notes(&selected), applied)
 }
 
 #[derive(Clone, Debug)]
@@ -806,7 +816,7 @@ impl Worker {
         } else {
             String::new()
         };
-        let maintainer_notes =
+        let (maintainer_notes, maintainer_note_reasons) =
             select_maintainer_notes(&self.prompts.base_dir, &target_commit_diff_only, layout);
         let kernel_threat_model = if self.project == ProjectId::Linux {
             kernel_tree.threat_model().await
@@ -855,6 +865,7 @@ impl Worker {
             custom_prompt: self.custom_prompt.clone(),
             code_notes,
             maintainer_notes,
+            maintainer_note_reasons,
             kernel_threat_model,
             planned_stages: Vec::new(),
             effort: self.effort,
@@ -1371,6 +1382,7 @@ mod tests {
             );
             assert!(
                 select_maintainer_notes(&prompts, &diff, crate::kernel_paths::TreeLayout::Kernel)
+                    .0
                     .contains(marker),
                 "{expression}"
             );
@@ -1378,6 +1390,7 @@ mod tests {
         let unrelated = "diff --git a/samples/demo/src/main.c b/samples/demo/src/main.c\n@@ -0,0 +1 @@\n+int answer = 42;\n";
         assert!(
             !select_maintainer_notes(&prompts, unrelated, crate::kernel_paths::TreeLayout::Kernel)
+                .0
                 .contains(marker)
         );
     }
@@ -1402,7 +1415,7 @@ mod tests {
             format!("diff --git a/{path} b/{path}\n@@ -0,0 +1 @@\n+int answer = 42;\n")
         };
         let notes = |path: &str, layout: TreeLayout<'_>| {
-            let block = select_maintainer_notes(&prompts, &diff(path), layout);
+            let (block, _) = select_maintainer_notes(&prompts, &diff(path), layout);
             ["General", "RDMA User ABI", "Build System"]
                 .into_iter()
                 .filter(|name| block.contains(&format!("subsystem=\"{name}\"")))
@@ -1428,6 +1441,17 @@ mod tests {
                 TreeLayout::Kernel
             ),
             ["General", "RDMA User ABI"]
+        );
+        let (_, applied) =
+            select_maintainer_notes(&prompts, &diff("rdma/drv/ionic/ionic_ibdev.c"), mapped);
+        let rdma = applied
+            .iter()
+            .find(|a| a.note == "RDMA User ABI")
+            .expect("the RDMA note");
+        assert_eq!(
+            rdma.reason,
+            "path drivers/infiniband/hw/ionic/ionic_ibdev.c, from rdma/drv/ionic/ionic_ibdev.c, \
+             matches drivers/infiniband/"
         );
     }
 

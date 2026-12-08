@@ -2849,6 +2849,21 @@
                 + `(${relation} ${escapeHtml(revision)})</span>`;
         }
 
+        // One maintainer note on the review map, as a tag whose hover says why
+        // the review was given it ("path drivers/infiniband/hw/ionic/x.c, from
+        // rdma/drv/ionic/x.c, matches drivers/infiniband/"), from the review
+        // map's maintainer_note_reasons. A review stored before reasons were
+        // recorded, or a note it has no reason for, shows the plain tag. The
+        // name and the reason are escaped: the note's title comes from a file
+        // and the reason names paths from the patch.
+        function maintainerNoteTag(name, reasons) {
+            const entry = Array.isArray(reasons)
+                ? reasons.find(r => r && typeof r === 'object' && r.note === name && typeof r.reason === 'string')
+                : null;
+            const title = entry ? ` title="${escapeHtml(entry.reason)}"` : '';
+            return `<span class="tag"${title}>${escapeHtml(name)}</span>`;
+        }
+
         // The link to an earlier revision's finding that a review map thread
         // ends with, or null: the link the prior-links stage wrote onto the
         // thread's final finding. A thread post-verification confirmed ends
@@ -5566,7 +5581,7 @@ ${escapeHtml((data.body || '(no body)').replace(/\n+$/, ''), true, false)}${data
                     <div class="kv"><div class="label">Model:</div><div>${escapeHtml(providerModel)}</div></div>
                     <div class="kv"><div class="label">Tokens:</div><div>In: ${formatTokenCount(tokensIn)} &middot; Cached: ${formatTokenCount(tokensCached)} &middot; Out: ${formatTokenCount(tokensOut)}</div></div>
                     ${promptsHash ? `<div class="kv"><div class="label">Sashiko ver.:</div><div>${escapeHtml(promptsHash)}</div></div>` : ''}
-                    ${maintainerNotes.length > 0 ? `<div class="kv"><div class="label">Maintainer notes:</div><div>${maintainerNotes.map(n => `<span class="tag">${escapeHtml(n)}</span>`).join('')}</div></div>` : ''}
+                    ${maintainerNotes.length > 0 ? `<div class="kv"><div class="label">Maintainer notes:</div><div>${maintainerNotes.map(n => maintainerNoteTag(n, prompts.maintainer_note_reasons)).join('')}</div></div>` : ''}
                     ${codeNotes.length > 0 ? `<div class="kv"><div class="label">Code notes${codeNotesSet ? ` (${escapeHtml(codeNotesSet)})` : ''}:</div><div>${codeNotes.map(n => `<span class="tag">${escapeHtml(n)}</span>`).join('')}</div></div>` : ''}
                 </div>
                 <div class="section">

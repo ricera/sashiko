@@ -140,14 +140,28 @@ impl<'a> TreeLayout<'a> {
     /// kernel's own files, or a driver's files that its map translates, each
     /// once. A driver without a map has none.
     pub fn note_paths(self, files: &[String]) -> Vec<String> {
-        match self {
-            Self::Kernel => files.to_vec(),
-            Self::Driver(map) => map
-                .translate_all(files)
-                .into_iter()
-                .map(|path| path.0)
-                .collect(),
+        self.note_path_origins(files)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    /// [`TreeLayout::note_paths`], each with the file of the tree it came
+    /// from, so a reason can name both.
+    pub fn note_path_origins(self, files: &[String]) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for file in files {
+            let path = match self {
+                Self::Kernel => Some(file.clone()),
+                Self::Driver(map) => map.translate(file).map(|path| path.0),
+            };
+            if let Some(path) = path
+                && !out.iter().any(|(seen, _)| *seen == path)
+            {
+                out.push((path, file.clone()));
+            }
         }
+        out
     }
 }
 
