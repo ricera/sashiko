@@ -63,6 +63,7 @@ pub mod patchwork;
 #[cfg(feature = "server")]
 pub mod prerequisites;
 pub mod prior_context;
+pub mod prior_revisions;
 pub mod project;
 #[cfg(feature = "server")]
 pub mod prom_api;

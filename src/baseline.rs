@@ -69,8 +69,10 @@ pub struct MaintainersEntry {
 ///
 /// Every producer of a baseline commit emits that form, so parsing keeps a
 /// value that came over the wire from reaching git as an option, a refspec or
-/// a log line full of control characters.
-#[derive(Debug, PartialEq, Eq, Clone, Hash)]
+/// a log line full of control characters. A value read from JSON is parsed
+/// the same way, so a payload cannot carry anything else under this type.
+#[derive(Debug, PartialEq, Eq, Clone, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct CommitId(String);
 
 impl CommitId {
@@ -118,6 +120,20 @@ pub fn commit_prefix(text: &str) -> Option<String> {
     let is_prefix = (MIN_COMMIT_PREFIX_LEN..=40).contains(&text.len())
         && text.bytes().all(|b| b.is_ascii_hexdigit());
     is_prefix.then(|| text.to_ascii_lowercase())
+}
+
+impl TryFrom<String> for CommitId {
+    type Error = String;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        Self::parse(&value).ok_or_else(|| "not a commit id of 40 lowercase hex digits".to_string())
+    }
+}
+
+impl From<CommitId> for String {
+    fn from(commit: CommitId) -> Self {
+        commit.0
+    }
 }
 
 impl std::fmt::Display for CommitId {
