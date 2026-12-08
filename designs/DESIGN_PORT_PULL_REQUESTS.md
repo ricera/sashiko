@@ -3481,10 +3481,32 @@ final, link-only form (user decisions D5 and 11b, 2026-12-07; see
   issue, a maintainer's request the revision had not acted on.
 - Upstream's history on a deployment needs its lineage
   (`previous_patchset_id`), which databases written by the 0.6 port do
-  not have until it is backfilled, and `forge.enabled` with a token that
-  can read the private repositories' comments; the comments are fetched
-  when a review starts, whether or not the poller runs. The fork's links
-  need neither.
+  not have until it is backfilled (below), and `forge.enabled` with a
+  token that can read the private repositories' comments; the comments
+  are fetched when a review starts, whether or not the poller runs. The
+  fork's links need neither.
+
+**Deploying over the 0.6 port's databases (2026-12-08).**
+- Lineage backfill. At its first start a release numbers and links the
+  revisions every stored pull request already has, once per database
+  (meta `pr_revision_lineage_backfilled`). A revision whose subject names
+  no `[vK]`, as none of the 0.6 port's `!N (head): title` subjects do,
+  gets its place among the patchsets with its pull request's URL as its
+  version, the label the fork's reader gives it; upstream's
+  `reconcile_superseded_pr_patchsets` then links the revisions and
+  cancels earlier ones still waiting for or in review. Without it the
+  page's Versions row reads v1, v1, v1 and a rerun of a latest revision
+  is shown no earlier one until the pull request is pushed again.
+- Reconcile reads a subject with the `#N` prefix and no `[vK]` as the
+  version stored for it, not as v1, so a later reconcile keeps the
+  backfilled numbers; upstream stores 1 for its own such subjects.
+- A series that fails to apply on its forced baseline keeps it. A pull
+  request revision's base is its forced baseline; upstream recorded none
+  after a failed apply, so a rerun guessed kernel trees for a driver pull
+  request (it fetched linux-next in the live run).
+- `sashiko --schema-versions` prints upstream's `user_version` and the
+  fork's `fork_schema_version` for the deploy kit, which read a
+  `SCHEMA_VERSION` constant upstream does not have.
 
 ## Feynman Summary
 
