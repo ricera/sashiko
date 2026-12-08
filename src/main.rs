@@ -1284,6 +1284,13 @@ async fn run_daemon(
         warn!("Patchset MAINTAINERS attribution backfill failed: {e}");
     }
 
+    // Numbers and links the revisions of pull requests stored before this
+    // release. Best effort: a failure leaves their pages showing a single
+    // version, and the next start retries it.
+    if let Err(e) = sashiko::backfill::backfill_pr_revision_lineage(&db).await {
+        warn!("Pull request revision lineage backfill failed: {e:#}");
+    }
+
     // Brings stored MAINTAINERS bug sections and upstream grant rows in line
     // with the index loaded now. A failure leaves the rows from the last
     // complete walk in place, and the walk is retried on the next boot or sync.

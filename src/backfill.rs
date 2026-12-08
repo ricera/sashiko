@@ -17,7 +17,8 @@
 //!
 //! These are not migrations. A migration is SQL and runs inside the version
 //! ladder; the work here needs the MAINTAINERS index, which is a file read
-//! from a git tree and cannot be consulted from SQL.
+//! from a git tree and cannot be consulted from SQL, or, for pull request
+//! lineage, the patch matching upstream links revisions with.
 
 use crate::db::{AttributedSubsystem, Database};
 use anyhow::Result;
@@ -287,6 +288,56 @@ async fn reconcile_patchsets(
     }
 }
 
+/// Marks the pull request lineage backfill as finished.
+const PR_REVISION_LINEAGE_BACKFILLED_KEY: &str = "pr_revision_lineage_backfilled";
+
+/// Numbers and links the revisions of pull requests stored before this
+/// release, which the 0.6 port left with no version and no link to the
+/// revision before.
+///
+/// Upstream links a pull request's revisions when a new one arrives, so a
+/// pull request that gets no new revision would otherwise keep showing one
+/// version, and a rerun of its latest revision would be shown none of the
+/// earlier ones. Best effort, like the attribution backfill: a pull request
+/// that fails is logged and the marker left unset, so the next boot tries
+/// again; a second pass over one that succeeded changes nothing.
+pub async fn backfill_pr_revision_lineage(db: &Database) -> Result<()> {
+    if db
+        .get_meta(PR_REVISION_LINEAGE_BACKFILLED_KEY)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let pulls = db.pull_requests_with_several_revisions().await?;
+    let mut failed = 0usize;
+    let mut cancelled = 0usize;
+    for (mr_url, mr_number) in &pulls {
+        match db.backfill_pr_revision_lineage(mr_url, *mr_number).await {
+            Ok(n) => cancelled += n,
+            Err(e) => {
+                warn!("Could not link the revisions of {mr_url}: {e:#}");
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        warn!(
+            "Linked the revisions of {} of {} pull requests; the next start retries the rest.",
+            pulls.len() - failed,
+            pulls.len()
+        );
+        return Ok(());
+    }
+    db.set_meta(PR_REVISION_LINEAGE_BACKFILLED_KEY, "1").await?;
+    info!(
+        "Linked the revisions of {} pull requests stored before revision lineage; cancelled \
+         {cancelled} superseded revisions still waiting for or in review.",
+        pulls.len()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,6 +405,86 @@ F:	net/
                 .await
                 .unwrap();
         }
+    }
+
+    /// Each patchset's id, version, previous patchset and status, by id.
+    async fn patchset_lineage_rows(db: &Database) -> Vec<(i64, Option<i64>, Option<i64>, String)> {
+        let mut got = Vec::new();
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT id, version, previous_patchset_id, status FROM patchsets ORDER BY id",
+                (),
+            )
+            .await
+            .unwrap();
+        while let Some(row) = rows.next().await.unwrap() {
+            got.push((
+                row.get(0).unwrap(),
+                row.get(1).unwrap(),
+                row.get(2).unwrap(),
+                row.get(3).unwrap(),
+            ));
+        }
+        got
+    }
+
+    /// A pull request the 0.6 port stored as !N (head): title revisions and
+    /// a newest !N: title is numbered by place and linked oldest to newest,
+    /// an earlier revision still waiting is cancelled, a pull request with
+    /// one revision is left alone, and the marker makes it run once.
+    #[tokio::test]
+    async fn test_backfill_pr_revision_lineage_numbers_and_links_once() {
+        let db = setup_db().await;
+        let url = "https://github.com/acme/frob/pull/967";
+        let rows: [(i64, &str, &str, i64, &str); 4] = [
+            (1, url, "!967 (aaaa1111): fix ordering", 967, "Reviewed"),
+            (2, url, "!967 (bbbb2222): fix ordering", 967, "Pending"),
+            (3, url, "!967: fix ordering", 967, "Reviewed"),
+            (
+                4,
+                "https://github.com/acme/frob/pull/968",
+                "!968: other",
+                968,
+                "Reviewed",
+            ),
+        ];
+        for (id, mr_url, subject, number, status) in rows {
+            db.conn
+                .execute(
+                    "INSERT INTO patchsets (id, subject, author, date, status, mr_url, mr_number)
+                     VALUES (?, ?, 'A <a@b.c>', 1000, ?, ?, ?)",
+                    libsql::params![id, subject, status, mr_url, number],
+                )
+                .await
+                .unwrap();
+        }
+
+        backfill_pr_revision_lineage(&db).await.unwrap();
+
+        let expected = vec![
+            (1, Some(1), None, "Reviewed".to_string()),
+            (2, Some(2), Some(1), "Cancelled".to_string()),
+            (3, Some(3), Some(2), "Reviewed".to_string()),
+            (4, None, None, "Reviewed".to_string()),
+        ];
+        assert_eq!(patchset_lineage_rows(&db).await, expected);
+        assert_eq!(
+            db.get_meta(PR_REVISION_LINEAGE_BACKFILLED_KEY)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        // With the marker set, a second start does nothing, even to a row
+        // whose version was changed since.
+        db.conn
+            .execute("UPDATE patchsets SET version = NULL WHERE id = 1", ())
+            .await
+            .unwrap();
+        backfill_pr_revision_lineage(&db).await.unwrap();
+        assert_eq!(patchset_lineage_rows(&db).await[0].1, None);
     }
 
     #[tokio::test]

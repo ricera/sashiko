@@ -16055,6 +16055,80 @@ impl Database {
         Ok(cancelled_count)
     }
 
+    /// The pull requests with more than one stored revision, as each one's
+    /// exact URL and its number, oldest pull request first: the ones the
+    /// lineage backfill numbers and links.
+    pub async fn pull_requests_with_several_revisions(&self) -> Result<Vec<(String, i64)>> {
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT mr_url, MIN(mr_number) FROM patchsets
+                  WHERE mr_url IS NOT NULL AND mr_number IS NOT NULL
+                  GROUP BY mr_url HAVING COUNT(*) > 1
+                  ORDER BY MIN(id)",
+                (),
+            )
+            .await?;
+        let mut pulls = Vec::new();
+        while let Some(row) = rows.next().await? {
+            pulls.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(pulls)
+    }
+
+    /// Numbers and links the stored revisions of one pull request, in one
+    /// transaction, as upstream links them when a new revision arrives.
+    ///
+    /// A revision whose subject has the `#N`/`!N` prefix and names no
+    /// `[vK]` is given its place among the patchsets with this exact URL,
+    /// oldest first, as its version: the 0.6 port's subjects name none, and
+    /// the fork's earlier-revision reader labels them by the same place.
+    /// [`Self::reconcile_superseded_pr_patchsets`] then keeps those versions,
+    /// links each revision to the one before, and cancels the earlier ones
+    /// still waiting for or in review; it returns how many it cancelled.
+    pub async fn backfill_pr_revision_lineage(
+        &self,
+        mr_url: &str,
+        mr_number: i64,
+    ) -> Result<usize> {
+        let tx = self.begin_immediate_transaction().await?;
+        let tx_db = self.with_connection((*tx).clone());
+        let mut rows = tx_db
+            .read_conn()
+            .query(
+                "SELECT id, subject FROM patchsets WHERE mr_url = ? ORDER BY id",
+                libsql::params![mr_url],
+            )
+            .await?;
+        let mut revisions: Vec<(i64, Option<String>)> = Vec::new();
+        while let Some(row) = rows.next().await? {
+            revisions.push((row.get(0)?, row.get(1)?));
+        }
+        drop(rows);
+        let Some(&(latest_id, _)) = revisions.last() else {
+            tx.rollback().await?;
+            return Ok(0);
+        };
+        for (place, (id, subject)) in (1i64..).zip(&revisions) {
+            let subject = subject.as_deref();
+            let prefixed =
+                crate::forge::extract_mr_version_from_subject(subject, mr_number).is_some();
+            if prefixed && crate::forge::mr_version_named_in_subject(subject, mr_number).is_none() {
+                tx_db
+                    .execute(
+                        "UPDATE patchsets SET version = ? WHERE id = ?",
+                        libsql::params![place, *id],
+                    )
+                    .await?;
+            }
+        }
+        let cancelled = tx_db
+            .reconcile_superseded_pr_patchsets(latest_id, Some(mr_url), Some(mr_number))
+            .await?;
+        tx.commit().await?;
+        Ok(cancelled)
+    }
+
     const AUTHOR_EMAIL_EXPR: &'static str = "LOWER(TRIM(
             CASE
                 WHEN INSTR(author, '<') > 0 AND INSTR(author, '>') > INSTR(author, '<')
