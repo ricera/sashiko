@@ -3451,9 +3451,40 @@ page's permalinks, not only its paging, use the opened address.
   drops a tracker from every range; the flagged range mode and its
   request flag were dropped.
 
-**Earlier-revision history (6d and 6e).** Not ported yet: upstream now has
-its own prior-version context, prior-feedback stages and prior attribution,
-and the port waits on a measurement before choosing how the two relate.
+**Earlier-revision history (6d and 6e, step 11).** Upstream's own history
+is kept as it is, and the fork's links are ported beside it in their
+final, link-only form (user decisions D5 and 11b, 2026-12-07; see
+`DESIGN_PRIOR_REVISION_LINKING_STAGE.md` §9).
+- Upstream gives a later revision a prior-version context (the nearest
+  earlier revision's Sashiko findings, the pull request's discussion
+  threads and the inter-version diff). Only its `prior-feedback-N` and
+  `prior-attribution` stages read it, and its report credits people,
+  never Sashiko.
+- The fork's reader of earlier findings (§4.5) and its `prior-links`
+  stage run beside that, after `prior-attribution` and before the
+  report. The reader finds up to five earlier revisions by pull request
+  URL, so it needs no upstream lineage. No deciding stage sees its block,
+  and the report is never given a link. The verification-era rules of
+  §4.5 (the block shown to verification, the history sentence, the
+  link validator in verification) are not ported; the linking-stage
+  design replaced them.
+- A link is stored in `findings.prior` and shown as "(repeat of v3)" on
+  the card, the review map and in both CLIs, with a first-reported
+  figure beside the counts. Upstream's `prior_attribution` is a separate
+  record with its own line on the map; neither feeds the other.
+- Measured before the choice, on the five deployment samples of §6.6
+  (Opus 5.5 effort high, judged blind by models of other families):
+  upstream's history cost 21% more per review; the real issues only it
+  found came from stages that do not read history, each in one run; it
+  raised not-real issues from 0 to 1.5 per run, all earlier Sashiko
+  findings re-raised by prior feedback; the threads carried one real Low
+  issue, a maintainer's request the revision had not acted on.
+- Upstream's history on a deployment needs its lineage
+  (`previous_patchset_id`), which databases written by the 0.6 port do
+  not have until it is backfilled, and `forge.enabled` with a token that
+  can read the private repositories' comments; the comments are fetched
+  when a review starts, whether or not the poller runs. The fork's links
+  need neither.
 
 ## Feynman Summary
 
@@ -3524,3 +3555,11 @@ rule now names its exact place. One weakness is left for later: the
 summary of earlier findings pulls in more of other patches' findings
 than it needs. All of this is built; the end-to-end check by hand on a
 scratch daemon has not been run yet.
+
+On upstream 0.9 the third change kept its final shape: a stage of its own
+that only marks links, after every finding is decided, so no history can
+turn an old concern into a finding. Upstream meanwhile shows a later push
+its own history, in its own stages, which credit people in the report;
+both now run, each keeping its own record. The report says nothing about
+Sashiko's earlier reviews, so the "(repeat of v3)" mark is on the page
+and in the terminal only.
