@@ -1581,35 +1581,98 @@ pub fn is_sashiko_pr_review_comment(author: &str, body: &str, sashiko_login: Opt
     }
 }
 
-/// Resolves an optional GitHub bearer token from `ForgeSettings` (preferring
+/// The private key of the GitHub App `settings` configures: the inline PEM
+/// when set, else the file `app_private_key_path` names.
+fn github_app_private_key(settings: &crate::settings::ForgeSettings) -> Result<String, String> {
+    if let Some(pem) = settings.app_private_key.as_deref()
+        && !pem.trim().is_empty()
+    {
+        return Ok(pem.to_string());
+    }
+    if let Some(path) = settings.app_private_key_path.as_deref().map(str::trim)
+        && !path.is_empty()
+    {
+        return std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read GitHub App private key from {path}: {e}"));
+    }
+    Err("no GitHub App private key configured".to_string())
+}
+
+/// A GitHub App installation's access tokens, minted on demand and reused
+/// until five minutes before the hour GitHub gives each one. Shared by
+/// everything that talks to GitHub as the App: posting comments, polling,
+/// looking pull requests up, and fetching their commits.
+#[derive(Debug)]
+pub struct GitHubAppToken {
+    app_id: u64,
+    installation_id: u64,
+    settings: crate::settings::ForgeSettings,
+    api_base: String,
+    cached: tokio::sync::Mutex<Option<(String, i64)>>,
+}
+
+impl GitHubAppToken {
+    /// The App `settings` configures, or `None` without both an App ID and
+    /// an installation ID.
+    pub fn from_settings(settings: &crate::settings::ForgeSettings) -> Option<Self> {
+        Some(Self {
+            app_id: settings.app_id?,
+            installation_id: settings.installation_id?,
+            settings: settings.clone(),
+            api_base: "https://api.github.com".to_string(),
+            cached: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
+        self.api_base = api_base.into();
+        self
+    }
+
+    /// A current installation token, from the cache or newly minted.
+    pub async fn token(&self, client: &reqwest::Client) -> Result<String, String> {
+        let now = chrono::Utc::now().timestamp();
+        {
+            let guard = self.cached.lock().await;
+            if let Some((ref token, expires_at)) = *guard
+                && now + 300 < expires_at
+            {
+                return Ok(token.clone());
+            }
+        }
+        let pem = github_app_private_key(&self.settings)?;
+        let jwt = mint_github_app_jwt(self.app_id, &pem)?;
+        let token =
+            exchange_github_installation_token(client, &self.api_base, self.installation_id, &jwt)
+                .await?;
+        *self.cached.lock().await = Some((token.clone(), now + 3600));
+        Ok(token)
+    }
+
+    /// Drops the cached token, so the next call mints a new one.
+    pub async fn invalidate(&self) {
+        *self.cached.lock().await = None;
+    }
+}
+
+/// The value of an `Authorization` header that lets git fetch over HTTPS
+/// as the holder of `token`, as GitHub expects an installation token.
+pub fn github_git_authorization(token: &str) -> String {
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+    format!("AUTHORIZATION: basic {basic}")
+}
+
+/// Resolves the token to use against the GitHub REST API (preferring
 /// GitHub App installation credentials and falling back to `api_token`).
 pub async fn resolve_optional_github_token(
     client: &reqwest::Client,
     api_base: &str,
     settings: &crate::settings::ForgeSettings,
 ) -> Option<String> {
-    if let (Some(app_id), Some(installation_id)) = (settings.app_id, settings.installation_id) {
-        let pem_opt = settings
-            .app_private_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                settings
-                    .app_private_key_path
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|p| std::fs::read_to_string(p).ok())
-            });
-        if let Some(pem) = pem_opt
-            && let Ok(jwt) = mint_github_app_jwt(app_id, &pem)
-            && let Ok(tok) =
-                exchange_github_installation_token(client, api_base, installation_id, &jwt).await
-        {
-            return Some(tok);
-        }
+    if let Some(app) = GitHubAppToken::from_settings(settings)
+        && let Ok(token) = app.with_api_base(api_base).token(client).await
+    {
+        return Some(token);
     }
     settings
         .api_token
@@ -1887,7 +1950,7 @@ pub fn extract_mr_version_from_subject(subject: Option<&str>, number: i64) -> Op
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Serves one answer for pull request 7 of acme/frob, with `status`,
@@ -3156,9 +3219,8 @@ mod tests {
         assert!(!body.contains("No issues found"));
     }
 
-    #[test]
-    fn test_mint_github_app_jwt_valid_rsa_key() {
-        let test_pem = "-----BEGIN PRIVATE KEY-----\n\
+    /// An RSA key for tests that sign a GitHub App JWT.
+    pub(crate) const TEST_APP_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
 MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDpmekVGfs9pOaJ\n\
 Fwiha1czG7AKrJOV3vMY5TOTpUdS78e9K0x5aq7GiVesTQE+SWpL6Z+YJ34kfP7F\n\
 IMYJdyWe2i8nZIunMsZixNr9ljiGC19FZZeUelgWf5YyocJ3JfJfuqYnif0gZuUL\n\
@@ -3187,8 +3249,57 @@ NS77VgBQLugIAhcS11DAtF4vd29/Jc1kDsQQ30Or5ONNGjMe0x0WN+uGRzrmLI6U\n\
 bfBnKqGjJguuHd5ta5Vh5B51\n\
 -----END PRIVATE KEY-----";
 
-        let jwt = mint_github_app_jwt(4982337, test_pem).expect("should sign JWT");
+    #[test]
+    fn test_mint_github_app_jwt_valid_rsa_key() {
+        let jwt = mint_github_app_jwt(4982337, TEST_APP_PEM).expect("should sign JWT");
         assert_eq!(jwt.split('.').count(), 3);
+    }
+
+    /// The App's token is minted once and reused until it is near expiry or
+    /// invalidated; settings without both IDs have no App; the header git
+    /// is given is basic auth as x-access-token.
+    #[tokio::test]
+    async fn the_app_token_is_minted_once_and_reused() {
+        use axum::{Router, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let minted = Arc::new(AtomicUsize::new(0));
+        let counter = minted.clone();
+        let app = Router::new().route(
+            "/app/installations/42/access_tokens",
+            post(move || {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                async move { axum::Json(serde_json::json!({ "token": format!("ghs_{n}") })) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut settings: crate::settings::ForgeSettings = toml::from_str("").unwrap();
+        assert!(GitHubAppToken::from_settings(&settings).is_none());
+        settings.app_id = Some(7);
+        assert!(GitHubAppToken::from_settings(&settings).is_none());
+        settings.installation_id = Some(42);
+        settings.app_private_key = Some(TEST_APP_PEM.to_string());
+        let token = GitHubAppToken::from_settings(&settings)
+            .expect("an App")
+            .with_api_base(format!("http://{addr}"));
+        let client = reqwest::Client::new();
+        assert_eq!(token.token(&client).await.unwrap(), "ghs_1");
+        assert_eq!(token.token(&client).await.unwrap(), "ghs_1");
+        assert_eq!(minted.load(Ordering::SeqCst), 1);
+        token.invalidate().await;
+        assert_eq!(token.token(&client).await.unwrap(), "ghs_2");
+
+        assert_eq!(
+            github_git_authorization("ghs_1"),
+            format!(
+                "AUTHORIZATION: basic {}",
+                base64::engine::general_purpose::STANDARD.encode("x-access-token:ghs_1")
+            )
+        );
     }
 
     #[test]

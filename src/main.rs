@@ -1293,7 +1293,15 @@ async fn run_daemon(
         settings.forge.api_token.clone(),
         activity.clone(),
     );
-    let fetch_agent = Arc::new(fetch_agent.with_db(db.clone(), settings.review.max_retries));
+    // With a GitHub App, commits are fetched from github.com as the App, so
+    // the host's git needs no GitHub credentials of its own.
+    let fetch_agent = Arc::new(
+        fetch_agent
+            .with_github_app(
+                sashiko::forge::GitHubAppToken::from_settings(&settings.forge).map(Arc::new),
+            )
+            .with_db(db.clone(), settings.review.max_retries),
+    );
 
     // Spawn FetchAgent under supervision so unexpected panics recover and drain fetch_queue
     let fetch_handle = spawn_supervised_worker("FetchAgent", move || {

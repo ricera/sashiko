@@ -323,6 +323,43 @@ same request is `POST /api/pr/review` with `{"number": 42, "repo":
 "owner/repo", "mode": "review_head" | "rerun_head"}`; it needs the Ingest
 permission, and Review as well for `rerun_head`.
 
+### Using a GitHub App instead of a personal token
+
+A GitHub App lets Sashiko post, look pull requests up, read their comments
+and fetch their commits under its own name (`<app-name>[bot]`) rather than a
+person's, with short-lived tokens it mints itself:
+
+1. Create the App in the organization (Settings → Developer settings →
+   GitHub Apps → New GitHub App). Leave the webhook inactive if nothing
+   calls the daemon in. Repository permissions: **Pull requests: Read and
+   write** (post the review comment, read comments), **Contents: Read**
+   (fetch the pull requests' commits), **Metadata: Read**.
+2. Generate a private key and put it on the daemon's host, readable only by
+   its user (`chmod 600`).
+3. Install the App on the repositories the instances review, and note the
+   App ID and the installation ID (the number at the end of the
+   installation's settings URL).
+4. Configure each instance:
+
+```toml
+[forge]
+enabled = true
+provider = "github"
+repos = ["owner/repo"]
+poll_interval_secs = 0
+post_mode = "dry_run"    # read a few comments in the outbox, then "live"
+app_id = 123456
+installation_id = 7890123
+app_private_key_path = "/path/to/app-private-key.pem"
+```
+
+`bot_login` is not needed: comments by an account whose login ends in
+`[bot]` that carry the Sashiko header are already recognised as Sashiko's
+own. Git fetches from `https://github.com/` use the App's token; the host's
+git credentials are only a fallback when no token can be had. The comment
+links back to the instance through `server.public_base_url` when it is set
+(`http://host/driver-a`), otherwise `https://` and `project.domain`.
+
 ### Addressing a Pull Request Revision
 
 Every push to a pull request is reviewed as its own revision, and the web UI

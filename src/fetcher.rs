@@ -134,6 +134,16 @@ fn tracker_cover_letter_of(message: &str) -> Option<String> {
 }
 
 /// The arguments of one `git fetch` with `args`, global options first.
+/// Gives `cmd` the header `header` for requests to https://github.com/ only,
+/// through git's environment rather than its arguments or the repository's
+/// configuration, so the token is neither in a process listing nor written
+/// to disk. The git command builder clears any inherited GIT_CONFIG_COUNT.
+fn github_authorization_env(cmd: &mut Command, header: &str) {
+    cmd.env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+        .env("GIT_CONFIG_VALUE_0", header);
+}
+
 fn fetch_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
     crate::git_ops::GIT_REMOTE_FETCH_PROTOCOL_RESTRICTIONS
         .iter()
@@ -190,6 +200,10 @@ pub struct FetchAgent {
     #[allow(clippy::type_complexity)]
     mr_metadata: std::sync::Mutex<HashMap<String, (Option<String>, Option<String>, Option<i64>)>>,
     gitlab_token: Option<String>,
+    /// The GitHub App whose installation token authenticates fetches from
+    /// github.com, when one is configured; otherwise the host's git
+    /// credentials do, as before.
+    github_app: Option<Arc<crate::forge::GitHubAppToken>>,
     db: Option<(Arc<Database>, u32)>,
     /// Where each requested commit or range reports the git operation in
     /// flight. A fetch against a slow or unreachable remote otherwise leaves
@@ -241,12 +255,19 @@ impl FetchAgent {
                 main_tx,
                 mr_metadata: std::sync::Mutex::new(HashMap::new()),
                 gitlab_token,
+                github_app: None,
                 db: None,
                 activity,
                 git_limit: GitOp::limit,
             },
             tx,
         )
+    }
+
+    /// Fetches from github.com as the GitHub App `app`.
+    pub fn with_github_app(mut self, app: Option<Arc<crate::forge::GitHubAppToken>>) -> Self {
+        self.github_app = app;
+        self
     }
 
     pub fn with_db(mut self, db: Arc<Database>, max_retries: u32) -> Self {
@@ -1252,12 +1273,33 @@ impl FetchAgent {
     ///
     /// Each attempt runs under `op`'s limit. A timeout returns `Err`, and
     /// so never reaches the commit-graph retry.
+    /// The `Authorization` header for fetches from github.com as the GitHub
+    /// App, or `None` without an App or when no token could be had, in which
+    /// case the host's git credentials are used, as without an App.
+    async fn github_authorization(&self) -> Option<String> {
+        let app = self.github_app.as_ref()?;
+        match app.token(&reqwest::Client::new()).await {
+            Ok(token) => Some(crate::forge::github_git_authorization(&token)),
+            Err(e) => {
+                warn!(
+                    "Fetching without the GitHub App's token, which could not be had: {}",
+                    redact_secret(&e)
+                );
+                None
+            }
+        }
+    }
+
     async fn fetch_with_graph_retry(&self, args: &[&str], op: GitOp) -> Result<Output> {
         let mut dropped_graph = false;
+        let authorization = self.github_authorization().await;
 
         loop {
             let mut cmd = crate::git_cmd::in_dir_async(&self.repo_path);
             cmd.args(fetch_args(args));
+            if let Some(header) = &authorization {
+                github_authorization_env(&mut cmd, header);
+            }
             let output = self.run_git(cmd, op, "git fetch").await?;
 
             if output.status.success() || dropped_graph {
@@ -1392,6 +1434,77 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::io::Write;
+
+    /// git run with the header's environment reads it for github.com only,
+    /// and nothing of it is written to the repository's configuration.
+    #[tokio::test]
+    async fn the_github_header_reaches_git_through_its_environment_only() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        crate::git_cmd::in_dir_async(repo.path())
+            .args(["init", "-q"])
+            .output()
+            .await?;
+        let header = crate::forge::github_git_authorization("ghs_test");
+        let read = |key: &'static str| {
+            let mut cmd = crate::git_cmd::in_dir_async(repo.path());
+            cmd.args(["config", "--get-urlmatch", "http.extraheader", key]);
+            github_authorization_env(&mut cmd, &header);
+            async move { cmd.output().await }
+        };
+        let github = read("https://github.com/example-org/driver-a.git").await?;
+        assert_eq!(String::from_utf8_lossy(&github.stdout).trim(), header);
+        let elsewhere = read("https://gitlab.com/group/repo.git").await?;
+        assert!(String::from_utf8_lossy(&elsewhere.stdout).trim().is_empty());
+        let config = std::fs::read_to_string(repo.path().join(".git/config"))?;
+        assert!(!config.contains("ghs_test") && !config.contains("extraheader"));
+        Ok(())
+    }
+
+    /// Without a GitHub App the fetcher sends no header and the host's
+    /// credentials are used; with one it sends the App's token, and falls
+    /// back to none when the token cannot be had.
+    #[tokio::test]
+    async fn the_fetcher_authenticates_as_the_github_app_when_one_is_configured() -> Result<()> {
+        use axum::{Router, routing::post};
+        let app = Router::new().route(
+            "/app/installations/42/access_tokens",
+            post(|| async { axum::Json(serde_json::json!({ "token": "ghs_fetch" })) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let agent = |github_app| {
+            let (tx, _rx) = mpsc::channel(1);
+            FetchAgent::new(
+                PathBuf::from("."),
+                tx,
+                None,
+                crate::activity::ActivityRegistry::new(),
+            )
+            .0
+            .with_github_app(github_app)
+        };
+        assert_eq!(agent(None).github_authorization().await, None);
+
+        let mut settings: crate::settings::ForgeSettings = toml::from_str("")?;
+        settings.app_id = Some(7);
+        settings.installation_id = Some(42);
+        settings.app_private_key_path = Some("/nonexistent/key.pem".to_string());
+        let broken = crate::forge::GitHubAppToken::from_settings(&settings)
+            .map(|t| Arc::new(t.with_api_base(format!("http://{addr}"))));
+        assert_eq!(agent(broken).github_authorization().await, None);
+
+        settings.app_private_key = Some(crate::forge::tests::TEST_APP_PEM.to_string());
+        let working = crate::forge::GitHubAppToken::from_settings(&settings)
+            .map(|t| Arc::new(t.with_api_base(format!("http://{addr}"))));
+        assert_eq!(
+            agent(working).github_authorization().await,
+            Some(crate::forge::github_git_authorization("ghs_fetch"))
+        );
+        Ok(())
+    }
 
     /// A tracker whose prose the block would not quote is not read: prose
     /// behind characters the cleaning removes, which fill the cap so that

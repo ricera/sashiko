@@ -18,7 +18,7 @@ use crate::settings::ForgeSettings;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
@@ -30,7 +30,7 @@ pub struct ForgeWorker {
     db: Arc<Database>,
     settings: ForgeSettings,
     max_retries: u32,
-    cached_token: Mutex<Option<(String, i64)>>,
+    app: Option<crate::forge::GitHubAppToken>,
     fetch_sender: Option<mpsc::Sender<FetchRequest>>,
     repo_path: Option<PathBuf>,
     api_base: String,
@@ -38,11 +38,12 @@ pub struct ForgeWorker {
 
 impl ForgeWorker {
     pub fn new(db: Arc<Database>, settings: ForgeSettings, max_retries: u32) -> Self {
+        let app = crate::forge::GitHubAppToken::from_settings(&settings);
         Self {
             db,
             settings,
             max_retries,
-            cached_token: Mutex::new(None),
+            app,
             fetch_sender: None,
             repo_path: None,
             api_base: GITHUB_API_BASE.to_string(),
@@ -61,57 +62,19 @@ impl ForgeWorker {
 
     pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
         self.api_base = api_base.into();
+        self.app = self.app.map(|app| app.with_api_base(self.api_base.clone()));
         self
     }
 
-    fn load_private_key(&self) -> Result<String, String> {
-        if let Some(ref pem) = self.settings.app_private_key
-            && !pem.trim().is_empty()
-        {
-            return Ok(pem.clone());
-        }
-        if let Some(ref path) = self.settings.app_private_key_path
-            && !path.trim().is_empty()
-        {
-            return std::fs::read_to_string(path).map_err(|e| {
-                format!("failed to read GitHub App private key from {}: {}", path, e)
-            });
-        }
-        Err("no GitHub App private key configured".to_string())
-    }
-
     async fn invalidate_cached_token(&self) {
-        let mut guard = self.cached_token.lock().await;
-        *guard = None;
+        if let Some(app) = &self.app {
+            app.invalidate().await;
+        }
     }
 
     async fn resolve_token(&self, client: &reqwest::Client) -> Result<String, String> {
-        if let (Some(app_id), Some(installation_id)) =
-            (self.settings.app_id, self.settings.installation_id)
-        {
-            let now = chrono::Utc::now().timestamp();
-            {
-                let guard = self.cached_token.lock().await;
-                if let Some((ref token, expires_at)) = *guard
-                    && now + 300 < expires_at
-                {
-                    return Ok(token.clone());
-                }
-            }
-
-            let pem = self.load_private_key()?;
-            let jwt = crate::forge::mint_github_app_jwt(app_id, &pem)?;
-            let token = crate::forge::exchange_github_installation_token(
-                client,
-                &self.api_base,
-                installation_id,
-                &jwt,
-            )
-            .await?;
-
-            let mut guard = self.cached_token.lock().await;
-            *guard = Some((token.clone(), now + 3600));
-            return Ok(token);
+        if let Some(app) = &self.app {
+            return app.token(client).await;
         }
 
         if let Some(ref token) = self.settings.api_token
@@ -515,6 +478,7 @@ mod tests {
         routing::get,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Mutex;
 
     #[derive(Clone)]
     struct MockGitHubState {
