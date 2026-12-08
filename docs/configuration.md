@@ -708,7 +708,9 @@ notes picked by the functions a patch uses, are unaffected.
 - A key ending in `/` is a directory and maps to a directory; any other key
   is one file and maps to a file. The longest matching key decides, so the
   uapi entry above wins over `rdma/drv/ionic/`.
-- An empty value excludes that subtree from a shorter entry.
+- An empty value excludes that subtree from a shorter entry, or marks a
+  directory as having no kernel counterpart (CI tools, test harnesses,
+  out-of-tree-only modules), which the startup audit then takes as decided.
 - Keys and values are relative paths with no `.`/`..` components and no
   wildcards. A bad entry stops the load, naming it.
 - The values are mainline's paths, the layout the notes are written in, not
@@ -717,6 +719,15 @@ notes picked by the functions a patch uses, are unaffected.
 - An out-of-tree instance (one with a `kind = "kernel"` reference) without
   this table gets no path-picked maintainer notes. An in-tree kernel needs no
   table and is unchanged.
+
+When the daemon starts it logs what the table does: each maintainer note
+it lets apply by path and through which entries, and warnings for a driver
+with no table, a table without a kernel reference, a target mainline does
+not have (checked in the kernel reference's repository at the revision the
+newest code-notes set was built from), and C sources under a directory no
+entry maps or excludes. It also warns when the kernel reference is older
+than every code-notes set: such an instance's reviews get no code notes.
+A table set for a project other than Linux stops the daemon.
 
 Like `[[git.references]]`, this table must come after every plain `[git]` key.
 
