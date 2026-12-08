@@ -71,13 +71,26 @@ pub fn load_sets(prompts_dir: &Path) -> Vec<NotesSet> {
     sets
 }
 
+/// What [`choose_set`] does when no set's revision is an ancestor of the
+/// baseline, so every set describes a kernel newer than the code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenEverySetIsNewer {
+    /// Take the oldest set, as upstream does.
+    Oldest,
+    /// Take none: facts about a newer kernel's functions may not hold for
+    /// the kernel an out-of-tree driver builds against.
+    NoNotes,
+}
+
 /// Picks the set for a review of a patch on `baseline`: the newest set
-/// whose revision is an ancestor of the baseline, else the oldest set.
-/// Sets whose revision is unknown to the repository are ignored.
+/// whose revision is an ancestor of the baseline, else the oldest set or
+/// none, as `when_newer` says. Sets whose revision is unknown to the
+/// repository are ignored.
 pub async fn choose_set<'a>(
     repo: &Path,
     sets: &'a [NotesSet],
     baseline: &str,
+    when_newer: WhenEverySetIsNewer,
 ) -> Result<Option<&'a NotesSet>> {
     let mut dated = Vec::new();
     for set in sets {
@@ -94,7 +107,10 @@ pub async fn choose_set<'a>(
             return Ok(Some(set));
         }
     }
-    Ok(dated.first().map(|(_, set)| *set))
+    Ok(match when_newer {
+        WhenEverySetIsNewer::Oldest => dated.first().map(|(_, set)| *set),
+        WhenEverySetIsNewer::NoNotes => None,
+    })
 }
 
 /// Builds a metadata query that may lazily fetch a missing revision, but
@@ -913,7 +929,7 @@ mod tests {
             let sets = sets.clone();
             let repo = repo.path().to_path_buf();
             async move {
-                choose_set(&repo, &sets, &baseline)
+                choose_set(&repo, &sets, &baseline, WhenEverySetIsNewer::Oldest)
                     .await
                     .unwrap()
                     .map(|s| s.manifest.set.clone())
@@ -932,8 +948,84 @@ mod tests {
         );
         let sets = load_sets(prompts.path());
         assert_eq!(sets.len(), 3);
-        let picked = choose_set(repo.path(), &sets, &new).await.unwrap().unwrap();
+        let picked = choose_set(repo.path(), &sets, &new, WhenEverySetIsNewer::Oldest)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(picked.manifest.set, "new");
+    }
+
+    /// The startup audit warns when the kernel reference's pin is older than
+    /// every set, the case in which a driver gets no code notes, and not
+    /// when a set is an ancestor of the pin.
+    #[test]
+    fn test_the_audit_warns_of_a_reference_older_than_every_set() {
+        let repo = tempfile::tempdir().unwrap();
+        let older = test_repo::commit_files(repo.path(), &[("a.c", "0\n")]);
+        let set_rev = test_repo::commit_files(repo.path(), &[("a.c", "1\n")]);
+        let prompts = tempfile::tempdir().unwrap();
+        write_set(
+            prompts.path(),
+            "only",
+            &set_rev,
+            &[("u", "u", &["a.c"], "# u\n")],
+        );
+        let kernel = |revision: &str| crate::settings::ReferenceSettings {
+            name: "kernel".to_string(),
+            kind: crate::settings::ReferenceKind::Kernel,
+            path: repo.path().display().to_string(),
+            revision: Some(revision.to_string()),
+            description: None,
+            applies_to: None,
+        };
+        let check = |revision: &str| {
+            crate::kernel_paths::notes_newer_than_reference(
+                repo.path(),
+                &kernel(revision),
+                prompts.path(),
+            )
+        };
+        assert_eq!(
+            check(&older),
+            Some(crate::kernel_paths::AuditFinding::NotesNewerThanReference { pin: older.clone() })
+        );
+        assert_eq!(check(&set_rev), None);
+    }
+
+    /// A baseline older than every set gets the oldest set, as upstream
+    /// does, or no set when asked for none; a baseline a set is an ancestor
+    /// of is unaffected by the choice.
+    #[tokio::test]
+    async fn test_a_baseline_older_than_every_set_can_get_none() {
+        let repo = tempfile::tempdir().unwrap();
+        let older = test_repo::commit_files(repo.path(), &[("a.c", "0\n")]);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let set_rev = test_repo::commit_files(repo.path(), &[("a.c", "1\n")]);
+        let prompts = tempfile::tempdir().unwrap();
+        write_set(
+            prompts.path(),
+            "only",
+            &set_rev,
+            &[("u", "u", &["a.c"], "# u\n")],
+        );
+        let sets = load_sets(prompts.path());
+        let pick = |baseline: &str, when| {
+            let (repo, sets, baseline) = (
+                repo.path().to_path_buf(),
+                sets.clone(),
+                baseline.to_string(),
+            );
+            async move {
+                choose_set(&repo, &sets, &baseline, when)
+                    .await
+                    .unwrap()
+                    .map(|s| s.manifest.set.clone())
+            }
+        };
+        use WhenEverySetIsNewer::{NoNotes, Oldest};
+        assert_eq!(pick(&older, Oldest).await.as_deref(), Some("only"));
+        assert_eq!(pick(&older, NoNotes).await, None);
+        assert_eq!(pick(&set_rev, NoNotes).await.as_deref(), Some("only"));
     }
 
     #[test]

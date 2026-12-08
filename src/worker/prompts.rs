@@ -199,9 +199,26 @@ async fn select_code_notes(
     if sets.is_empty() {
         return String::new();
     }
-    let set = match crate::notes::select::choose_set(repo, &sets, baseline).await {
+    // A driver builds against its kernel reference; facts from a set newer
+    // than that kernel may not hold for it, so it gets none (D5 of
+    // designs/DESIGN_KERNEL_PATH_MAP.md). An in-tree kernel keeps upstream's
+    // fallback to the oldest set.
+    let when_newer = if layout.is_out_of_tree() {
+        crate::notes::select::WhenEverySetIsNewer::NoNotes
+    } else {
+        crate::notes::select::WhenEverySetIsNewer::Oldest
+    };
+    let set = match crate::notes::select::choose_set(repo, &sets, baseline, when_newer).await {
         Ok(Some(set)) => set,
-        Ok(None) => return String::new(),
+        Ok(None) => {
+            if layout.is_out_of_tree() {
+                tracing::warn!(
+                    "code notes off: no code-notes set is an ancestor of the kernel reference \
+                     at {baseline}; every set describes a newer kernel"
+                );
+            }
+            return String::new();
+        }
         Err(err) => {
             tracing::warn!("code notes skipped: {err:#}");
             return String::new();

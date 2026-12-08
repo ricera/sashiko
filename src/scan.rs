@@ -2232,7 +2232,14 @@ async fn preload_scan_notes(
     let code_notes_set = if sets.is_empty() {
         None
     } else {
-        match crate::notes::select::choose_set(repo_path, &sets, target_sha).await {
+        match crate::notes::select::choose_set(
+            repo_path,
+            &sets,
+            target_sha,
+            crate::notes::select::WhenEverySetIsNewer::Oldest,
+        )
+        .await
+        {
             Ok(Some(chosen)) => Some(std::sync::Arc::new(chosen.clone())),
             Ok(None) => None,
             Err(err) => {

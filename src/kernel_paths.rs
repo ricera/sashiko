@@ -191,6 +191,9 @@ pub enum AuditFinding {
     /// The map entries whose files a maintainer note's path patterns can
     /// pick, for the log: what the map does.
     NoteReach { note: String, entries: Vec<String> },
+    /// No code-notes set is an ancestor of the kernel reference's pin, so
+    /// every set describes a newer kernel and the driver gets no code notes.
+    NotesNewerThanReference { pin: String },
 }
 
 impl std::fmt::Display for AuditFinding {
@@ -226,6 +229,11 @@ impl std::fmt::Display for AuditFinding {
                 f,
                 "{files} C source file(s) under {dir} match no git.kernel_paths entry; map the \
                  directory, or exclude it with an empty value"
+            ),
+            Self::NotesNewerThanReference { pin } => write!(
+                f,
+                "no code-notes set is an ancestor of the kernel reference at {pin}; every set \
+                 describes a newer kernel, so this tree's reviews get no code notes"
             ),
             Self::NoteReach { note, entries } => write!(
                 f,
@@ -409,12 +417,55 @@ pub fn audit_tree(
     let mainline = revision
         .as_deref()
         .map(|rev| (rev, &has as &dyn Fn(&str) -> Option<bool>));
-    audit(&AuditInputs {
+    let mut findings = audit(&AuditInputs {
         map,
         has_kernel_reference: kernel.is_some(),
         tree_files: &tree_files,
         notes: &notes,
         mainline,
+    });
+    if let (Some(kernel), Some(kr)) = (kernel, kernel_repo.as_ref())
+        && let Some(finding) = notes_newer_than_reference(kr, kernel, prompts_dir)
+    {
+        findings.push(finding);
+    }
+    findings
+}
+
+/// [`AuditFinding::NotesNewerThanReference`] when the kernel reference's
+/// pin resolves, some set's revision is known to its repository, and none
+/// is an ancestor of the pin: the case in which a driver's reviews get no
+/// code notes.
+pub(crate) fn notes_newer_than_reference(
+    kernel_repo: &std::path::Path,
+    kernel: &crate::settings::ReferenceSettings,
+    prompts_dir: &std::path::Path,
+) -> Option<AuditFinding> {
+    let pin_name = kernel.revision.as_deref().unwrap_or("HEAD");
+    let pin = git_output(
+        kernel_repo,
+        &["rev-parse", "--verify", &format!("{pin_name}^{{commit}}")],
+    )?;
+    let pin = pin.trim();
+    let known: Vec<String> = crate::notes::select::load_sets(prompts_dir)
+        .into_iter()
+        .map(|set| set.manifest.revision)
+        .filter(|rev| {
+            git_output(
+                kernel_repo,
+                &["cat-file", "-e", &format!("{rev}^{{commit}}")],
+            )
+            .is_some()
+        })
+        .collect();
+    let any_ancestor = known.iter().any(|rev| {
+        crate::git_cmd::in_dir(kernel_repo)
+            .args(["merge-base", "--is-ancestor", rev, pin])
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    (!known.is_empty() && !any_ancestor).then(|| AuditFinding::NotesNewerThanReference {
+        pin: pin_name.to_string(),
     })
 }
 
