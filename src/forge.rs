@@ -1932,26 +1932,57 @@ fn strip_existing_mr_prefix(title: &str, number: i64) -> &str {
 
 /// Extract the version number from a pull request subject formatted by `format_mr_subject`.
 pub fn extract_mr_version_from_subject(subject: Option<&str>, number: i64) -> Option<u32> {
-    let trimmed = subject?.trim();
-    for pfx in ['#', '!'] {
-        let base = format!("{}{}", pfx, number);
-        if let Some(rest) = trimmed.strip_prefix(&base) {
-            let rest = rest.trim_start();
-            if let Some(after_v) = rest.strip_prefix("[v")
-                && let Some((digits, _)) = after_v.split_once(']')
-                && let Ok(v) = digits.parse::<u32>()
-            {
-                return Some(v);
-            }
-            return Some(1);
-        }
-    }
-    None
+    let rest = strip_mr_number_prefix(subject?, number)?;
+    Some(named_revision(rest).unwrap_or(1))
+}
+
+/// The revision a pull request subject names as `[vK]` after its `#N`/`!N`
+/// prefix, or None when it has the prefix and names none, or lacks the
+/// prefix. Unlike [`extract_mr_version_from_subject`], which reads an
+/// unnamed revision as v1, this tells the two apart: the 0.6 port wrote
+/// every revision of a pull request without one.
+pub fn mr_version_named_in_subject(subject: Option<&str>, number: i64) -> Option<u32> {
+    named_revision(strip_mr_number_prefix(subject?, number)?)
+}
+
+/// What follows the `#N` or `!N` prefix of a pull request subject, or None
+/// when the subject does not start with it.
+fn strip_mr_number_prefix(subject: &str, number: i64) -> Option<&str> {
+    let trimmed = subject.trim();
+    ['#', '!'].into_iter().find_map(|pfx| {
+        trimmed
+            .strip_prefix(&format!("{pfx}{number}"))
+            .map(str::trim_start)
+    })
+}
+
+/// The K of a leading `[vK]`.
+fn named_revision(rest: &str) -> Option<u32> {
+    let (digits, _) = rest.strip_prefix("[v")?.split_once(']')?;
+    digits.parse().ok()
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Only an explicit [vK] after the #N or !N prefix names a revision; the
+    /// v1 extract_mr_version_from_subject reads for the rest is not named.
+    #[test]
+    fn mr_version_named_in_subject_tells_unnamed_from_v1() {
+        let named = |s| mr_version_named_in_subject(Some(s), 967);
+        assert_eq!(named("#967 [v3]: fix"), Some(3));
+        assert_eq!(named("!967 [v12]: fix"), Some(12));
+        assert_eq!(named("#967: fix"), None);
+        assert_eq!(named("!967 (aaaa1111): fix"), None);
+        assert_eq!(named("[PATCH v2] fix"), None);
+        assert_eq!(mr_version_named_in_subject(None, 967), None);
+
+        let read = |s| extract_mr_version_from_subject(Some(s), 967);
+        assert_eq!(read("#967 [v3]: fix"), Some(3));
+        assert_eq!(read("!967 (aaaa1111): fix"), Some(1));
+        assert_eq!(read("[PATCH v2] fix"), None);
+    }
 
     /// Serves one answer for pull request 7 of acme/frob, with `status`,
     /// extra `headers` and `body`, and returns the API base to ask.

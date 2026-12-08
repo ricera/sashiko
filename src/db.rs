@@ -274,9 +274,8 @@ impl PrRevisionRow {
     ) -> crate::prior_revisions::PriorRevision {
         let subject = self.subject.as_deref();
         let version = self.mr_number.and_then(|number| {
-            let read = crate::forge::extract_mr_version_from_subject(subject, number)?;
-            let named = subject.is_some_and(|s| s.contains(&format!("[v{read}]")));
-            Some(if named { read } else { place })
+            crate::forge::extract_mr_version_from_subject(subject, number)?;
+            Some(crate::forge::mr_version_named_in_subject(subject, number).unwrap_or(place))
         });
         let range = self.range();
         crate::prior_revisions::PriorRevision {
@@ -15980,10 +15979,20 @@ impl Database {
                 continue;
             }
 
-            let ver = crate::forge::extract_mr_version_from_subject(Some(&row_subj), num)
-                .or_else(|| crate::patch::parse_subject_version(&row_subj))
-                .or(stored_ver)
-                .unwrap_or(1);
+            // A subject with the #N prefix and no [vK] is v1 as upstream
+            // writes it, and upstream stores 1 for it. One the 0.6 port
+            // wrote names no revision whatever it was, so the version the
+            // lineage backfill stored for it is kept rather than reset.
+            let ver =
+                if crate::forge::extract_mr_version_from_subject(Some(&row_subj), num).is_some() {
+                    crate::forge::mr_version_named_in_subject(Some(&row_subj), num)
+                        .or(stored_ver.filter(|&v| v > 0))
+                        .unwrap_or(1)
+                } else {
+                    crate::patch::parse_subject_version(&row_subj)
+                        .or(stored_ver)
+                        .unwrap_or(1)
+                };
             matching.push((row_id, ver, stored_ver));
         }
         drop(rows);
@@ -34393,6 +34402,67 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(db.release_embargoed_forge_outbox(emb_ps).await.unwrap(), 1);
+    }
+
+    /// Reconciling a pull request keeps the version stored for a revision
+    /// whose subject names none, as the 0.6 port's do once the lineage
+    /// backfill has numbered them, and still reads a named [vK] and an
+    /// unnumbered unnamed subject as upstream does.
+    #[tokio::test]
+    async fn test_reconcile_pr_keeps_stored_version_of_unnamed_subject() {
+        let db = setup_db().await;
+        let mr_url = "https://github.com/acme/frob/pull/967";
+        let rows: [(i64, &str, Option<i64>); 5] = [
+            (1, "!967 (aaaa1111): fix ordering", Some(1)),
+            (2, "!967 (bbbb2222): fix ordering", Some(2)),
+            (3, "!967: fix ordering", Some(3)),
+            (4, "#967 [v4]: fix ordering", Some(1)),
+            (5, "#967: unrelated stale row", None),
+        ];
+        for (id, subject, version) in rows {
+            db.conn
+                .execute(
+                    "INSERT INTO patchsets (id, subject, author, date, status, mr_url, mr_number, version)
+                     VALUES (?, ?, 'A <a@b.c>', 1000, 'Reviewed', ?, 967, ?)",
+                    libsql::params![id, subject, mr_url, version],
+                )
+                .await
+                .unwrap();
+        }
+
+        db.reconcile_superseded_pr_patchsets(4, Some(mr_url), Some(967))
+            .await
+            .unwrap();
+
+        let mut got = Vec::new();
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT id, version, previous_patchset_id FROM patchsets ORDER BY id",
+                (),
+            )
+            .await
+            .unwrap();
+        while let Some(row) = rows.next().await.unwrap() {
+            got.push((
+                row.get::<i64>(0).unwrap(),
+                row.get::<i64>(1).unwrap(),
+                row.get::<Option<i64>>(2).unwrap(),
+            ));
+        }
+        // Row 5 has no stored version and names none, so it reads as v1 and
+        // sorts after row 1 by id; the named [v4] replaces the 1 stored for
+        // row 4.
+        assert_eq!(
+            got,
+            vec![
+                (1, 1, None),
+                (2, 2, Some(5)),
+                (3, 3, Some(2)),
+                (4, 4, Some(3)),
+                (5, 1, Some(1)),
+            ]
+        );
     }
 
     #[tokio::test]
