@@ -13036,6 +13036,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             mr_title: None,
             mr_number: None,
             priority: None,
+            findings_first_reported: None,
         };
 
         Reviewer::queue_patchset_notifications(&ctx, &ps_row).await?;
@@ -13290,6 +13291,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             mr_title: None,
             mr_number: None,
             priority: None,
+            findings_first_reported: None,
         };
 
         // 1. FailedToApply on opt-in-author list -> 1 PatchsetFailure email to author only.
@@ -13752,6 +13754,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             mr_title: None,
             mr_number: None,
             priority: None,
+            findings_first_reported: None,
         };
 
         Reviewer::queue_patchset_notifications(&ctx, &ps_row).await?;
@@ -14073,6 +14076,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             mr_title: None,
             mr_number: None,
             priority: None,
+            findings_first_reported: None,
         };
         Reviewer::queue_patchset_summary_email(&ctx, &ps_row).await?;
 

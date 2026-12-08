@@ -2198,10 +2198,18 @@
                         const statusLabel = p.status || 'Pending';
                         let findingsHtml = '-';
                         if (p.findings_low !== undefined || p.findings_medium !== undefined || p.findings_high !== undefined || p.findings_critical !== undefined) {
-                            findingsHtml = renderFindingsBadges({
+                            const counts = {
                                 low: p.findings_low || 0, medium: p.findings_medium || 0,
                                 high: p.findings_high || 0, critical: p.findings_critical || 0
-                            }, statusLabel);
+                            };
+                            findingsHtml = renderFindingsBadges(counts, statusLabel);
+                            // Shown only beside a repeat: the daemon counts
+                            // every finding first reported otherwise.
+                            const total = counts.low + counts.medium + counts.high + counts.critical;
+                            const first = p.findings_first_reported;
+                            if (typeof first === 'number' && first < total) {
+                                findingsHtml += firstReportedNote(first);
+                            }
                         }
                         row.innerHTML = `
                             <td><div><a href="${escapeHtml(target)}" class="row-link row-link-block">${escapeHtml(p.subject) || '(no subject)'}</a></div>${tagsHtml}</td>
@@ -2537,6 +2545,48 @@
                 else counts.low++;
             });
             return counts;
+        }
+
+        // How many of a review's findings it reported first, rather than
+        // repeated from an earlier revision of the pull request, among those
+        // the severity counts show (not preexisting), or null when none is a
+        // repeat: the figure would then equal the counts, as for every review
+        // of a pull request with no earlier revisions. A fix regression is
+        // first reported. The daemon's list and the CLIs count the same way.
+        function firstReportedCount(findings) {
+            if (!Array.isArray(findings)) return null;
+            const counted = findings.filter(f => f && !findingObject(f).preexisting);
+            // A link counts when priorTag can show it, so the page never counts
+            // a repeat it does not tag.
+            const repeats = counted.filter(f => {
+                const prior = findingObject(f).prior;
+                return priorTag(prior) !== '' && prior.relation === 'repeat';
+            }).length;
+            return repeats > 0 ? counted.length - repeats : null;
+        }
+
+        // The figure firstReportedCount gives, as a note after a patch's or a
+        // patchset's severity badges; nothing for null.
+        function firstReportedNote(count) {
+            if (typeof count !== 'number' || !Number.isFinite(count)) return '';
+            return ` <span class="finding-tag" title="Findings this review reported first,`
+                + ` not repeats of an earlier revision's findings">(${count} first reported)</span>`;
+        }
+
+        // The most findings any of `reviews` reported first, as the badges
+        // beside it take each severity's maximum over the runs, or null when
+        // no run repeats an earlier finding.
+        function maxFirstReported(reviews) {
+            let max = null;
+            reviews.forEach(r => {
+                let count = null;
+                try {
+                    const out = typeof r.output === 'string' ? JSON.parse(r.output) : r.output;
+                    count = firstReportedCount(out && out.findings);
+                } catch (e) {}
+                if (count !== null) max = max === null ? count : Math.max(max, count);
+            });
+            return max;
         }
 
         // How long a finding title may be before its row clips it. Matches
@@ -3474,11 +3524,13 @@
 
             const reviewed = reviews.filter(r => r.status === 'Reviewed');
             if (reviewed.length > 0) {
-                return renderFindingsBadges(maxCountsOf(reviewed), 'Reviewed') + runsNote(reviewed.length + failedRuns);
+                return renderFindingsBadges(maxCountsOf(reviewed), 'Reviewed')
+                    + firstReportedNote(maxFirstReported(reviewed)) + runsNote(reviewed.length + failedRuns);
             }
             const partial = reviews.filter(r => r.status === 'Partial');
             if (partial.length > 0) {
-                return renderFindingsBadges(maxCountsOf(partial), 'Partial') + runsNote(partial.length + failedRuns)
+                return renderFindingsBadges(maxCountsOf(partial), 'Partial')
+                    + firstReportedNote(maxFirstReported(partial)) + runsNote(partial.length + failedRuns)
                     + ' <span class="status-Partial" style="font-size:0.85em; font-style:italic;"'
                     + ' title="The review ran out of time; these findings come only from the stages that finished.">'
                     + 'partial</span>';
@@ -3619,6 +3671,8 @@
                                 const preSpan = (!isPatchset && pc > 0) ? ` <span style="color:var(--text-dim)">(<span style="color:${color}">${pc}</span>)</span>` : '';
                                 return `${label}: ${newSpan}${preSpan}`;
                             }).join(' · ');
+                            const first = firstReportedCount(outputJson.findings);
+                            if (first !== null) displayResult += ` · First reported: <span style="font-weight:bold">${first}</span>`;
                         }
                         parsedFindings = true;
                     }

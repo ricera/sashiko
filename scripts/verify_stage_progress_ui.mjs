@@ -56,6 +56,7 @@ const NAMES = [
     'renderEarlierAttempts',
     // The findings listed on a review card.
     'getSeverityColor', 'findingObject', 'findingTitle', 'renderFindingLocations', 'wordsOneLine', 'priorTag', 'reviewMapThreadLink', 'findingTags',
+    'firstReportedCount', 'firstReportedNote', 'maxFirstReported',
     'renderFindingRow', 'renderFindingsList', 'parseSeverityCalibration', 'renderSeverityCalibration',
     // The repository a finding's location is in, on the card and in the
     // review map's Code Trace.
@@ -1138,6 +1139,47 @@ function reviewMapThreadLinkChecks(fns, expect) {
         fns.priorTag(linkOf({ verification_id: 'VF1' })).includes('(repeat of v3)'));
 }
 
+// How many findings a review reported first, rather than repeated from an
+// earlier revision: on the card's Result line and the per-patch summary, and
+// only when some finding is a repeat.
+function findingFirstReportedChecks(fns, expect) {
+    const repeat = { severity: 'High', problem: 'r', prior: PRIOR_REPEAT };
+    const regression = { severity: 'Low', problem: 'g',
+        prior: { ...PRIOR_REPEAT, relation: 'fix_regression' } };
+    const plain = { severity: 'Medium', problem: 'p' };
+    const oldRepeat = { severity: 'Low', problem: 'o', preexisting: true, prior: PRIOR_REPEAT };
+    const unreadable = { severity: 'Low', problem: 'u', prior: { relation: 'repeat', revision: 'v3' } };
+    expect('first reported: repeats are left out, a fix regression and an unlinked finding count',
+        fns.firstReportedCount([repeat, regression, plain, oldRepeat,
+            { severity: 'Low', problem: 'old', preexisting: true }]) === 2);
+    expect('first reported: no figure without a repeat',
+        fns.firstReportedCount([regression, plain]) === null && fns.firstReportedCount([]) === null
+            && fns.firstReportedCount(undefined) === null);
+    expect('first reported: a link the tag cannot show is not a repeat',
+        fns.firstReportedCount([unreadable, plain]) === null);
+    expect('first reported: the note reads "(2 first reported)", and nothing for no figure',
+        visibleText(fns.firstReportedNote(2)).trim() === '(2 first reported)'
+            && fns.firstReportedNote(null) === '');
+    expect('first reported: a patch takes the most of its runs, as its badges do',
+        fns.maxFirstReported([
+            { output: JSON.stringify({ findings: [repeat, plain] }) },
+            { output: { findings: [repeat, plain, regression] } },
+            { output: { findings: [plain] } },
+        ]) === 2
+            && fns.maxFirstReported([{ output: { findings: [plain] } }]) === null);
+    const card = findingsCard(fns, [repeat, plain]);
+    expect('first reported: the Result line gives the figure beside the counts',
+        visibleText(card).includes('First reported:') && /First reported: <span[^>]*>1</.test(card));
+    expect('first reported: no figure on a card with no repeat',
+        !visibleText(findingsCard(fns, [plain])).includes('First reported'));
+    const summary = runs => visibleText(fns.patchSummaryStatus(runs, { status: 'Reviewed' }));
+    expect('first reported: the per-patch summary shows the figure beside a repeat',
+        summary([{ status: 'Reviewed', output: { findings: [repeat, plain] } }]).includes('(1 first reported)')
+            && summary([{ status: 'Partial', output: { findings: [repeat] } }]).includes('(0 first reported)'));
+    expect('first reported: the per-patch summary shows none without a repeat',
+        !summary([{ status: 'Reviewed', output: { findings: [plain] } }]).includes('first reported'));
+}
+
 function findingChecks(fns) {
     const failed = [];
     const expect = (name, cond) => { if (!cond) failed.push(name); };
@@ -1147,7 +1189,8 @@ function findingChecks(fns) {
                     findingCalibrationRenderChecks, findingSpeculativeChecks,
                     findingToggleChecks, findingLocationTrimChecks, findingLineNumberChecks,
                     findingBlankSeverityChecks, findingRowLayoutChecks,
-                    findingPriorTagChecks, findingPriorHoverChecks, reviewMapThreadLinkChecks];
+                    findingPriorTagChecks, findingPriorHoverChecks, reviewMapThreadLinkChecks,
+                    findingFirstReportedChecks];
     for (const group of groups) {
         try { group(fns, expect); } catch (e) { failed.push(`${group.name}: threw ${e}`); }
     }
@@ -1188,6 +1231,12 @@ console.log('findings on a review card');
             mutate('renderFindingRow', 'if (!body) return', 'if (false) return')],
         ['a preexisting tag on any truthy value is caught',
             mutate('findingTags', 'f.preexisting === true', 'f.preexisting')],
+        ['a first-reported count that leaves out fix regressions is caught',
+            mutate('firstReportedCount', "prior.relation === 'repeat'", "prior.relation !== undefined")],
+        ['a first-reported count that counts preexisting findings is caught',
+            mutate('firstReportedCount', 'f && !findingObject(f).preexisting', 'f')],
+        ['a per-patch summary without the first-reported figure is caught',
+            mutate('patchSummaryStatus', '+ firstReportedNote(maxFirstReported(reviewed))', '')],
         ['a map link taken from a dismissed thread\'s verification is caught',
             mutate('reviewMapThreadLink', "pvId.startsWith('PVF') ? linkOf(maps.pvfById.get(pvId)) : null",
                 "pvId.startsWith('PVF') ? linkOf(maps.pvfById.get(pvId)) : linkOf(maps.vfById.get('VF1'))")],
