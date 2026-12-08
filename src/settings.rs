@@ -1225,6 +1225,14 @@ pub struct GitSettings {
     /// as before. Linux project only.
     #[serde(default)]
     pub references: Vec<ReferenceSettings>,
+    /// Where an out-of-tree driver's directories live in mainline, so the
+    /// maintainer notes, written in mainline's paths, are picked by where
+    /// the code really belongs rather than by the driver's own layout
+    /// ([`crate::kernel_paths`]). Empty for an in-tree kernel. An
+    /// out-of-tree tree (one with a `kind = "kernel"` reference) and no map
+    /// gets no path-keyed notes. Linux project only.
+    #[serde(default)]
+    pub kernel_paths: crate::kernel_paths::KernelPathMap,
 }
 
 /// What a reference repository is, which decides how the prompt frames it.
@@ -1294,6 +1302,7 @@ impl Default for GitSettings {
             repository_path: String::new(),
             custom_remotes: None,
             references: Vec::new(),
+            kernel_paths: crate::kernel_paths::KernelPathMap::default(),
         }
     }
 }
@@ -2165,6 +2174,52 @@ mod tests {
             .expect_err("a removed key must not load");
             assert!(err.to_string().contains(key), "{err}");
         }
+    }
+
+    /// The kernel path map survives the config loader the daemon and worker
+    /// use: keys with dots and capitals are kept as written, not split into
+    /// nested tables or folded to lower case, and a bad entry stops the load
+    /// naming it.
+    #[test]
+    fn settings_file_carries_the_kernel_path_map_through_the_config_loader() {
+        let shipped =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Settings.toml"))
+                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Settings.toml");
+        let write = |table: &str| {
+            std::fs::write(&path, format!("{shipped}\n[git.kernel_paths]\n{table}")).unwrap();
+        };
+        write(
+            "\"eth/ionic/\" = \"drivers/net/ethernet/pensando/ionic/\"\n\
+             \"rdma/drv/ionic/uapi/rdma/ionic-abi.h\" = \"include/uapi/rdma/ionic-abi.h\"\n\
+             \"Kbuild.IONIC\" = \"drivers/net/ethernet/pensando/ionic/Kbuild\"\n",
+        );
+        let settings = Settings::from_file(&path).expect("the map must load");
+        let map = &settings.git.kernel_paths;
+        let kernel = |p: &str| map.translate(p).map(|k| k.as_str().to_string());
+        assert_eq!(
+            kernel("eth/ionic/ionic_lif.c").as_deref(),
+            Some("drivers/net/ethernet/pensando/ionic/ionic_lif.c")
+        );
+        assert_eq!(
+            kernel("rdma/drv/ionic/uapi/rdma/ionic-abi.h").as_deref(),
+            Some("include/uapi/rdma/ionic-abi.h")
+        );
+        assert_eq!(
+            kernel("Kbuild.IONIC").as_deref(),
+            Some("drivers/net/ethernet/pensando/ionic/Kbuild")
+        );
+
+        write("\"eth/ionic/\" = \"drivers/net/ethernet/pensando/ionic/ionic.c\"\n");
+        let err = Settings::from_file(&path)
+            .expect_err("a bad entry")
+            .to_string();
+        assert!(err.contains("eth/ionic/"), "{err}");
+
+        std::fs::write(&path, &shipped).unwrap();
+        let none = Settings::from_file(&path).expect("no map loads");
+        assert!(none.git.kernel_paths.is_empty());
     }
 
     /// The same holds through the config loader the daemon and worker use, not
