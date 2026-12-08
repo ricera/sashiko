@@ -322,6 +322,8 @@ pub async fn build_review_input_from_git(
             patches,
             known_disclosures: Vec::new(),
             candidate_bugs: Vec::new(),
+            cover_letter: None,
+            prior_revisions: Vec::new(),
         },
         shas,
     ))
@@ -425,6 +427,14 @@ pub async fn run_worker(
     let patches = input.patches;
     let known_disclosures = input.known_disclosures;
     let candidate_bugs = input.candidate_bugs;
+    let cover_letter = input.cover_letter;
+    let prior_revisions = input.prior_revisions;
+    let series = SeriesInputs {
+        known_disclosures: &known_disclosures,
+        candidate_bugs: &candidate_bugs,
+        cover_letter: cover_letter.as_ref(),
+        prior_revisions: &prior_revisions,
+    };
     let baseline_arg = if options.current_tree {
         options.baseline.clone().unwrap_or_default()
     } else {
@@ -511,8 +521,7 @@ pub async fn run_worker(
         patchset_id,
         subject,
         patches,
-        &known_disclosures,
-        &candidate_bugs,
+        series,
         &baseline_arg,
         &baseline_sha,
         &options,
@@ -1098,6 +1107,51 @@ fn unquote_c_path(text: &str) -> Option<(String, &str)> {
     None
 }
 
+/// What the payload of every patch's worker carries about the series as a
+/// whole, beside its patches. It is taken from the review input as one unit
+/// and builds the payload itself, so no hop between the input the daemon
+/// sends and a worker's payload can drop a part of it, as the cover letter
+/// and the earlier revisions' findings once were.
+#[derive(Clone, Copy)]
+struct SeriesInputs<'a> {
+    known_disclosures: &'a [crate::related_preexisting::BugKey],
+    candidate_bugs: &'a [Value],
+    cover_letter: Option<&'a crate::cover_letter::CoverLetter>,
+    prior_revisions: &'a [crate::prior_revisions::PriorRevision],
+}
+
+impl SeriesInputs<'_> {
+    /// The payload the worker that reviews patch `patch_index` runs on, with
+    /// every patch of the series as `rich_patches` describes it. The
+    /// `cover_letter` and `prior_revisions` keys are present only when the
+    /// series has them, so a payload without either is unchanged.
+    fn worker_payload(
+        self,
+        patchset_id: i64,
+        subject: &str,
+        rich_patches: &[Value],
+        patch_index: i64,
+        baseline_sha: &str,
+    ) -> Value {
+        let mut payload = json!({
+            "id": patchset_id,
+            "subject": subject,
+            "patches": rich_patches,
+            "patch_index": Some(patch_index),
+            "baseline": baseline_sha,
+            "known_disclosures": self.known_disclosures,
+            "candidate_bugs": self.candidate_bugs,
+        });
+        if let Some(cover) = self.cover_letter {
+            payload["cover_letter"] = json!(cover);
+        }
+        if !self.prior_revisions.is_empty() {
+            payload["prior_revisions"] = json!(self.prior_revisions);
+        }
+        payload
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn review_single_patch(
     worktree: &GitWorktree,
@@ -1107,8 +1161,7 @@ async fn review_single_patch(
     p: &PatchInput,
     all_patches: &[PatchInput],
     rich_patches: &[Value],
-    known_disclosures: &[crate::related_preexisting::BugKey],
-    candidate_bugs: &[Value],
+    series: SeriesInputs<'_>,
     patch_shas: &HashMap<i64, String>,
     options: &WorkerOptions,
     baseline_sha: &str,
@@ -1193,8 +1246,7 @@ async fn review_single_patch(
             p,
             all_patches,
             rich_patches,
-            known_disclosures,
-            candidate_bugs,
+            series,
             patch_shas,
             options,
             baseline_sha,
@@ -1281,8 +1333,7 @@ struct AttemptInputs<'a, 'p> {
     p: &'a PatchInput,
     all_patches: &'a [PatchInput],
     rich_patches: &'a [Value],
-    known_disclosures: &'a [crate::related_preexisting::BugKey],
-    candidate_bugs: &'a [Value],
+    series: SeriesInputs<'a>,
     patch_shas: &'a HashMap<i64, String>,
     options: &'a WorkerOptions,
     baseline_sha: &'a str,
@@ -1309,8 +1360,7 @@ async fn review_patch_attempts(
         p,
         all_patches,
         rich_patches,
-        known_disclosures,
-        candidate_bugs,
+        series,
         patch_shas,
         options,
         baseline_sha,
@@ -1398,15 +1448,8 @@ async fn review_patch_attempts(
         let p_index = p.index;
         let progress_cb = progress.map(|cb| move |event| cb(from_worker_progress(p_index, event)));
 
-        let patchset_val = json!({
-            "id": patchset_id,
-            "subject": subject,
-            "patches": rich_patches,
-            "patch_index": Some(p.index),
-            "baseline": baseline_sha,
-            "known_disclosures": known_disclosures,
-            "candidate_bugs": candidate_bugs,
-        });
+        let patchset_val =
+            series.worker_payload(patchset_id, subject, rich_patches, p.index, baseline_sha);
 
         let outcome = worker
             .run(
@@ -2063,8 +2106,7 @@ async fn run_worker_in_worktree(
     patchset_id: i64,
     subject: String,
     patches: Vec<PatchInput>,
-    known_disclosures: &[crate::related_preexisting::BugKey],
-    candidate_bugs: &[Value],
+    series: SeriesInputs<'_>,
     baseline_arg: &str,
     baseline_sha: &str,
     options: &WorkerOptions,
@@ -2296,8 +2338,7 @@ async fn run_worker_in_worktree(
                     p,
                     all_patches,
                     rich_patches,
-                    known_disclosures,
-                    candidate_bugs,
+                    series,
                     patch_shas,
                     options,
                     baseline_sha,
@@ -3008,6 +3049,70 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
     use std::sync::Arc;
+
+    /// What the daemon sends reaches every patch's worker: the cover letter
+    /// and the earlier revisions' findings in the review input are in the
+    /// payload each patch is reviewed with, and the worker's readers find
+    /// them there. An input without them, as a local review of git commits
+    /// has, gives a payload without the keys.
+    #[test]
+    fn the_series_inputs_reach_every_patch_payload() -> Result<()> {
+        use crate::prior_revisions::{PriorFinding, PriorPatch, PriorRevision};
+        let revision = PriorRevision {
+            label: "v1".to_string(),
+            head: crate::baseline::CommitId::parse(&"b".repeat(40)),
+            same_base: Some(true),
+            patches: vec![PriorPatch {
+                index: 1,
+                subject: "frob: refill the ring".to_string(),
+                commit: None,
+                same_change_as: Some(1),
+                diff: Some("+refill();".to_string()),
+                findings: vec![PriorFinding {
+                    severity: crate::db::Severity::Medium,
+                    problem: "refill leaks a page".to_string(),
+                    consequence: Some("a page leaks per failed refill.".to_string()),
+                    locations: Vec::new(),
+                    prior: None,
+                }],
+            }],
+        };
+        let input: ReviewInput = serde_json::from_value(json!({
+            "id": 7,
+            "subject": "#7 [v2]: Frob",
+            "patches": [{"index": 1, "diff": "+a"}, {"index": 2, "diff": "+b"}],
+            "cover_letter": {"source": "pull_request_description", "text": "Fixes the ring."},
+            "prior_revisions": [revision],
+        }))?;
+        let series = SeriesInputs {
+            known_disclosures: &input.known_disclosures,
+            candidate_bugs: &input.candidate_bugs,
+            cover_letter: input.cover_letter.as_ref(),
+            prior_revisions: &input.prior_revisions,
+        };
+        let rich_patches = [json!({"index": 1}), json!({"index": 2})];
+        for index in [1, 2] {
+            let payload = series.worker_payload(7, &input.subject, &rich_patches, index, "base");
+            let cover = crate::worker::prompts::payload_cover_letter(&payload)
+                .unwrap_or_else(|| panic!("patch {index}: no cover letter in {payload}"));
+            assert_eq!(cover.text, "Fixes the ring.", "patch {index}");
+            let sent: Vec<PriorRevision> =
+                serde_json::from_value(payload["prior_revisions"].clone())?;
+            assert_eq!(sent, std::slice::from_ref(&revision), "patch {index}");
+            assert_eq!(payload["patch_index"], index, "patch {index}");
+        }
+
+        let bare = SeriesInputs {
+            known_disclosures: &[],
+            candidate_bugs: &[],
+            cover_letter: None,
+            prior_revisions: &[],
+        };
+        let payload = bare.worker_payload(7, "s", &rich_patches, 1, "base");
+        assert!(payload.get("cover_letter").is_none(), "{payload}");
+        assert!(payload.get("prior_revisions").is_none(), "{payload}");
+        Ok(())
+    }
 
     /// Callers may run a review on a multi-threaded executor, which needs
     /// the review futures to be Send. The compiler checks that when it

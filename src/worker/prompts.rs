@@ -109,6 +109,15 @@ pub struct ReviewInput {
     /// series touches, eligible for related pre-existing bug selection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidate_bugs: Vec<Value>,
+    /// The series cover letter, sent by the daemon only when the series has
+    /// one ([`crate::reviewer`]). A local review of git commits has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_letter: Option<crate::cover_letter::CoverLetter>,
+    /// The findings of the earlier revisions of the series' pull request,
+    /// newest revision first, sent by the daemon only when one has some. A
+    /// local review of git commits has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_revisions: Vec<crate::prior_revisions::PriorRevision>,
 }
 
 /// The kernel tree a review's code notes and threat model are read from.
