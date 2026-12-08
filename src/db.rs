@@ -224,11 +224,6 @@ pub fn pr_revision_range(
     ))
 }
 
-/// The fewest hex characters of a head commit an address may give. Fewer
-/// would match too many commits to name one revision.
-#[cfg(feature = "server")]
-const MIN_HEAD_PREFIX_LEN: usize = 7;
-
 /// An address of one pull request revision, `<repo>-<N>-<sha>`, where
 /// `<sha>` is 7 to 40 hex characters at the start of the revision's head
 /// commit.
@@ -256,8 +251,7 @@ impl PrRevisionAddress {
     pub fn parse(id: &str) -> Option<Self> {
         let (rest, head_prefix) = id.rsplit_once('-')?;
         let (repo, number) = rest.rsplit_once('-')?;
-        let is_head_prefix = (MIN_HEAD_PREFIX_LEN..=40).contains(&head_prefix.len())
-            && head_prefix.bytes().all(|b| b.is_ascii_hexdigit());
+        let is_head_prefix = crate::baseline::commit_prefix(head_prefix).is_some();
         let canonical_number = !number.is_empty()
             && !number.starts_with('0')
             && number.bytes().all(|b| b.is_ascii_digit());
