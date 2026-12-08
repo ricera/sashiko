@@ -420,7 +420,15 @@ mod tests {
 
     /// The `prior-links` stage of each workflow.
     fn prior_links_stages() -> Vec<(&'static str, Stage<LinuxPatchReviewState, PriorLinksOutput>)> {
-        vec![("linux", prior_links_stage_with_effort(20, 0.0, None))]
+        vec![
+            ("linux", prior_links_stage_with_effort(20, 0.0, None)),
+            (
+                "sashiko",
+                crate::workflows::sashiko_patch_review::prior_links_stage_with_effort(
+                    20, 0.0, None,
+                ),
+            ),
+        ]
     }
 
     /// The stage runs only for a review shown earlier findings that has a

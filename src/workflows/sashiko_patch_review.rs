@@ -533,6 +533,7 @@ pub static CONSOLIDATION_STAGES: &[&ConsolidationStage] = &[
     &DEDUPLICATION,
     &VERIFICATION,
     &POST_VERIFICATION,
+    &crate::workflows::linux_patch_review::PRIOR_LINKS,
     &REPORT,
     &SUMMARY,
 ];
@@ -1427,6 +1428,21 @@ pub fn summary_stage(max_turns: usize, temperature: f32) -> Stage<SashikoPatchRe
     summary_stage_with_effort(max_turns, temperature, None)
 }
 
+/// The Sashiko workflow's `prior-links` stage
+/// ([`crate::workflows::prior_links`]), with this workflow's system prompt.
+pub fn prior_links_stage_with_effort(
+    max_turns: usize,
+    temperature: f32,
+    effort: Option<crate::ai::EffortMode>,
+) -> Stage<SashikoPatchReviewState, crate::workflows::prior_links::PriorLinksOutput> {
+    crate::workflows::prior_links::prior_links_stage_for(
+        sashiko_stage_system_prompt(crate::workflows::linux_patch_review::PRIOR_LINKS.name, true),
+        max_turns,
+        temperature,
+        effort,
+    )
+}
+
 pub fn summary_stage_with_effort(
     _max_turns: usize,
     temperature: f32,
@@ -1519,6 +1535,11 @@ pub fn build_sashiko_patch_review_workflow_with_effort(
             },
             ParallelPolicy::FailFast,
         )
+        .stage(prior_links_stage_with_effort(
+            max_turns,
+            temperature,
+            effort,
+        ))
         .stage(report_stage_with_effort(max_turns, temperature, effort))
         .stage(summary_stage_with_effort(max_turns, temperature, effort))
         .build()
@@ -1764,7 +1785,8 @@ mod tests {
     fn test_build_sashiko_patch_review_workflow() {
         let wf = build_sashiko_patch_review_workflow();
         assert_eq!(wf.name, "sashiko_patch_review");
-        assert_eq!(wf.steps.len(), 6);
+        // The fifth step is prior-links, before the report.
+        assert_eq!(wf.steps.len(), 7);
         assert_eq!(
             planning_stage_with_effort(1.0, None).policy.temperature,
             1.0
