@@ -1678,6 +1678,24 @@ pub struct Overrides {
 }
 
 impl Settings {
+    /// The base, without a trailing slash, of a link back to this instance's
+    /// web page in something sent out (a pull request comment, a mail, a
+    /// Patchwork check): `server.public_base_url` when it names a reachable
+    /// host, else `https://` and `project.domain`, or `default_domain` when
+    /// no domain is set. The public base URL is the only way to name an
+    /// instance served over plain HTTP, on a port, or under a path
+    /// (`http://host/driver-a`).
+    pub fn link_base_url(&self, default_domain: &str) -> String {
+        self.server.mailed_link_base_url().unwrap_or_else(|| {
+            let domain = if self.project.domain.is_empty() {
+                default_domain
+            } else {
+                self.project.domain.as_str()
+            };
+            format!("https://{domain}")
+        })
+    }
+
     /// Merges command-line overrides in, each winning over the file.
     ///
     /// One resolver for every command, so `sashiko review`, a worker, and the
@@ -2174,6 +2192,35 @@ mod tests {
             .expect_err("a removed key must not load");
             assert!(err.to_string().contains(key), "{err}");
         }
+    }
+
+    /// A link back to the instance uses its public base URL, trimmed, when
+    /// that names a reachable host; otherwise https and the project domain,
+    /// or the caller's default domain when none is set.
+    #[test]
+    fn a_link_back_uses_the_public_base_url_when_reachable() {
+        let mut settings =
+            Settings::from_file(Path::new(env!("CARGO_MANIFEST_DIR")).join("Settings.toml"))
+                .expect("the shipped settings load");
+        settings.project.domain.clear();
+        settings.server.public_base_url = None;
+        assert_eq!(settings.link_base_url("sashiko.dev"), "https://sashiko.dev");
+        settings.project.domain = "reviews.example.org".into();
+        assert_eq!(
+            settings.link_base_url("sashiko.dev"),
+            "https://reviews.example.org"
+        );
+        settings.server.public_base_url = Some("http://sashiko.example.com/driver-a/".into());
+        assert_eq!(
+            settings.link_base_url("sashiko.dev"),
+            "http://sashiko.example.com/driver-a"
+        );
+        settings.server.public_base_url = Some("http://[::]:8082".into());
+        assert_eq!(
+            settings.link_base_url("sashiko.dev"),
+            "https://reviews.example.org",
+            "a bind address is not a place to send anyone"
+        );
     }
 
     /// The kernel path map survives the config loader the daemon and worker

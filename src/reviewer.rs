@@ -1103,14 +1103,9 @@ impl Reviewer {
         let patchset_failed = ctx.db.get_patchset_status(patchset.id).await?.as_deref()
             == Some(ReviewStatus::Failed.as_str());
 
-        let domain = if ctx.settings.project.domain.is_empty() {
-            "sashiko.sashiko.dev"
-        } else {
-            ctx.settings.project.domain.as_str()
-        };
         let target_url = format!(
-            "https://{}/#/patchset/{}",
-            domain,
+            "{}/#/patchset/{}",
+            ctx.settings.link_base_url("sashiko.sashiko.dev"),
             pr_comment_patchset_address(patchset)
         );
 
@@ -6781,14 +6776,11 @@ impl Reviewer {
     /// The dashboard link for part `index` of the patchset whose
     /// Message-ID, without angle brackets, is `patchset_msg_id_clean`.
     fn patch_target_url(ctx: &ReviewContext, patchset_msg_id_clean: &str, index: i64) -> String {
-        let domain = if ctx.settings.project.domain.is_empty() {
-            "sashiko.dev"
-        } else {
-            ctx.settings.project.domain.as_str()
-        };
         format!(
-            "https://{}/#/patchset/{}?part={}",
-            domain, patchset_msg_id_clean, index
+            "{}/#/patchset/{}?part={}",
+            ctx.settings.link_base_url("sashiko.dev"),
+            patchset_msg_id_clean,
+            index
         )
     }
 
@@ -7054,15 +7046,14 @@ impl Reviewer {
             return Ok(());
         }
 
+        // The domain names the instance in the report's text; the link uses
+        // the instance's public URL when one is set.
         let domain = if ctx.settings.project.domain.is_empty() {
             "sashiko.dev"
         } else {
             ctx.settings.project.domain.as_str()
         };
-        let target_url = format!(
-            "https://{}/#/patchset/{}?part={}",
-            domain, patchset_msg_id_clean, index
-        );
+        let target_url = Self::patch_target_url(ctx, patchset_msg_id_clean, index);
 
         let patchwork_policies =
             crate::email_router::EmailRouter::resolve_patchwork(&policy, &to_list, &cc_list);
@@ -7429,17 +7420,15 @@ impl Reviewer {
             format!("Re: {raw_subject}")
         };
 
-        let domain = if ctx.settings.project.domain.is_empty() {
-            "sashiko.dev"
-        } else {
-            ctx.settings.project.domain.as_str()
-        };
         let patchset_msg_id_clean = patchset
             .message_id
             .as_deref()
             .unwrap_or(&target_msg.message_id)
             .trim_matches(|c| c == '<' || c == '>');
-        let target_url = format!("https://{domain}/#/patchset/{patchset_msg_id_clean}");
+        let target_url = format!(
+            "{}/#/patchset/{patchset_msg_id_clean}",
+            ctx.settings.link_base_url("sashiko.dev")
+        );
 
         let outbox_status = match &ctx.settings.smtp {
             None => "Disabled",
@@ -15031,6 +15020,39 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
         assert_eq!(
             resolve("frob-7-0123456").await?,
             RevisionLookup::Ambiguous { matches: 2 }
+        );
+        Ok(())
+    }
+
+    /// The comment's link uses the instance's public base URL when one is
+    /// set, so an instance served over plain HTTP under a path is linked as
+    /// it is reached; without one it is https and the project domain.
+    #[tokio::test]
+    async fn the_pr_comment_links_through_the_public_base_url() -> Result<()> {
+        let fixture = WorkerFixture::new("#!/bin/sh\nexit 1\n", Arc::new(MockProvider), |s| {
+            s.server.public_base_url = Some("http://sashiko.example.com/driver-a/".into());
+            s.project.domain = "sashiko.example.com".into();
+        })
+        .await?;
+        let ctx = &fixture.ctx;
+        let id = queue_frob_revision(&ctx.db, &format!("0123456789ab{}", "c".repeat(28))).await?;
+        let row = reviewed_row(&ctx.db, id).await?;
+        Reviewer::queue_forge_pr_comment(ctx, &row, &[]).await?;
+        let target_url: String = ctx
+            .db
+            .conn
+            .query(
+                "SELECT target_url FROM forge_outbox WHERE patchset_id = ?",
+                libsql::params![id],
+            )
+            .await?
+            .next()
+            .await?
+            .ok_or_else(|| anyhow!("no comment"))?
+            .get(0)?;
+        assert_eq!(
+            target_url,
+            "http://sashiko.example.com/driver-a/#/patchset/frob-7-0123456789ab"
         );
         Ok(())
     }
