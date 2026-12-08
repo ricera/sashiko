@@ -3264,6 +3264,11 @@ async fn handle_review_command(
             ProgressEvent::AiReviewStageStarted { patch_index, stage } => {
                 if let Some(p) = s.patches.get_mut(&patch_index) {
                     p.status = PatchStatus::Reviewing;
+                    // Not in the plan: it runs only for a pull request with
+                    // earlier revisions, so it is counted as it starts.
+                    if stage == sashiko::workflows::linux_patch_review::PRIOR_LINKS.name {
+                        p.preliminary_stages += 1;
+                    }
                     p.active_stages.insert(stage);
                     render_progress(&mut s);
                 }

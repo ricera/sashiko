@@ -587,6 +587,7 @@ pub const COVER_LETTER_STAGES: &[&str] = &[
     "tests",
     "verification",
     "post-verification",
+    "prior-links",
     "report",
 ];
 
@@ -2288,6 +2289,7 @@ pub fn append_stage_items_with_prompts(
             map.remove("prior_attribution");
             map.remove("prior_source_ids");
             map.remove("prior_discussion_context");
+            crate::workflows::prior_links::drop_unasked_link(map);
         }
         dest.push(obj);
     }
@@ -2314,6 +2316,7 @@ pub fn append_stage_dismissed_concerns_with_prompts(
             map.remove("prior_attribution");
             map.remove("prior_source_ids");
             map.remove("prior_discussion_context");
+            crate::workflows::prior_links::drop_unasked_link(map);
         }
         dest.push(obj);
     }
@@ -2586,6 +2589,7 @@ fn enrich_item_provenance(
         map.remove("prior_attribution");
         map.remove("prior_source_ids");
         map.remove("prior_discussion_context");
+        crate::workflows::prior_links::drop_unasked_link(map);
         map.remove("authority_evidence");
         map.remove("raw_source_ids");
     } else {
@@ -3276,6 +3280,15 @@ pub static POST_VERIFICATION: ConsolidationStage = ConsolidationStage {
     wants_series_context: true,
 };
 
+/// Links the review's findings to the findings of the pull request's
+/// earlier revisions, after every finding is decided; the only stage shown
+/// those earlier findings ([`crate::workflows::prior_links`]).
+pub static PRIOR_LINKS: ConsolidationStage = ConsolidationStage {
+    name: "prior-links",
+    short: "Earlier-Revision Links",
+    wants_series_context: false,
+};
+
 pub static REPORT: ConsolidationStage = ConsolidationStage {
     name: "report",
     short: "Report Generation",
@@ -3285,8 +3298,13 @@ pub static REPORT: ConsolidationStage = ConsolidationStage {
 /// In the order the workflow runs them. Each builder refers to its own
 /// definition above, so the name a stage registers under is the same string
 /// this list recognises and labels.
-pub static CONSOLIDATION_STAGES: &[&ConsolidationStage] =
-    &[&DEDUPLICATION, &VERIFICATION, &POST_VERIFICATION, &REPORT];
+pub static CONSOLIDATION_STAGES: &[&ConsolidationStage] = &[
+    &DEDUPLICATION,
+    &VERIFICATION,
+    &POST_VERIFICATION,
+    &PRIOR_LINKS,
+    &REPORT,
+];
 
 /// Maximum number of candidate items that fast-path skips LLM deduplication
 /// when no prior-version surviving items (`PC*`/`PD*`) exist.
@@ -5107,6 +5125,13 @@ pub fn build_linux_patch_review_workflow_with_effort(
             },
             ParallelPolicy::FailFast,
         )
+        .stage(
+            crate::workflows::prior_links::prior_links_stage_with_effort(
+                max_turns,
+                temperature,
+                effort,
+            ),
+        )
         .stage(report_stage_with_effort(max_turns, temperature, effort))
         .build()
 }
@@ -6283,7 +6308,8 @@ mod tests {
     fn test_build_workflow_graph_structure() {
         let workflow = build_linux_patch_review_workflow();
         assert_eq!(workflow.name, "linux_patch_review");
-        assert_eq!(workflow.steps.len(), 9);
+        // The ninth step is prior-links, before the report.
+        assert_eq!(workflow.steps.len(), 10);
     }
 
     #[test]

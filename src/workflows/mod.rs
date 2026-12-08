@@ -28,6 +28,7 @@ pub mod notes_agenda;
 pub mod notes_corpus;
 pub mod prior_attribution;
 pub mod prior_feedback;
+pub mod prior_links;
 pub mod qemu_patch_review;
 pub mod related_preexisting;
 pub mod review_map;
@@ -187,9 +188,13 @@ pub fn planned_stages_from(project: ProjectId, stage_names: &[&'static str]) -> 
                 .map(|n| n.to_string())
                 .collect();
             if !planned.is_empty() {
+                // prior-links runs only for a pull request with earlier
+                // findings, which the plan cannot tell, so it is counted as
+                // it starts rather than planned.
                 planned.extend(
                     linux_patch_review::CONSOLIDATION_STAGES
                         .iter()
+                        .filter(|s| s.name != linux_patch_review::PRIOR_LINKS.name)
                         .map(|s| s.name.to_string()),
                 );
             }

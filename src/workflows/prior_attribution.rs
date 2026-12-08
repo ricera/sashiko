@@ -655,6 +655,9 @@ pub fn report_findings_with_related_json(
                 if !printable {
                     map.remove("prior_attribution");
                 }
+                // The report never mentions earlier Sashiko reviews, so
+                // a finding's link to one is shown on the page only.
+                map.remove("prior");
             }
             finding
         })
