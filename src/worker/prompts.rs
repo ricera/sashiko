@@ -816,6 +816,7 @@ impl Worker {
             series_range: self.series_range.clone(),
             follow_up_series_context,
             cover_letter: payload_cover_letter(&patchset),
+            prior_reviews: payload_prior_review_context(&patchset),
             worktree_path: Some(self.tools.get_worktree_path().to_path_buf()),
             references,
             tree_index,
@@ -1086,6 +1087,45 @@ pub(crate) fn payload_cover_letter(patchset: &Value) -> Option<crate::cover_lett
     serde_json::from_value(value.clone())
         .inspect_err(|e| tracing::warn!("Ignoring a malformed cover letter in the payload: {e}"))
         .ok()
+}
+
+/// Reads the earlier revisions' findings a review payload carries. A missing
+/// or null key is none. A value that does not parse is logged and dropped,
+/// so the review runs as it would have without them rather than failing
+/// over context that only the `prior-links` stage reads.
+fn payload_prior_revisions(patchset: &Value) -> Vec<crate::prior_revisions::PriorRevision> {
+    let Some(value) = patchset.get("prior_revisions").filter(|v| !v.is_null()) else {
+        return Vec::new();
+    };
+    serde_json::from_value(value.clone())
+        .inspect_err(|e| {
+            tracing::warn!("Ignoring malformed earlier revisions' findings in the payload: {e}")
+        })
+        .unwrap_or_default()
+}
+
+/// The block of earlier findings for the patch a review payload names by
+/// `patch_index`, or `None` when the payload has no earlier findings or
+/// names no patch it carries: the block is about one patch, so a payload
+/// that reviews no single patch has nothing to compare them with.
+fn payload_prior_review_context(
+    patchset: &Value,
+) -> Option<crate::prior_revisions::PriorReviewContext> {
+    let revisions = payload_prior_revisions(patchset);
+    if revisions.is_empty() {
+        return None;
+    }
+    let index = patchset["patch_index"].as_i64()?;
+    let patch = patchset["patches"]
+        .as_array()?
+        .iter()
+        .find(|patch| patch["index"].as_i64() == Some(index))?;
+    let target = crate::prior_revisions::PriorReviewTarget {
+        index,
+        subject: patch["subject"].as_str().unwrap_or_default(),
+        diff: patch["diff"].as_str().unwrap_or_default(),
+    };
+    crate::prior_revisions::build_prior_review_context(&revisions, target)
 }
 
 pub fn build_follow_up_series_context(
@@ -1991,6 +2031,58 @@ mod tests {
         if let Err(e) = &res {
             panic!("Expected run to succeed, got error: {:?}", e);
         }
+    }
+
+    /// The earlier revisions a payload carries become the block of earlier
+    /// findings for the patch it names. A payload without them, with
+    /// malformed ones or naming no patch it carries gives none, and the
+    /// review runs as it would have without them.
+    #[test]
+    fn the_payload_prior_revisions_become_the_block_for_its_patch() {
+        use crate::prior_revisions::{PriorFinding, PriorPatch, PriorRevision};
+        let revisions = vec![PriorRevision {
+            label: "v1".to_string(),
+            head: None,
+            same_base: None,
+            patches: vec![PriorPatch {
+                index: 1,
+                subject: "frob: fix the ring".to_string(),
+                commit: None,
+                same_change_as: Some(1),
+                diff: None,
+                findings: vec![
+                    PriorFinding::from_stored(
+                        crate::db::Severity::High,
+                        "rx page leak",
+                        Some("Consequence: a page leaks per refill."),
+                        None,
+                        None,
+                    )
+                    .expect("a titled finding"),
+                ],
+            }],
+        }];
+        let payload = |prior: Value, patch_index: Value| {
+            json!({
+                "patch_index": patch_index,
+                "patches": [{"index": 1, "subject": "frob: fix the ring", "diff": "+x\n"}],
+                "prior_revisions": prior,
+            })
+        };
+
+        let context = payload_prior_review_context(&payload(json!(revisions), json!(1)))
+            .expect("the block of earlier findings");
+        assert!(
+            context.rendered.contains("rx page leak"),
+            "{}",
+            context.rendered
+        );
+        assert_eq!(context.shown.len(), 1);
+
+        assert!(payload_prior_review_context(&payload(Value::Null, json!(1))).is_none());
+        assert!(payload_prior_review_context(&payload(json!("v1"), json!(1))).is_none());
+        assert!(payload_prior_review_context(&payload(json!(revisions), json!(2))).is_none());
+        assert!(payload_prior_review_context(&payload(json!(revisions), Value::Null)).is_none());
     }
 
     /// The cover letter the daemon puts in the payload reaches the system

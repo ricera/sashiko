@@ -985,6 +985,28 @@ impl Reviewer {
         None
     }
 
+    /// The findings of the earlier revisions of patchset `patchset_id`'s pull
+    /// request ([`crate::db::Database::get_prior_revision_findings`]), read
+    /// once for the whole patchset and given to the `prior-links` stage. A
+    /// patchset that is not a pull request revision has none. A failed read
+    /// is logged and the review runs without them, since the stage only
+    /// links findings and no stage needs them to judge the current code.
+    async fn series_prior_revisions(
+        ctx: &ReviewContext,
+        patchset_id: i64,
+    ) -> Vec<crate::prior_revisions::PriorRevision> {
+        ctx.db
+            .get_prior_revision_findings(patchset_id, crate::prior_revisions::MAX_PRIOR_REVISIONS)
+            .await
+            .unwrap_or_else(|e| {
+                warn!(
+                    "Reviewing patchset {} without its earlier revisions' findings: {}",
+                    patchset_id, e
+                );
+                Vec::new()
+            })
+    }
+
     async fn queue_forge_pr_comment(
         ctx: &ReviewContext,
         patchset: &PatchsetRow,
@@ -1590,6 +1612,10 @@ impl Reviewer {
             });
             if let Some(cover) = Self::series_cover_letter(&ctx, patchset_id).await {
                 input_payload["cover_letter"] = json!(cover);
+            }
+            let prior_revisions = Self::series_prior_revisions(&ctx, patchset_id).await;
+            if !prior_revisions.is_empty() {
+                input_payload["prior_revisions"] = json!(prior_revisions);
             }
 
             let skip_filters: Vec<String> = patchset

@@ -353,6 +353,10 @@ pub struct LinuxPatchReviewState {
     /// The series cover letter, given to the stages [`reads_cover_letter`]
     /// names; `None` when the series has none.
     pub cover_letter: Option<crate::cover_letter::CoverLetter>,
+    /// The block of a pull request's earlier revisions' findings, given
+    /// only to the `prior-links` stage; `None` when the review has no
+    /// earlier findings to link to ([`crate::prior_revisions`]).
+    pub prior_reviews: Option<crate::prior_revisions::PriorReviewContext>,
     /// The paths of the code under review and of each attached reference, and
     /// the names the code under review defines, for the validators that check
     /// a location against the tree it names. `None` when no reference is
