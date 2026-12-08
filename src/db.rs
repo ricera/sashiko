@@ -1398,6 +1398,11 @@ pub struct Finding {
     pub problem: String,
     pub preexisting: Option<bool>,
     pub locations: Option<serde_json::Value>,
+    /// The finding of an earlier revision of the same pull request that this
+    /// one repeats or was caused by the fix for, as the `prior-links` stage
+    /// linked it ([`crate::prior_revisions`]). Separate from upstream's
+    /// `prior_attribution`, which records credit and prior-feedback lineage.
+    pub prior: Option<crate::prior_revisions::PriorLink>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -5343,14 +5348,20 @@ impl Database {
         let raised_in_version_val =
             prior_attribution.map(|attr| i64::from(attr.originally_raised_in_version));
         let reference_url_val = prior_attribution.and_then(|attr| attr.reference_url.clone());
+        let prior_val = finding
+            .prior
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let inserted = self
             .execute(
                 "INSERT INTO findings (
                     review_id, severity, severity_explanation, problem, preexisting,
                     locations, prior_attribution, found_by, origin_kind,
-                    originally_raised_by, originally_raised_in_version, prior_reference_url
+                    originally_raised_by, originally_raised_in_version, prior_reference_url,
+                    prior
                  )
-                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                  FROM reviews
                  WHERE id = ?
                    AND COALESCE(status, '') != 'Cancelled'
@@ -5381,6 +5392,7 @@ impl Database {
                     raised_by_val,
                     raised_in_version_val,
                     reference_url_val,
+                    prior_val,
                     finding.review_id,
                     claim_ps_id,
                     claim_ps_id,
@@ -20165,6 +20177,7 @@ mod tests {
             problem: "nit".to_string(),
             preexisting: Some(false),
             locations: None,
+            prior: None,
         })
         .await?;
         db.conn
@@ -22271,6 +22284,7 @@ mod tests {
                     "function_or_symbol": "frob_fill",
                     "line": 42
                 }])),
+                prior: None,
             })
             .await
             .unwrap();
@@ -22700,6 +22714,73 @@ mod tests {
                 .as_ref()
                 .map(|head| head.as_str().to_string()),
             Some("b".repeat(40))
+        );
+    }
+
+    /// A finding's link to an earlier finding is stored as its JSON, the
+    /// head included when known, and a later revision's review reads it
+    /// back on the finding for its History line; a finding without one has
+    /// none.
+    #[tokio::test]
+    async fn prior_link_is_stored_and_read_back() {
+        use crate::prior_revisions::{PriorLink, PriorRelation};
+        let db = memory_db().await;
+        let v1 = pr27_revision(&db, "frob", 'b', "#27: Fix").await;
+        patch_with_findings(&db, v1, "v1-1@x", &["rx page leak"]).await;
+        let v2 = pr27_revision(&db, "frob", 'c', "#27 [v2]: Fix").await;
+        let patch = revision_patch(&db, v2, 1, "v2-1@x", None).await;
+        let review_id = db
+            .create_review(v2, Some(patch), "mock", "mock", None, None)
+            .await
+            .unwrap();
+        let link = PriorLink {
+            relation: PriorRelation::FixRegression,
+            revision: "v1".to_string(),
+            earlier_problem: "rx page leak".to_string(),
+            revision_head: Some("bbbbbbbbbbbb".to_string()),
+        };
+        db.create_finding(Finding {
+            review_id,
+            severity: Severity::High,
+            severity_explanation: None,
+            problem: "double free".to_string(),
+            preexisting: Some(false),
+            locations: None,
+            prior: Some(link.clone()),
+        })
+        .await
+        .unwrap();
+        db.complete_review(review_id, "Reviewed", "done", None, None, None, None)
+            .await
+            .unwrap();
+
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT prior FROM findings WHERE review_id = ?",
+                libsql::params![review_id],
+            )
+            .await
+            .unwrap();
+        let stored: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
+            serde_json::json!({
+                "relation": "fix_regression",
+                "revision": "v1",
+                "earlier_problem": "rx page leak",
+                "revision_head": "bbbbbbbbbbbb",
+            })
+        );
+
+        let current = pr27_revision(&db, "frob", 'd', "#27 [v3]: Fix").await;
+        let revisions = db.get_prior_revision_findings(current, 5).await.unwrap();
+        assert_eq!(
+            listed_links(&revisions),
+            [
+                ("double free".to_string(), Some(link)),
+                ("rx page leak".to_string(), None),
+            ]
         );
     }
 
@@ -24895,6 +24976,7 @@ mod tests {
             problem: "Pre-existing issue".to_string(),
             preexisting: Some(true),
             locations: None,
+            prior: None,
         })
         .await
         .unwrap();
@@ -24976,6 +25058,7 @@ mod tests {
             problem: format!("A problem found by a {status} review"),
             preexisting: Some(false),
             locations: None,
+            prior: None,
         })
         .await
         .unwrap();
@@ -26958,6 +27041,7 @@ mod tests {
             problem: "salvaged finding".to_string(),
             preexisting: Some(false),
             locations: None,
+            prior: None,
         })
         .await
         .unwrap();
@@ -38764,6 +38848,7 @@ mod tests {
             problem: "Minor error path cleanup order in drv_prep".to_string(),
             preexisting: Some(false),
             locations: None,
+            prior: None,
         })
         .await
         .unwrap();
@@ -38790,6 +38875,7 @@ mod tests {
             problem: "Unchecked kzalloc return in drv_probe".to_string(),
             preexisting: Some(false),
             locations: None,
+            prior: None,
         })
         .await
         .unwrap();
@@ -40700,6 +40786,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             problem: "partial finding".to_string(),
             preexisting: Some(false),
             locations: None,
+            prior: None,
         })
         .await?;
         db.create_tool_usage(ToolUsage {
@@ -40848,6 +40935,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             problem: "aborted".to_string(),
             preexisting: Some(false),
             locations: None,
+            prior: None,
         })
         .await?;
         db.create_tool_usage(ToolUsage {
@@ -40924,6 +41012,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             problem: "orphaned".to_string(),
             preexisting: Some(false),
             locations: None,
+            prior: None,
         })
         .await?;
         db.reset_reviewing_status().await?;
@@ -41087,6 +41176,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             problem: "partial".to_string(),
             preexisting: Some(false),
             locations: None,
+            prior: None,
         })
         .await?;
 
@@ -41410,6 +41500,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
                     problem: "stale".to_string(),
                     preexisting: Some(false),
                     locations: None,
+                    prior: None,
                 })
                 .await
                 .is_err()

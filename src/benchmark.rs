@@ -2290,6 +2290,7 @@ async fn finalize_ancestor_patchset_state(
                         problem: seeded.problem.clone(),
                         preexisting: Some(seeded.preexisting),
                         locations: None,
+                        prior: None,
                     })
                     .await?;
                 }

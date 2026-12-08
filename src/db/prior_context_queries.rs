@@ -2522,6 +2522,7 @@ mod tests {
                 problem: problem.to_string(),
                 preexisting: Some(false),
                 locations,
+                prior: None,
             },
             prior_attr,
         )
@@ -4196,6 +4197,7 @@ mod tests {
                 problem: "Missing usb_put_dev() on probe error path".to_string(),
                 preexisting: Some(false),
                 locations: None,
+                prior: None,
             },
             Some(&attr),
             Some("prior_feedback"),

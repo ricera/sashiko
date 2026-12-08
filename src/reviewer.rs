@@ -4729,6 +4729,7 @@ impl Reviewer {
                         problem: f["problem"].as_str().unwrap_or("").to_string(),
                         preexisting,
                         locations: f.get("locations").cloned(),
+                        prior: Self::stored_prior_link(f),
                     },
                     prior_attribution.as_ref(),
                     f.get("found_by").and_then(|v| v.as_str()),
@@ -4736,6 +4737,16 @@ impl Reviewer {
                 .await?;
         }
         Ok(())
+    }
+
+    /// The link to an earlier revision's finding to store with an output
+    /// finding: its `prior` when that reads as a link
+    /// ([`crate::prior_revisions::PriorLink::from_json`]), none otherwise, so
+    /// the column never holds what its readers would reject.
+    fn stored_prior_link(finding: &Value) -> Option<crate::prior_revisions::PriorLink> {
+        finding
+            .get("prior")
+            .and_then(crate::prior_revisions::PriorLink::from_json)
     }
 
     /// Queues the notifications of a patch whose review completed, unless the
@@ -9888,6 +9899,7 @@ fi
             problem: "nit".to_string(),
             preexisting: Some(false),
             locations: None,
+            prior: None,
         })
         .await?;
         assert_eq!(pick(&ctx, CLEAN_DIFF, "base-2", "prompts-a").await?, None);
@@ -11954,6 +11966,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             problem: "UAF on error path".to_string(),
             preexisting: Some(false),
             locations: None,
+            prior: None,
         })
         .await?;
         db.complete_review(
@@ -12950,6 +12963,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
                     problem: "Null deref".to_string(),
                     preexisting: Some(false),
                     locations: None,
+                    prior: None,
                 })
                 .await?;
                 db.create_finding(crate::db::Finding {
@@ -12959,6 +12973,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
                     problem: "Leak on error".to_string(),
                     preexisting: Some(false),
                     locations: None,
+                    prior: None,
                 })
                 .await?;
             }
@@ -13129,6 +13144,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
                 problem: "Bug".to_string(),
                 preexisting: Some(false),
                 locations: None,
+                prior: None,
             })
             .await?;
         }
@@ -13658,6 +13674,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             problem: "usb: null deref on error path".to_string(),
             preexisting: Some(false),
             locations: None,
+            prior: None,
         })
         .await?;
         db.reserve_preexisting_disclosures(
@@ -13885,6 +13902,7 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
                     problem: "usb: null deref".to_string(),
                     preexisting: Some(false),
                     locations: None,
+                    prior: None,
                 })
                 .await?;
             }
@@ -17506,5 +17524,36 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             Reviewer::concern_source_files(Some(&locations))
         );
         assert_eq!(Reviewer::concern_locations_under_review(None), None);
+    }
+
+    /// A finding's prior link is stored as the output gives it when it
+    /// reads as a link to an earlier finding, and as none otherwise, so the
+    /// column never holds what its readers would reject.
+    #[test]
+    fn a_findings_prior_link_is_stored_only_when_it_reads() {
+        use crate::prior_revisions::PriorLink;
+        let link = json!({
+            "relation": "repeat",
+            "revision": "v2",
+            "earlier_problem": "rx page leak",
+            "revision_head": "1a2b3c4d5e6f",
+        });
+        let stored = |prior: Option<Value>| {
+            let mut finding = json!({"severity": "High", "problem": "leak"});
+            if let Some(prior) = prior {
+                finding["prior"] = prior;
+            }
+            Reviewer::stored_prior_link(&finding)
+        };
+        assert_eq!(stored(Some(link.clone())), PriorLink::from_json(&link));
+        assert!(stored(Some(link)).is_some());
+        assert_eq!(stored(None), None);
+        assert_eq!(
+            stored(Some(
+                json!({"headline": "leak", "relation": "repeat", "revision": "v2"})
+            )),
+            None
+        );
+        assert_eq!(stored(Some(json!("repeat of v2"))), None);
     }
 }
