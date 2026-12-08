@@ -3745,10 +3745,11 @@
             // Outside the details block: a review still running, or one that was
             // cancelled, already has the record its worker sent early.
             // A running review says what it is doing now, filled in by
-            // startPatchStatusPolling, and links to its live map.
-            const runningHtml = (r.status === 'Pending' || r.status === 'In Review') && r.id
-                ? ` ${liveStatusPlaceholder({ id: r.patch_id })} <a href="#/map/${encodeURIComponent(r.id)}" style="font-weight:600; margin-left:8px;">Live map →</a>`
-                : '';
+            // startPatchStatusPolling, beside its status; its map, which is
+            // live while it runs, is linked from the footer a finished card
+            // has, in the same place and words.
+            const running = (r.status === 'Pending' || r.status === 'In Review') && Boolean(r.id);
+            const runningHtml = running ? ` ${liveStatusPlaceholder({ id: r.patch_id })}` : '';
             const referencesHtml = renderReviewReferences(r.reference_repos);
 
             return `
@@ -3781,13 +3782,30 @@
                             <strong>Tool calls:</strong> ${reviewToolCallsValue(r)}
                         </div>
                     </div>
-                    <div style="margin-top:8px; display:flex; justify-content:space-between; align-items:center; font-size: 0.9em;">
-                        ${r.id ? `<span><a href="#/map/${encodeURIComponent(r.id)}" style="font-weight:600; color:var(--link); text-decoration:none;" onmouseover="this.style.textDecoration='underline'" onmouseout="this.style.textDecoration='none'">View Review Map</a><span style="color:var(--text-dim); margin: 0 6px;">&middot;</span><a href="#/log/${encodeURIComponent(r.id)}" style="font-weight:600; color:var(--text-dim); text-decoration:none;" onmouseover="this.style.textDecoration='underline'" onmouseout="this.style.textDecoration='none'">View Raw Log</a></span>` : '<span></span>'}
-                        <a href="javascript:void(0)" onclick="document.getElementById('ai-reviews')?.scrollIntoView({behavior: 'smooth'})" style="font-size: 0.95em; color: var(--text-dim); text-decoration: none;">↑ Back to Summary</a>
-                    </div>
-                    ` : ''}
+                    ${reviewCardFooter(r.id, true)}
+                    ` : ''}${running ? reviewCardFooter(r.id, false) : ''}
                 </div>
             `;
+        }
+
+        // The footer row of a review card: "View Review Map", then "View Raw
+        // Log" when `withRawLog`, and "Back to Summary". Upstream's row for a
+        // finished review, drawn for a running one too (without the raw log,
+        // which holds only the finished conversation), so the map link has
+        // one place and one name whatever the review's state. The map of a
+        // running review is its live map.
+        function reviewCardFooter(id, withRawLog) {
+            const links = id
+                ? `<span><a href="#/map/${encodeURIComponent(id)}" style="font-weight:600; color:var(--link); text-decoration:none;" onmouseover="this.style.textDecoration='underline'" onmouseout="this.style.textDecoration='none'">View Review Map</a>`
+                    + (withRawLog
+                        ? `<span style="color:var(--text-dim); margin: 0 6px;">&middot;</span><a href="#/log/${encodeURIComponent(id)}" style="font-weight:600; color:var(--text-dim); text-decoration:none;" onmouseover="this.style.textDecoration='underline'" onmouseout="this.style.textDecoration='none'">View Raw Log</a>`
+                        : '')
+                    + '</span>'
+                : '<span></span>';
+            return `<div style="margin-top:8px; display:flex; justify-content:space-between; align-items:center; font-size: 0.9em;">
+                        ${links}
+                        <a href="javascript:void(0)" onclick="document.getElementById('ai-reviews')?.scrollIntoView({behavior: 'smooth'})" style="font-size: 0.95em; color: var(--text-dim); text-decoration: none;">↑ Back to Summary</a>
+                    </div>`;
         }
 
         function renderThreadTree(thread, currentMsgId = null) {

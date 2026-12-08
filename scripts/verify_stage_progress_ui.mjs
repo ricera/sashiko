@@ -41,7 +41,7 @@ function grab(name) {
 // renderReviewCard and every page function it calls, directly or through
 // another on this list.
 const NAMES = [
-    'escapeHtml', 'formatTokenCount', 'renderReviewReferences', 'renderReviewCard',
+    'escapeHtml', 'formatTokenCount', 'renderReviewReferences', 'reviewCardFooter', 'renderReviewCard',
     'countFindingsBySeverity', 'renderCollapsibleBlock', 'toggleCollapsible', 'copyToClipboard',
     // Live review progress, in the Review Map and on the patchset page.
     'formatDuration', 'describeStageWait', 'summarizeReason', 'compareStageRows',
@@ -134,6 +134,21 @@ check('a running review shows no token count', !running.includes('Tokens used'))
 check('a running review shows its live status line and map link',
     running.includes('data-patch-id="10"') && running.includes('#/map/42'), running.slice(0, 600));
 check('a finished review has no live status line', !done.includes('live-patch-status'));
+// The map link: upstream's footer row on a finished card, and the same row,
+// words and style on a running one, which has no raw log to link yet.
+const mapLink = id => `<a href="#/map/${id}" style="font-weight:600; color:var(--link); text-decoration:none;"`;
+check('a running review links its map from the footer, as a finished one does',
+    running.includes(mapLink(42)) && done.includes(mapLink(42))
+        && running.includes('>View Review Map</a>') && !running.includes('Live map'),
+    running.slice(0, 800));
+check('the footer row is the same on both cards',
+    running.includes('↑ Back to Summary') && done.includes('↑ Back to Summary')
+        && running.indexOf('View Review Map') > running.indexOf('data-patch-id="10"'));
+check('a running review has no raw log link yet', !running.includes('#/log/42'));
+check('a finished card keeps its raw log link after the map link',
+    done.indexOf('#/log/42') > done.indexOf('#/map/42'));
+check('a review that is neither running nor finished has no footer',
+    !ctx.renderReviewCard({ id: 5, status: 'Cancelled', patch_id: 1 }).includes('View Review Map'));
 check('empty findings read as no regressions',
     ctx.renderReviewCard({ id: 7, status: 'Reviewed', patch_id: 3,
         output: JSON.stringify({ findings: [] }) }).includes('No regressions'));
