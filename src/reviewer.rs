@@ -1344,6 +1344,10 @@ impl Reviewer {
             },
             None => None,
         };
+        // The baseline a failed apply leaves recorded: the forced one, when
+        // there was one to try. A pull request revision's base is its forced
+        // baseline, and a rerun without it would guess kernel trees for it.
+        let baseline_kept_on_failure = forced_baseline.as_ref().and(patchset.baseline_id);
         let candidates = if let Some(commit) = forced_baseline {
             debug!(
                 "Using forced baseline commit {} from ingestion for patchset {}",
@@ -1865,7 +1869,7 @@ impl Reviewer {
                 .db
                 .update_patchset_baseline_info(
                     patchset_id,
-                    None,
+                    baseline_kept_on_failure,
                     Some(ctx.settings.ai.model.as_str()),
                     prompts_hash,
                     Some(logs.as_str()),
@@ -11891,6 +11895,122 @@ inline review content 4\n\n-- \nSashiko AI review · https://sashiko.dev/#/patch
             db.get_patchset_status(ps_id).await?.as_deref(),
             Some(ReviewStatus::Failed.as_str())
         );
+
+        Ok(())
+    }
+
+    /// A series that does not apply on its forced baseline, as a pull
+    /// request revision's base is, keeps that baseline, so a rerun tries
+    /// the same base again instead of guessing trees for it.
+    #[tokio::test]
+    async fn test_failed_apply_keeps_the_forced_baseline() -> Result<()> {
+        let repo = tempdir()?;
+        let worktrees = tempdir()?;
+        run_git(repo.path(), &["init", "-q"])?;
+        std::fs::write(repo.path().join("a.txt"), "one\n")?;
+        run_git(repo.path(), &["add", "a.txt"])?;
+        run_git(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        )?;
+        let base = run_git(repo.path(), &["rev-parse", "HEAD"])?;
+
+        let mut settings = Settings::new()?;
+        settings.database.url = ":memory:".to_string();
+        settings.git.repository_path = repo.path().to_string_lossy().into_owned();
+        settings.review.worktree_dir = Some(worktrees.path().to_string_lossy().into_owned());
+        let db = Arc::new(Database::new(&settings.database).await?);
+        db.migrate().await?;
+
+        let thread_id = db.create_thread("msg_forced", "Subject", 1000).await?;
+        db.create_message(
+            "msg_forced_p1",
+            thread_id,
+            None,
+            "Author",
+            "Subject",
+            1000,
+            "Body",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await?;
+        let baseline_id = db.create_baseline(None, None, Some(&base)).await?;
+        let ps_id = db
+            .create_patchset(
+                thread_id,
+                None,
+                "msg_forced",
+                "Subject",
+                "Author",
+                1000,
+                1,
+                1,
+                "",
+                "",
+                None,
+                1,
+                Some(baseline_id),
+                false,
+                None,
+                None,
+            )
+            .await?
+            .unwrap();
+        // The file the patch changes is not in the baseline, so it cannot
+        // apply there.
+        db.create_patch(
+            ps_id,
+            "msg_forced_p1",
+            1,
+            "diff --git a/missing.txt b/missing.txt\n--- a/missing.txt\n+++ b/missing.txt\n@@ -1 +1 @@\n-x\n+y\n",
+        )
+        .await?;
+        let patchset = db.get_pending_patchsets(10).await?.pop().unwrap();
+
+        let ctx = ReviewContext {
+            semaphore: Arc::new(Semaphore::new(1)),
+            llm_semaphore: Arc::new(Semaphore::new(1)),
+            db: db.clone(),
+            settings,
+            baseline_registry: Arc::new(crate::baseline::BaselineRegistry::new(
+                repo.path(),
+                None,
+                None,
+            )?),
+            quota_manager: Arc::new(QuotaManager::new()),
+            target_review_count: 1,
+            provider: Arc::new(MockProvider),
+            worker_overrides: WorkerSubprocessOverrides::default(),
+            activity: Default::default(),
+            worker_program: None,
+        };
+        Reviewer::review_patchset_task(ctx, patchset).await;
+
+        assert_eq!(
+            db.get_patchset_status(ps_id).await?.as_deref(),
+            Some(ReviewStatus::FailedToApply.as_str())
+        );
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT baseline_id FROM patchsets WHERE id = ?",
+                libsql::params![ps_id],
+            )
+            .await?;
+        let stored: Option<i64> = rows.next().await?.unwrap().get(0)?;
+        assert_eq!(stored, Some(baseline_id));
 
         Ok(())
     }
