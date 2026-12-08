@@ -741,3 +741,119 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod deployed_layouts {
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/kernel_path_map")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    fn layout(instance: &str) -> (KernelPathMap, Vec<String>) {
+        let table: BTreeMap<String, String> =
+            toml::from_str(&fixture(&format!("{instance}.toml"))).unwrap();
+        let files = fixture(&format!("{instance}.files"))
+            .lines()
+            .map(str::to_string)
+            .collect();
+        (KernelPathMap::try_from(table).unwrap(), files)
+    }
+
+    fn notes() -> Vec<crate::notes::maintainer_notes::MaintainerNote> {
+        crate::notes::maintainer_notes::load_maintainer_notes(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("projects/linux/prompts"),
+        )
+    }
+
+    /// The maintainer notes a deployed driver can get by path, per map
+    /// entry, and nothing for the audit to warn about: every C source
+    /// directory is mapped or excluded. Each file list is a few made-up
+    /// names per directory of the deployed tree, not the tree itself. A
+    /// change to an upstream note, or to the matcher, that changes what
+    /// these drivers get fails here, so it reaches their reviews only after
+    /// someone has looked at it.
+    #[test]
+    fn the_deployed_driver_layouts_get_these_notes_by_path() {
+        let notes = notes();
+        let reach = |instance: &str| {
+            let (map, files) = layout(instance);
+            let found = audit(&AuditInputs {
+                map: &map,
+                has_kernel_reference: true,
+                tree_files: &files,
+                notes: &notes,
+                mainline: None,
+            });
+            let warnings: Vec<_> = found.iter().filter(|f| f.is_warning()).collect();
+            assert!(warnings.is_empty(), "{instance}: {warnings:?}");
+            found
+                .into_iter()
+                .filter_map(|f| match f {
+                    AuditFinding::NoteReach { note, entries } => Some((note, entries)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let pinned = |rows: &[(&str, &[&str])]| {
+            rows.iter()
+                .map(|(note, entries)| {
+                    (
+                        note.to_string(),
+                        entries.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let eth = "eth/ionic/ (drivers/net/ethernet/pensando/ionic/)";
+        let rdma = "rdma/drv/ionic/ (drivers/infiniband/hw/ionic/)";
+        let uapi = "rdma/drv/ionic/uapi/rdma/ (include/uapi/rdma/)";
+        let core = "core/ (drivers/net/ethernet/amd/pds_core/)";
+        assert_eq!(
+            reach("driver-a"),
+            pinned(&[
+                ("Networking, BPF, and RDMA Fixes Policy", &[eth, rdma, uapi]),
+                ("Networking Drivers", &[eth]),
+                ("RDMA User ABI", &[rdma, uapi]),
+            ])
+        );
+        assert_eq!(
+            reach("driver-b"),
+            pinned(&[
+                ("Networking, BPF, and RDMA Fixes Policy", &[core]),
+                ("Networking Drivers", &[core]),
+            ])
+        );
+    }
+
+    /// Files of the deployed layouts that no longer get a note by the
+    /// coincidence of a directory name: CI and packaging scripts, test
+    /// harnesses, and out-of-tree-only modules.
+    #[test]
+    fn unmapped_driver_files_get_no_note_by_path() {
+        let notes = notes();
+        for (instance, file) in [
+            ("driver-a", "tools/package.sh"),
+            ("driver-a", "rdma/test-res/test_res.cc"),
+            ("driver-a", "rdma/drv/peermem/peer_mem.c"),
+            ("driver-a", "Makefile"),
+            ("driver-b", "tools/ci-check.sh"),
+            ("driver-b", "vfio/patches/README"),
+        ] {
+            let (map, _) = layout(instance);
+            let paths = TreeLayout::of(&map, true).note_paths(&[file.to_string()]);
+            let picked: Vec<&str> = notes
+                .iter()
+                .filter(|n| !n.paths.iter().any(|p| p.trim() == "*"))
+                .filter(|n| n.match_reason(&paths, &Default::default()).is_some())
+                .map(|n| n.title.as_str())
+                .collect();
+            assert!(picked.is_empty(), "{instance} {file}: {picked:?}");
+        }
+    }
+}

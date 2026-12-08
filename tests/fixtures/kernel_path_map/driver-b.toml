@@ -1,0 +1,10 @@
+# [git.kernel_paths] of the driver-b instance, as deployed.
+"core/" = "drivers/net/ethernet/amd/pds_core/"
+"vdpa/" = "drivers/vdpa/pds/"
+"vfio/" = "drivers/vfio/pci/pds/"
+"vfio/patches/" = ""
+"fwctl/" = "drivers/fwctl/"
+"include/linux/" = "include/linux/"
+"include/uapi/fwctl/" = "include/uapi/fwctl/"
+"test/" = ""
+"vftest/" = ""

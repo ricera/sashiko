@@ -1,0 +1,10 @@
+# [git.kernel_paths] of the driver-a instance, as deployed.
+"eth/ionic/" = "drivers/net/ethernet/pensando/ionic/"
+"eth/ionic/tests/" = ""
+"rdma/drv/ionic/uapi/rdma/" = "include/uapi/rdma/"
+"rdma/drv/ionic/" = "drivers/infiniband/hw/ionic/"
+"rdma/drv/peermem/" = ""
+"rdma/test-res/" = ""
+"mdev/" = ""
+"mnet_uio_pdrv_genirq/" = ""
+"tools/" = ""
