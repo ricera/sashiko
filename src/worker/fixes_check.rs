@@ -1858,6 +1858,39 @@ fn is_shallow_unresolvable_author_fixes_finding(
     }
 }
 
+/// The reason a finding [`dismiss_missing_fixes_trailer_findings`] moves
+/// carries into the dismissed concerns.
+pub const MISSING_FIXES_TRAILER_POLICY_REASON: &str = "Dismissed by this instance's \
+     policy (review.missing_fixes_trailer = \"off\"): the commit carries no Fixes: trailer, \
+     so this finding asks for one to be added, which this instance does not report.";
+
+/// Moves every `Fixes:` trailer finding to `dismissed_concerns` when the
+/// commit in `commit_diff` carries no `Fixes:` trailer of its own, for an
+/// instance that does not report missing trailers. With no trailer in the
+/// commit, such a finding can only ask for one to be added; a commit that
+/// carries one keeps every finding, so a wrong or malformed trailer is still
+/// reported. The trailers are read from the commit text itself rather than
+/// a [`FixesAnalysis`], which may not have run.
+pub fn dismiss_missing_fixes_trailer_findings(
+    commit_diff: &str,
+    findings: &mut Vec<Value>,
+    dismissed_concerns: &mut Vec<Value>,
+) {
+    if !extract_fixes_trailers(commit_diff).is_empty() {
+        return;
+    }
+    let (missing, kept): (Vec<Value>, Vec<Value>) = std::mem::take(findings)
+        .into_iter()
+        .partition(is_fixes_trailer_finding);
+    *findings = kept;
+    dismissed_concerns.extend(missing.iter().map(|finding| {
+        rejected_fixes_finding_to_dismissal_with_reason(
+            finding,
+            MISSING_FIXES_TRAILER_POLICY_REASON,
+        )
+    }));
+}
+
 /// Validates and canonicalizes `Fixes:` findings in place before recording them in state,
 /// converting any `Fixes:` finding with a hallucinated or same-series SHA into a dismissal
 /// in `dismissed_concerns` so `review_map` lineage remains 100% accounted for.
@@ -1958,6 +1991,55 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).expect("utf8 stdout")
+    }
+
+    /// With the policy off, a commit with no Fixes: trailer loses its
+    /// Fixes: trailer findings to the dismissed concerns, with the policy
+    /// as reason, and keeps every other finding; a commit that carries a
+    /// trailer keeps them all, so a wrong trailer is still reported.
+    #[test]
+    fn dismiss_missing_fixes_trailer_findings_only_without_a_trailer() {
+        let commit = |trailer: &str| {
+            format!(
+                "commit 1111111111111111111111111111111111111111\n\
+                 Author: Jane Doe <jane@example.com>\n\n    \
+                 pds_fwctl: free the query buffer on timeout\n\n    \
+                 Free it when the command times out.\n\n{trailer}    \
+                 Signed-off-by: Jane Doe <jane@example.com>\n"
+            )
+        };
+        let findings = || {
+            vec![
+                json!({"problem": "pds_fwctl: bug fix lacks Fixes: trailer naming 0123456789ab",
+                       "severity": "Low"}),
+                json!({"problem": "pds_fwctl: missing Fixes trailer for query-buffer free",
+                       "severity": "Low"}),
+                json!({"problem": "pds_fwctl: leak of the query buffer on the error path",
+                       "severity": "High"}),
+            ]
+        };
+
+        let mut kept = findings();
+        let mut dismissed = Vec::new();
+        dismiss_missing_fixes_trailer_findings(&commit(""), &mut kept, &mut dismissed);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["severity"], "High");
+        assert_eq!(dismissed.len(), 2);
+        assert!(
+            dismissed
+                .iter()
+                .all(|d| d.to_string().contains("missing_fixes_trailer"))
+        );
+
+        let mut kept = findings();
+        let mut dismissed = Vec::new();
+        dismiss_missing_fixes_trailer_findings(
+            &commit("    Fixes: 3330ee8db989 (\"pds_fwctl: add the query command\")\n"),
+            &mut kept,
+            &mut dismissed,
+        );
+        assert_eq!(kept.len(), 3);
+        assert!(dismissed.is_empty());
     }
 
     #[test]

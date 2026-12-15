@@ -98,6 +98,7 @@ async fn review_requests_use_target_prefetch_or_explicit_failure() {
                 use_code_notes: false,
                 code_notes_scope: Default::default(),
                 kernel_paths: Default::default(),
+                missing_fixes_trailer: Default::default(),
             },
         );
         worker

@@ -1391,6 +1391,9 @@ pub struct ReviewSettings {
     /// How much of each selected unit note a review gets.
     #[serde(default)]
     pub code_notes_scope: CodeNotesScope,
+    /// Whether a review reports a bug fix that lacks a `Fixes:` trailer.
+    #[serde(default)]
+    pub missing_fixes_trailer: MissingFixesTrailer,
     /// Deprecated no-op retained so existing `Settings.toml` files continue to load on upgrade.
     #[doc(hidden)]
     #[serde(default)]
@@ -1480,6 +1483,23 @@ impl ReviewSettings {
         }
         self.default_priority
     }
+}
+
+/// Whether a review reports a bug fix that lacks a `Fixes:` trailer.
+///
+/// Upstream's commit message audit asks for a `Fixes:` trailer on every fix
+/// of a bug that predates the series. A tree whose fixes are not tagged that
+/// way, such as an out-of-tree driver repository, can turn that off; the
+/// `Fixes:` trailers a commit does carry are audited either way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingFixesTrailer {
+    /// Report it, as upstream does.
+    #[default]
+    Report,
+    /// Never report it: the stages are told not to, and any such finding
+    /// that survives verification is dismissed with the policy as reason.
+    Off,
 }
 
 /// How much of a unit note a review gets.
@@ -2906,6 +2926,27 @@ mod tests {
 
         assert!(acl.is_bug_reporter("tool@example.com"));
         assert!(!acl.is_security("tool@example.com"));
+    }
+
+    /// review.missing_fixes_trailer reads "report", its default, or "off",
+    /// and a misspelt value is an error rather than silently "report".
+    #[test]
+    fn test_missing_fixes_trailer_setting() {
+        // concurrency is the one [review] key without a default.
+        let read = |toml: &str| {
+            toml::from_str::<ReviewSettings>(&format!("concurrency = 1\n{toml}"))
+                .map(|r| r.missing_fixes_trailer)
+        };
+        assert_eq!(read("").unwrap(), MissingFixesTrailer::Report);
+        assert_eq!(
+            read("missing_fixes_trailer = \"report\"").unwrap(),
+            MissingFixesTrailer::Report
+        );
+        assert_eq!(
+            read("missing_fixes_trailer = \"off\"").unwrap(),
+            MissingFixesTrailer::Off
+        );
+        assert!(read("missing_fixes_trailer = \"of\"").is_err());
     }
 
     #[test]

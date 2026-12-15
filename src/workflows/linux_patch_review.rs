@@ -40,6 +40,27 @@ const KERNEL_REFERENCE_DESCRIPTION: &str = "The Linux kernel tree the code under
      rather than recalling them -- your recollection is not pinned to this version. Anything the \
      code under review carries its own copy of is read there, not here.";
 
+/// The policy note for a review whose instance does not report missing
+/// `Fixes:` trailers, after the `<fixes_context>` it qualifies; nothing
+/// otherwise. Every stage reads it, so none raises or keeps such a concern,
+/// and [`crate::worker::fixes_check::dismiss_missing_fixes_trailer_findings`]
+/// dismisses one that gets through anyway.
+fn fixes_policy_block(policy: crate::settings::MissingFixesTrailer) -> &'static str {
+    match policy {
+        crate::settings::MissingFixesTrailer::Report => "",
+        crate::settings::MissingFixesTrailer::Off => {
+            "\n\n=== Fixes: Trailer Policy ===\n\
+             This repository does not tag its bug fixes with Fixes: trailers, so a missing \
+             Fixes: trailer is not a finding here. Do not raise, validate or keep a concern \
+             whose point is that a commit lacks a Fixes: trailer or should add one; this \
+             overrides the Fixes: Trailer Audit's rule for missing trailers and the \
+             verification rules that apply it. A Fixes: trailer the commit does carry is \
+             still audited as described.\n\
+             ==========================="
+        }
+    }
+}
+
 /// The prompt block describing the attached reference repositories, or
 /// nothing when there are none.
 ///
@@ -395,6 +416,9 @@ pub struct LinuxPatchReviewState {
     /// Look for pre-existing bugs related to the patch and report the few
     /// that pass the selection and disclosure checks.
     pub related_preexisting: crate::related_preexisting::RelatedPreexistingMode,
+    /// Whether the review reports a bug fix's missing `Fixes:` trailer
+    /// (`review.missing_fixes_trailer`).
+    pub missing_fixes_trailer: crate::settings::MissingFixesTrailer,
 
     /// Target project identifier (e.g. "linux" or "sashiko") used for finding UUID prefixes.
     pub project: String,
@@ -665,7 +689,7 @@ Baseline SHA: {{{{baseline_sha}}}}
 
 Target Commit:
 {diff_var}
-{{{{prefetched_block}}}}{{{{fixes_block}}}}{{{{custom_prompt_block}}}}"#
+{{{{prefetched_block}}}}{{{{fixes_block}}}}{{{{fixes_policy_block}}}}{{{{custom_prompt_block}}}}"#
     ))
     .with_var("target_commit_sha", |s: &LinuxPatchReviewState| s.target_commit_sha.clone())
     .with_var("baseline_sha", |s: &LinuxPatchReviewState| s.baseline_sha.clone())
@@ -695,6 +719,9 @@ Target Commit:
                 s.prefetched_context
             )
         }
+    })
+    .with_var("fixes_policy_block", |s: &LinuxPatchReviewState| {
+        fixes_policy_block(s.missing_fixes_trailer).to_string()
     })
     .with_var("fixes_block", move |s: &LinuxPatchReviewState| {
         crate::worker::fixes_check::render_fixes_block(use_log, &s.fixes_analysis)
@@ -2828,6 +2855,13 @@ pub fn enrich_verification_output_for_stage(
             &mut out.dismissed_concerns,
         );
     }
+    if state.missing_fixes_trailer == crate::settings::MissingFixesTrailer::Off {
+        crate::worker::fixes_check::dismiss_missing_fixes_trailer_findings(
+            &state.target_commit_diff,
+            &mut out.findings,
+            &mut out.dismissed_concerns,
+        );
+    }
 
     let vf_base = state.verification_findings.len();
     for (idx, finding) in out.findings.iter_mut().enumerate() {
@@ -4370,6 +4404,13 @@ pub fn apply_post_verification_stage_output(
         crate::worker::fixes_check::sanitize_fixes_findings_with_dismissals(
             &state.fixes_analysis,
             state.worktree_path.as_deref(),
+            &mut out.findings,
+            &mut out.dismissed_concerns,
+        );
+    }
+    if state.missing_fixes_trailer == crate::settings::MissingFixesTrailer::Off {
+        crate::worker::fixes_check::dismiss_missing_fixes_trailer_findings(
+            &state.target_commit_diff,
             &mut out.findings,
             &mut out.dismissed_concerns,
         );
@@ -6313,6 +6354,23 @@ mod tests {
         assert_eq!(workflow.name, "linux_patch_review");
         // The ninth step is prior-links, before the report.
         assert_eq!(workflow.steps.len(), 10);
+    }
+
+    /// Every stage's system prompt carries the Fixes: trailer policy only
+    /// when the instance turns missing-trailer reports off.
+    #[test]
+    fn test_fixes_policy_block_renders_only_when_off() {
+        let render = |policy| {
+            linux_system_prompt(true).render_for_log(&LinuxPatchReviewState {
+                missing_fixes_trailer: policy,
+                ..Default::default()
+            })
+        };
+        let off = render(crate::settings::MissingFixesTrailer::Off);
+        assert!(off.contains("=== Fixes: Trailer Policy ==="), "{off}");
+        assert!(off.contains("A Fixes: trailer the commit does carry is"));
+        let report = render(crate::settings::MissingFixesTrailer::Report);
+        assert!(!report.contains("Fixes: Trailer Policy"));
     }
 
     #[test]

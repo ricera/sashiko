@@ -318,6 +318,8 @@ pub struct WorkerConfig {
     /// Where an out-of-tree driver's paths live in mainline, for picking
     /// maintainer notes (`[git.kernel_paths]`).
     pub kernel_paths: crate::kernel_paths::KernelPathMap,
+    /// Whether the review reports a bug fix's missing `Fixes:` trailer.
+    pub missing_fixes_trailer: crate::settings::MissingFixesTrailer,
 }
 
 #[derive(Debug, Clone)]
@@ -617,6 +619,7 @@ pub struct Worker {
     use_code_notes: bool,
     code_notes_scope: CodeNotesScope,
     kernel_paths: crate::kernel_paths::KernelPathMap,
+    missing_fixes_trailer: crate::settings::MissingFixesTrailer,
     /// Set when the daemon says the review reached its deadline. `None`
     /// unless the daemon spawned this worker.
     wind_down: Option<Arc<crate::ai::WindDownSignal>>,
@@ -650,6 +653,7 @@ impl Worker {
             use_code_notes: config.use_code_notes,
             code_notes_scope: config.code_notes_scope,
             kernel_paths: config.kernel_paths,
+            missing_fixes_trailer: config.missing_fixes_trailer,
             wind_down: None,
         }
     }
@@ -890,6 +894,7 @@ impl Worker {
             skip_report: self.skip_report,
             report_preexisting: self.report_preexisting,
             related_preexisting: self.related_preexisting,
+            missing_fixes_trailer: self.missing_fixes_trailer,
             known_disclosures: serde_json::from_value(patchset["known_disclosures"].clone())
                 .unwrap_or_default(),
             candidate_bugs: serde_json::from_value(patchset["candidate_bugs"].clone())
@@ -1779,6 +1784,7 @@ mod tests {
             use_code_notes: false,
             code_notes_scope: Default::default(),
             kernel_paths: Default::default(),
+            missing_fixes_trailer: Default::default(),
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -1871,6 +1877,7 @@ mod tests {
             use_code_notes: false,
             code_notes_scope: Default::default(),
             kernel_paths: Default::default(),
+            missing_fixes_trailer: Default::default(),
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -2144,6 +2151,7 @@ mod tests {
             use_code_notes: false,
             code_notes_scope: Default::default(),
             kernel_paths: Default::default(),
+            missing_fixes_trailer: Default::default(),
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -2237,6 +2245,7 @@ mod tests {
                 use_code_notes: false,
                 code_notes_scope: Default::default(),
                 kernel_paths: Default::default(),
+                missing_fixes_trailer: Default::default(),
             };
             let mut worker = Worker::new(
                 std::sync::Arc::new(MockBlockedProvider {
@@ -2335,6 +2344,7 @@ mod tests {
                     use_code_notes: false,
                     code_notes_scope: Default::default(),
                     kernel_paths: Default::default(),
+                    missing_fixes_trailer: Default::default(),
                 },
             );
 
@@ -2444,6 +2454,7 @@ mod tests {
             use_code_notes: false,
             code_notes_scope: Default::default(),
             kernel_paths: Default::default(),
+            missing_fixes_trailer: Default::default(),
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -2495,6 +2506,7 @@ mod tests {
             use_code_notes: false,
             code_notes_scope: Default::default(),
             kernel_paths: Default::default(),
+            missing_fixes_trailer: Default::default(),
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -2607,6 +2619,7 @@ mod tests {
             use_code_notes: false,
             code_notes_scope: Default::default(),
             kernel_paths: Default::default(),
+            missing_fixes_trailer: Default::default(),
         };
         let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -2799,6 +2812,7 @@ mod tests {
                 use_code_notes: false,
                 code_notes_scope: Default::default(),
                 kernel_paths: Default::default(),
+                missing_fixes_trailer: Default::default(),
             };
             let mut worker = Worker::new(provider, std::sync::Arc::new(tools), prompts, config);
 
@@ -2902,6 +2916,7 @@ mod tests {
                 use_code_notes: false,
                 code_notes_scope: Default::default(),
                 kernel_paths: Default::default(),
+                missing_fixes_trailer: Default::default(),
             },
         );
         let out_default = worker_default
@@ -2936,6 +2951,7 @@ mod tests {
                 use_code_notes: false,
                 code_notes_scope: Default::default(),
                 kernel_paths: Default::default(),
+                missing_fixes_trailer: Default::default(),
             },
         );
         let out_preexisting = worker_preexisting
@@ -3048,6 +3064,7 @@ mod tests {
                     use_code_notes: false,
                     code_notes_scope: Default::default(),
                     kernel_paths: Default::default(),
+                    missing_fixes_trailer: Default::default(),
                 },
             );
             let patchset = patchset.clone();
@@ -3231,6 +3248,7 @@ mod tests {
             use_code_notes: false,
             code_notes_scope: Default::default(),
             kernel_paths: Default::default(),
+            missing_fixes_trailer: Default::default(),
         };
         let mut worker = Worker::new(
             provider,
