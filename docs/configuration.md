@@ -357,6 +357,7 @@ callers.
 | `cancel` | list | May halt running workloads. |
 | `review` | list | May trigger AI analyses of existing patches. |
 | `blocklist` | list | Denies everything, overriding every grant above. |
+| `anonymous_bug_read` | bool | Default `false`. Lets every caller who is not blocklisted, signed in or not, read every bug and every review transcript, as `security` does, with no other capability. Only for a deployment reachable solely by people trusted with all of its data, such as an internal network without sign-in; without it, transcripts that mention a pre-existing bug are withheld from every caller who has not signed in. |
 
 Each list accepts either a TOML array or a comma separated string, so a
 deployment can name its operators through the environment instead of baking

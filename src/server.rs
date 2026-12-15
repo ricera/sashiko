@@ -10312,6 +10312,96 @@ F:\tdrivers/custom/
         server_handle.abort();
     }
 
+    /// A transcript that mentions a pre-existing bug is withheld from an
+    /// anonymous caller unless the ACL lets every caller read every bug,
+    /// as an internal deployment without sign-in sets it.
+    #[tokio::test]
+    async fn test_anonymous_bug_read_serves_withheld_transcripts() {
+        async fn anonymous_logs(anonymous_bug_read: bool) -> Vec<serde_json::Value> {
+            let mut settings = crate::settings::Settings::new().unwrap();
+            settings.database.url = ":memory:".to_string();
+            settings.server.testing_mode = false;
+            settings.server.acl.anonymous_bug_read = anonymous_bug_read;
+            let settings = Arc::new(settings);
+            let db = Arc::new(Database::new(&settings.database).await.unwrap());
+            db.migrate().await.unwrap();
+            let logs = serde_json::json!([
+                {"role": "user", "content": "Review this patch."},
+                {"role": "assistant",
+                 "content": "{\"concerns\": [{\"id\": \"C1\", \"preexisting\": true}]}"}
+            ])
+            .to_string();
+            db.conn
+                .execute(
+                    "INSERT INTO patchsets (id, slug, status, subject, author, date, total_parts, received_parts)
+                     VALUES (1, 'anon-1', 'Reviewed', '[PATCH] x', 'Dev <dev@example.org>', 1000, 1, 1)",
+                    (),
+                )
+                .await
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO messages (message_id, subject, author, date, body)
+                     VALUES ('<anon-1@example.org>', '[PATCH] x', 'Dev <dev@example.org>', 1000, 'body')",
+                    (),
+                )
+                .await
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO patches (id, patchset_id, message_id, part_index)
+                     VALUES (1, 1, '<anon-1@example.org>', 1)",
+                    (),
+                )
+                .await
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO reviews (id, patchset_id, patch_id, status, logs, created_at)
+                     VALUES (1, 1, 1, 'Reviewed', ?1, 1000)",
+                    libsql::params![logs],
+                )
+                .await
+                .unwrap();
+
+            let (event_tx, _event_rx) = mpsc::channel(10);
+            let (fetch_tx, _fetch_rx) = mpsc::channel(10);
+            let app = build_router(settings, db, event_tx, fetch_tx, ServerOptions::default());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+            let mut found = Vec::new();
+            for path in ["/api/review?id=1", "/api/review_log?id=1"] {
+                let body: serde_json::Value = reqwest::get(format!("http://{addr}{path}"))
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                found.push(body["logs"].clone());
+            }
+            server.abort();
+            found
+        }
+
+        for logs in anonymous_logs(false).await {
+            assert!(logs.is_null(), "withheld by default: {logs}");
+        }
+        for logs in anonymous_logs(true).await {
+            assert!(
+                logs.to_string().contains("preexisting"),
+                "served with anonymous_bug_read: {logs}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_public_review_endpoints_redact_private_preexisting_bugs_and_logs() {
         let mut settings = crate::settings::Settings::new().unwrap();

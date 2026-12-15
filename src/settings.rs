@@ -948,6 +948,14 @@ pub struct AclSettings {
     pub review: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub blocklist: Vec<String>,
+    /// Lets every caller who is not blocklisted, signed in or not, read every
+    /// bug and every review transcript, as the kernel security list does,
+    /// without gaining any capability. For a deployment reachable only by
+    /// people trusted with all of its data, such as an internal network
+    /// without sign-in, where transcripts that mention pre-existing bugs would
+    /// otherwise be withheld from everyone.
+    #[serde(default)]
+    pub anonymous_bug_read: bool,
 }
 
 /// Matches an address against a capability list.
@@ -2861,6 +2869,7 @@ mod tests {
                 "Rogue_Admin@Example.COM".to_string(),
             ],
             blocklist: vec!["  Rogue_Admin@Example.COM ".to_string()],
+            anonymous_bug_read: false,
         };
 
         // Admin grants all capabilities.
@@ -2909,6 +2918,7 @@ mod tests {
             cancel: vec!["cron@example.org".to_string()],
             review: vec!["reviewer@example.org".to_string()],
             blocklist: vec!["mallory@example.org".to_string()],
+            anonymous_bug_read: false,
         };
 
         for known in [

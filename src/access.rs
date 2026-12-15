@@ -184,12 +184,24 @@ pub struct Principal {
     may_create: bool,
     /// Optional privilege ceiling imposed by a scoped API token.
     max_access: Option<BugAccess>,
+    /// Reads every bug and transcript and may do nothing more, because the
+    /// deployment's ACL grants that to every caller (`anonymous_bug_read`).
+    reads_every_bug: bool,
 }
 
 impl Principal {
     /// A caller who proved nothing. Holds no authority over any bug.
     pub fn anonymous() -> Self {
         Self::default()
+    }
+
+    /// A caller who proved nothing, on a deployment with `acl`: anonymous,
+    /// and reading every bug when the ACL grants that to every caller.
+    pub fn unauthenticated(acl: &AclSettings) -> Self {
+        Self {
+            reads_every_bug: acl.anonymous_bug_read,
+            ..Self::default()
+        }
     }
 
     /// Resolves what an authenticated address may do.
@@ -224,6 +236,8 @@ impl Principal {
             // in addition to them.
             may_create: operator || acl.is_bug_reporter(email),
             max_access: None,
+            // A signed-in caller reads no less than an anonymous one.
+            reads_every_bug: acl.anonymous_bug_read,
         }
     }
 
@@ -330,7 +344,7 @@ impl Principal {
     /// rest of the model maintains. For a principal who can already read every
     /// bug it discloses nothing new.
     pub fn has_global_bug_visibility(&self) -> bool {
-        (self.operator || self.security || self.global_maintainer)
+        (self.operator || self.security || self.global_maintainer || self.reads_every_bug)
             && self.max_access.is_none_or(|m| m.can_read())
     }
 
@@ -501,7 +515,7 @@ impl FromRequestParts<Arc<crate::server::AppState>> for OptionalPrincipal {
             let fallback = if state.settings.server.testing_mode {
                 Principal::testing_operator()
             } else {
-                Principal::anonymous()
+                Principal::unauthenticated(&state.settings.server.acl)
             };
             return Ok(OptionalPrincipal(fallback));
         }
@@ -622,7 +636,7 @@ impl FromRequestParts<Arc<crate::server::AppState>> for TranscriptPrincipal {
             let principal = if state.settings.server.testing_mode {
                 Principal::testing_operator()
             } else {
-                Principal::anonymous()
+                Principal::unauthenticated(&state.settings.server.acl)
             };
             return Ok(Self {
                 principal,
@@ -1003,6 +1017,43 @@ F:	*/
         assert!(!Principal::anonymous().is_authenticated());
         assert!(davem.is_authenticated());
         assert!(!Principal::resolve("clm@fb.com", &acl_cfg, Some(&idx)).is_authenticated());
+    }
+
+    /// `anonymous_bug_read` gives a caller who signed in to nothing, and an
+    /// ordinary signed-in one, read access to every bug and transcript and
+    /// nothing else; off, and for a blocklisted address, it gives nothing.
+    #[test]
+    fn test_anonymous_bug_read_grants_reading_only() {
+        let idx = index();
+        let mut acl_cfg = acl();
+        assert!(!Principal::unauthenticated(&acl_cfg).has_global_bug_visibility());
+
+        acl_cfg.anonymous_bug_read = true;
+        acl_cfg.blocklist = vec!["blocked@example.org".to_string()];
+        let anon = Principal::unauthenticated(&acl_cfg);
+        assert!(anon.has_global_bug_visibility());
+        assert!(!anon.is_authenticated());
+        assert!(!anon.may_create());
+        assert!(!anon.may_release_embargo(&btrfs()));
+        assert!(!anon.access_to_bug(&btrfs(), None, false).can_manage());
+        assert!(
+            TranscriptPrincipal::new(anon, false).access_to_patchset(&[], None)
+                == TranscriptAccess::Granted
+        );
+
+        let stranger = Principal::resolve("stranger@example.org", &acl_cfg, Some(&idx));
+        assert!(stranger.has_global_bug_visibility());
+        assert!(!stranger.may_create());
+        assert!(
+            !Principal::resolve("blocked@example.org", &acl_cfg, Some(&idx))
+                .has_global_bug_visibility()
+        );
+        // A scoped token's ceiling still applies.
+        assert!(
+            !stranger
+                .with_max_access(Some(BugAccess::None))
+                .has_global_bug_visibility()
+        );
     }
 
     #[test]
